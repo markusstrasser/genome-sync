@@ -1,0 +1,116 @@
+"""Bind the optional report and its unsigned evidence to the signed generation."""
+
+import csv
+import io
+
+from .storage import Refused, decode, hexdigest, read, require, source_path
+
+_REPORT = {"agent_index.json", "donor_report.txt"}
+_SOURCES = {
+    "living_summary.json",
+    "donor.duckdb",
+    "qualification_research.json",
+    "stage6.json",
+    "unsealed/manifest.json",
+}
+
+_COMPANION = {"sources.tsv", "missing.txt"}
+_COLUMNS = [
+    "identifier", "title", "link", "join_kind", "join_key", "supports",
+    "local_file", "sha256", "check", "warning", "input_sha256",
+]
+
+
+def _reading_list(source, pins, companions):
+    """Every local copy is separately pinned. Links and citations grant no reporting authority."""
+    report_digest = pins["donor_report.txt"][1]
+    table = "sources.tsv"
+    raw = read(source / table, pins[table][1])
+    copies = companions - _COMPANION
+    listed = set()
+    report_found = False
+    try:
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", newline="") as stream:
+            rows = csv.reader(stream, delimiter="\t", strict=True)
+            require(next(rows, None) == _COLUMNS, "invalid sources header")
+            for row in rows:
+                require(len(row) == len(_COLUMNS), "invalid sources row")
+                _, _, link, kind, key, _, local, digest, _, _, pin = row
+                if kind == "report":
+                    require(not report_found and link == "donor_report.txt" and key == pin == report_digest, "sources report mismatch")
+                    report_found = True
+                elif link.startswith("donor.duckdb#"):
+                    require("donor.duckdb" in pins and link.removeprefix("donor.duckdb#"), "missing source catalog")
+                elif link == "v6/manifest.json#/e_kernel/install":
+                    require("v6/manifest.json" in pins, "missing source manifest")
+                elif not link.startswith(("https://", "http://")):
+                    require(local != "absent" and link == "../../../" + local, "invalid source link")
+                if local == "absent":
+                    require(not digest, "absent source has file digest")
+                else:
+                    require(local in copies and pins[local][1] == digest, "source copy mismatch")
+                    listed.add(local)
+    except (csv.Error, UnicodeError) as error:
+        raise Refused("invalid sources table") from error
+    require(report_found, "sources missing report")
+    require(copies == listed, "unlisted source copy")
+
+
+def validate_assets(source, pins, manifest, *, verify=True):
+    names = pins.keys()
+    supplied = (names & (_REPORT | _SOURCES)) | {k for k in names if k.startswith("unsealed/")}
+    companions = {
+        name for name in names
+        if name.partition("/")[0].casefold() == "sources" or name.casefold() in _COMPANION
+    }
+    if not supplied and not companions:
+        return
+    require(_REPORT <= names, "incomplete report")
+    if companions:
+        require(_COMPANION <= companions, "incomplete sources")
+        for name in companions - _COMPANION:
+            source_path(name, pins[name][1])
+        # Full verification binds the table to the report and copies before publication.
+        # SQL freshness checks rebind the same inventory without reparsing the catalog.
+        if verify:
+            _reading_list(source, pins, companions)
+    digest = pins["agent_index.json"][1]
+    index = decode(read(source / "agent_index.json", digest))
+    install = manifest["e_kernel"]["install"]
+    require(
+        isinstance(index, dict)
+        and index.get("schema") == "genome-engine/agent-index/3"
+        and index.get("can_escalate_current_run") is False
+        and index.get("assay") == manifest["primary_assay"]
+        and all(
+            index.get(k) == install[field]
+            for k, field in (
+                ("journal_sha256", "journal_sha256"),
+                ("as_of", "as_of"),
+                ("store_sha256", "store_digest"),
+                ("k_ref_sha256", "k_ref_digest"),
+            )
+        ),
+        "report generation mismatch",
+    )
+    files, tables = index.get("files"), index.get("tables")
+    require(
+        isinstance(files, dict)
+        and "living_summary.json" in files
+        and files.keys() <= _SOURCES
+        and isinstance(tables, dict)
+        and (not tables or "unsealed/manifest.json" in files),
+        "invalid evidence inventory",
+    )
+    expected = files.copy()
+    for name, table in tables.items():
+        require(isinstance(table, dict) and "/" not in name, "invalid unsealed table")
+        expected[f"unsealed/{name}.parquet"] = table.get("sha256")
+    require(supplied == _REPORT | expected.keys(), "report membership mismatch")
+    for name, pin in expected.items():
+        require(pins[name][1] == hexdigest(pin), "report file mismatch")
+    report = read(source / "donor_report.txt", pins["donor_report.txt"][1])
+    require(
+        ("Evidence index · agent_index.json · unsigned · SHA-256 " + digest).encode() in report.splitlines(),
+        "report index mismatch",
+    )

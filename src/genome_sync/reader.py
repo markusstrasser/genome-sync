@@ -1,0 +1,462 @@
+"""Live, buffered reads. No public connection, cursors, or path-based reopen."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+from threading import Lock
+
+import duckdb
+
+from . import updates
+from .activation import (
+    DB,
+    LEASE,
+    bundle,
+    claims_for,
+    heads,
+    integrity,
+    open_store,
+    participants,
+    target,
+)
+from .journal import require_current
+from .storage import Refused, SnapshotStaleWithdrawn, check, decode, hexdigest, load, lock, private_copy, read, require
+
+CATALOG = "donor.duckdb"
+MAX_ROWS = 100_000
+MAX_RESULT_BYTES = 64 * 1024 * 1024
+
+
+class QueryRefused(Refused):
+    """The SELECT failed. Both snapshot checks passed."""
+
+
+class Answer(list):
+    """Buffered rows with the check and changes for this specific SELECT."""
+
+    def __init__(self, rows, freshness):
+        super().__init__(rows)
+        self.freshness = freshness
+
+
+def _row_count(value):
+    # Count records inside ARRAY(SELECT ...) as well as outer rows.
+    if isinstance(value, dict):
+        return 1 + sum(_row_count(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_row_count(item) for item in value)
+    return 0
+
+
+class _Pin:
+    """One lease in a single, atomically selected vector of active results."""
+
+    def __init__(self, root, descriptor, name, resources):
+        require(name in descriptor["active_results"], "unknown assay")
+        self.record = descriptor["active_results"][name]
+        self.folder = target(root, name, self.record)
+        self.lease = resources.enter_context(
+            lock(self.folder / LEASE, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        )
+        self.catalog = None
+
+    def snapshot(self, store, descriptor, chain, private, databases):
+        # Query only the bytes hashed into our private read-only copies.
+        private.mkdir()
+        receipt, self.manifest = integrity(
+            self.folder, self.record, store.donor, chain,
+            spool=private if DB in databases else None,
+        )
+        self.claims = receipt["withdrawals"]
+        if CATALOG in databases:
+            key = f"{self.record['local_path']}/{CATALOG}"
+            require(key in descriptor["files"], "unsigned catalog unavailable")
+            pin = descriptor["files"][key]
+            self.catalog = store.root / key, pin["sha256"], pin["size"]
+            private_copy(store.root / key, private / CATALOG, pin["sha256"])
+            require((private / CATALOG).stat().st_size == pin["size"], "catalog size mismatch")
+            if DB in databases:
+                index = f"{self.record['local_path']}/agent_index.json"
+                body = decode(read(store.root / index, descriptor["files"][index]["sha256"]))
+                context = body.get("context")
+                require(isinstance(context, dict), "native catalog context required")
+                self.ingest = hexdigest(context.get("manifest_sha256"))
+
+    def validate_identity(self, db, alias, sample):
+        # Missing alignment evidence permits a separate callset comparison.
+        # A reported swap or a withdrawn identity control always vetoes it.
+        require(sample.get("ploidy_basis") and sample["ploidy_basis"] != "sample_swap",
+                "missing identity basis or sample swap")
+        try:
+            rows = db.execute(f"""
+                SELECT claim_id, status, reason, payload_json, is_withdrawn
+                FROM {alias}_answers.main.claims
+                WHERE starts_with(claim_id, 'controls.fingerprint/') OR reason = 'sample_swap'
+                LIMIT 2
+            """).fetchall()
+        except duckdb.Error:
+            raise Refused("missing signed identity control") from None
+        key = "controls.fingerprint/" + self.manifest["sample_id"]
+        require(
+            rows == [(key, "value", None, "true", False)]
+            or rows == [(key, "refused", "controls/identity_unverified", None, False)],
+            "signed identity control missing, withdrawn or inconsistent",
+        )
+
+    def validate_catalog(self, db, alias):
+        prefix = f"{alias}.main" if alias else "main"
+        try:
+            cursor = db.execute(f"SELECT * FROM {prefix}.primary_sample LIMIT 2")
+            columns = [column[0] for column in cursor.description]
+            rows = cursor.fetchall()
+        except duckdb.Error:
+            raise Refused("invalid catalog sample") from None
+        require(len(rows) == 1, "invalid catalog sample count")
+        sample = dict(zip(columns, rows[0], strict=True))
+        binding = self.manifest["assay_bindings"][self.manifest["primary_assay"]]
+        require(
+            sample.get("sample_id") == self.manifest["sample_id"]
+            and sample.get("lineage")
+            and (
+                (not alias and "source_sha256" not in sample)
+                or sample.get("source_sha256") == binding["calls_sha256"]
+            ),
+            "catalog sample mismatch",
+        )
+        if alias:
+            self.validate_identity(db, alias, sample)
+        # Rebuilt catalogs must also bind the compiler's corrected store.
+        corrected = self.claims["entries"] or self.claims["corrections"]
+        if not (alias or corrected):
+            return
+        install = self.manifest["e_kernel"]["install"]
+        pins = dict(k_ref_sha256=install["k_ref_digest"], journal_sha256=install["journal_sha256"])
+        if alias:
+            pins["manifest_sha256"] = self.ingest
+        if corrected:
+            pins["store_sha256"] = install["store_digest"]
+        try:
+            actual = db.execute(
+                f"SELECT {', '.join(pins)} FROM {prefix}.catalog_provenance LIMIT 2"
+            ).fetchall()
+        except duckdb.Error:
+            raise SnapshotStaleWithdrawn("missing catalog rebuild") from None
+        if "source_sha256" not in sample or actual != [tuple(pins.values())]:
+            raise SnapshotStaleWithdrawn("stale catalog rebuild")
+
+    def check_files(self, store, chain):
+        require(
+            not self.lease.closed
+            and os.path.samestat(
+                os.fstat(self.lease.fileno()), (self.folder / LEASE).lstat()
+            ),
+            "lost lease",
+        )
+        integrity(self.folder, self.record, store.donor, chain)
+        if self.catalog:
+            check(*self.catalog)
+
+
+_CONFIG = {
+    "threads": "2",
+    "memory_limit": "3GB",
+    "python_enable_replacements": "false",
+    "autoload_known_extensions": "false",
+    "autoinstall_known_extensions": "false",
+    "allow_unsigned_extensions": "false",
+    "allow_community_extensions": "false",
+}
+
+
+def _each_assay(items, operation):
+    # Independent file hashes can overlap. Join both workers, including on
+    # failure, before using DuckDB, rechecking the journal or releasing leases.
+    if len(items) == 1:
+        operation(next(iter(items)))
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(operation, items))
+
+
+class _Snapshot:
+    def __init__(self, destination, assays, databases, hifi_windows=None, hifi_genes=False, hifi_tables=False):
+        require(type(hifi_genes) is bool, "hifi_genes requires a boolean")
+        require(type(hifi_tables) is bool, "hifi_tables requires a boolean")
+        self._resources = ExitStack()
+        try:
+            self._open(destination, assays, databases)
+            self._lab_files = []
+            if hifi_windows is not None or hifi_genes or hifi_tables:
+                from .hifi_lab import install
+                self._lab_files, hifi_windows = install(
+                    self._db, self._store.root, self._descriptor, self._pins[assays["hifi"]],
+                    hifi_windows, MAX_ROWS, MAX_RESULT_BYTES, genes=hifi_genes, tables=hifi_tables,
+                )
+                if len(assays) == 2 and hifi_windows is not None:
+                    from .paired_repeats import install as install_repeats
+                    install_repeats(self._db)
+            self._check()
+            self._settings = (self._store.root, assays, databases, hifi_windows, hifi_genes, hifi_tables)
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self, destination, assays, databases):
+        self._store = store = open_store(destination)
+        with store.visibility():
+            self._chain = chain = store.replay()
+            require_current(chain[next(reversed(chain))], assays.values())
+            self._descriptor = heads(store, chain)
+            self._pins = {
+                name: _Pin(store.root, self._descriptor, name, self._resources)
+                for name in assays.values()
+            }
+
+        private = Path(self._resources.enter_context(tempfile.TemporaryDirectory())).resolve()
+
+        def capture(alias):
+            self._pins[assays[alias]].snapshot(
+                store, self._descriptor, chain, private / alias, databases
+            )
+
+        _each_assay(assays, capture)
+
+        self._marked = {}
+        if len(databases) == 1:
+            self._db = self._resources.enter_context(
+                duckdb.connect(
+                    str(private / "single" / databases[0]),
+                    read_only=True,
+                    config=dict(_CONFIG, enable_external_access="false"),
+                )
+            )
+            self._db.execute("SET lock_configuration=true")
+            if CATALOG in databases:
+                self._pins[assays["single"]].validate_catalog(self._db, None)
+            else:
+                self._load_caveats(assays["single"], "main")
+        else:
+            self._open_attached(private, assays)
+
+    def _open_attached(self, private, assays):
+        from .joint_evidence import install_joint_views
+        from .pair_identity import verify_pair
+        from .paired_context import install_views
+
+        manifests = {alias: self._pins[name].manifest for alias, name in assays.items()}
+        for alias, manifest in manifests.items():
+            mode = manifest["primary_assay"]
+            binding = manifest["assay_bindings"][mode]
+            require(
+                mode == alias.upper() and binding["assay_id"] == assays[alias],
+                "wrong primary assay",
+            )
+
+        self._db = db = self._resources.enter_context(duckdb.connect(config=_CONFIG))
+        # Only fixed aliases and private, authenticated paths reach ATTACH.
+        # Lock the connection before resolving any views or accepting SQL.
+        for alias in assays:
+            for filename, suffix in ((CATALOG, ""), (DB, "_answers")):
+                db.execute(
+                    f"ATTACH ? AS {alias}{suffix} (TYPE DUCKDB, READ_ONLY)",
+                    [str(private / alias / filename)],
+                )
+        db.execute("SET enable_external_access=false")
+        db.execute("SET lock_configuration=true")
+        for alias, name in assays.items():
+            self._pins[name].validate_catalog(db, alias)
+            self._load_caveats(name, f"{alias}_answers.main")
+        if len(assays) == 1:
+            db.execute("USE hifi")
+        else:
+            verify_pair(db, manifests)
+            install_joint_views(db)
+            install_views(db)
+
+    def _load_caveats(self, assay, schema):
+        try:
+            rows = self._db.execute(f"SELECT claim_id, caveat FROM {schema}.claims WHERE caveat IS NOT NULL").fetchall()
+        except duckdb.Error:
+            raise Refused("missing signed caveats") from None
+        for claim_id, caveat in rows:
+            self._marked.setdefault(claim_id, []).append(dict(assay=assay, claim_id=claim_id, caveat=caveat))
+
+    def _caveats(self, sql, parameters, rows):
+        """The signed caveat of every marked claim that the query or its rows name."""
+        if not self._marked:
+            return []
+        # A citation, an array parameter and a formatted dose can all embed
+        # an ID next to punctuation. Don't match a prefix of a longer ALT.
+        ids = "|".join(map(re.escape, sorted(self._marked, key=len, reverse=True)))
+        pattern = re.compile(rf"(?<![\w/])(?:{ids})(?![\w/])")
+        named = {match[0] for value in (sql, parameters, *rows) for match in pattern.finditer(str(value))}
+        found = [item for claim_id in sorted(named) for item in self._marked[claim_id]]
+        # A warning from one side of a join says nothing about the other.
+        columns = {name.casefold() for name in rows[0]} if rows else set()
+        complete = ({"sr_caveat", "hifi_caveat"} <= columns if len(self._pins) > 1
+                    else {"claim_id", "caveat"} <= columns)
+        possible = re.search(r"\b(claims|_internal_claims|_joined|clinical_findings|assessed_scope|"
+                             r"pair_site_calls|hifi_zygosity|payload_json|query_table|query)\b", sql, re.I)
+        if rows and (named or possible) and not complete:
+            found.append(dict(assay=None, claim_id=None, caveat=(
+                "This query did not select the standard caveat columns. "
+                "Check claim_id and caveat for each assay before quoting a dose.")))
+        return found
+
+    def _check(self, *, mode=None, deliver=None):
+        _each_assay(self._pins.values(), lambda pin: pin.check_files(self._store, self._chain))
+        # A lab refresh may replace its files before the new selector appears.
+        # Give a concurrent withdrawal priority over a damaged-file error.
+        lab_valid = True
+        try:
+            for lab_file in self._lab_files:
+                check(*lab_file)
+        except (Refused, OSError):
+            lab_valid = False
+        with self._store.visibility(exclusive=deliver is not None):
+            chain = self._store.replay()
+            require(self._descriptor["journal_sha256"] in chain, "lost pin anchor")
+            state = chain[next(reversed(chain))]
+            for pin in self._pins.values():
+                participants(pin.manifest, self._descriptor["active_results"], state)
+                if claims_for(state, pin.manifest["sample_id"]) != pin.claims:
+                    raise SnapshotStaleWithdrawn("withdrawn pin")
+            current = heads(self._store, chain, verify_report=True)
+            for name, pin in self._pins.items():
+                if current["active_results"].get(name) != pin.record:
+                    raise SnapshotStaleWithdrawn("paired install changed" if len(self._pins) > 1 else "install changed")
+            if self._lab_files and current != self._descriptor:
+                raise SnapshotStaleWithdrawn("HiFi lab selector changed")
+            require(lab_valid, "HiFi lab SHA-256 or size mismatch")
+            if mode is not None:
+                result = updates.status(self._store, chain, mode, current, deliver=deliver,
+                                        answered=getattr(self, "_answered", None))
+                if deliver is not None:
+                    self._answered = next(reversed(chain))
+                    return result
+                self._checked_at = result
+            return current
+
+    def _select(self, sql, parameters):
+        statements = self._db.extract_statements(sql)
+        require(
+            len(statements) == 1 and statements[0].type.name == "SELECT",
+            "only a single SELECT is supported",
+        )
+        result = self._db.execute(statements[0], parameters)
+        names = [column[0] for column in result.description]
+        require(len(set(names)) == len(names), "alias duplicate SELECT columns")
+        rows = []
+        remaining_rows, remaining_bytes = MAX_ROWS, MAX_RESULT_BYTES
+        while (values := result.fetchone()) is not None:
+            row = dict(zip(names, values, strict=True))
+            remaining_rows -= _row_count(row)
+            require(remaining_rows >= 0, "SELECT row limit exceeded")
+            remaining_bytes -= len(repr(row).encode("utf-8"))
+            require(remaining_bytes >= 0, "SELECT byte limit exceeded")
+            rows.append(row)
+        return rows
+
+    def close(self):
+        self._resources.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class _Reader(_Snapshot):
+    def __init__(self, destination, assays, *args):
+        self._busy = Lock()
+        try:
+            super().__init__(destination, assays, *args)
+        except SnapshotStaleWithdrawn:
+            # A withdrawal can precede its replacement. Local verify stays offline.
+            if updates.refresh(self._store, assays.values()) != "current":
+                raise
+            super().__init__(destination, assays, *args)
+        self._answered = next(reversed(self._chain))
+
+    def query(self, sql, parameters=None):
+        return self._query(sql, parameters, Answer)
+
+    def _query(self, sql, parameters, deliver):
+        if not self._busy.acquire(blocking=False):
+            raise QueryRefused("query already in progress")
+        try:
+            return self._run(sql, parameters, deliver)
+        finally:
+            self._busy.release()
+
+    def _run(self, sql, parameters, deliver):
+        require(all(not p.lease.closed for p in self._pins.values()), "lost lease")
+        mode = updates.refresh(self._store, self._pins)
+        with self._store.visibility():
+            latest = load(self._store.selector)
+        if (self._lab_files and latest != self._descriptor) or any(
+            latest["active_results"].get(k) != p.record for k, p in self._pins.items()
+        ):
+            # Recompute paired identity, attached views and any lab bindings together.
+            updated = _Snapshot(*self._settings)
+            self.close()
+            self.__dict__.update(vars(updated))
+        self._check(mode=mode)
+        failure = None
+        try:
+            rows = self._select(sql, parameters)
+        except Refused as exc:
+            failure = str(exc)
+        except Exception:
+            # DuckDB can include result values and paths in SQL errors.
+            failure = "SELECT failed"
+        # Leave the exception handler before checking currency. A withdrawal
+        # must take priority without chaining any SQL exception to its traceback.
+        if failure is None:
+            caveats = self._caveats(sql, parameters, rows)
+            pins = {name: pin.manifest["answers"]["sha256"] for name, pin in self._pins.items()}
+            return self._check(mode=mode, deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)))
+        self._check(mode=mode)
+        raise QueryRefused(failure)
+
+
+class Reader(_Reader):
+    """Pin one assay. Return rows only after checking it again."""
+
+    def __init__(self, destination, assay, *, database=DB, hifi_windows=None, hifi_genes=False, hifi_tables=False):
+        require(database in (DB, CATALOG), "unknown database")
+        if hifi_windows is None and hifi_genes is False and hifi_tables is False:
+            super().__init__(destination, {"single": assay}, (database,))
+        else:
+            require(database == CATALOG, "HiFi lab records require donor.duckdb")
+            super().__init__(destination, {"hifi": assay}, (DB, CATALOG), hifi_windows, hifi_genes, hifi_tables)
+
+
+class PairedReader(_Reader):
+    """Query two current, fingerprint-matched catalogs and their signed answers."""
+
+    def __init__(self, destination, *, sr, hifi, hifi_windows=None, hifi_genes=False, hifi_tables=False):
+        require(sr != hifi, "paired reader requires distinct assays")
+        super().__init__(destination, {"sr": sr, "hifi": hifi}, (DB, CATALOG), hifi_windows, hifi_genes, hifi_tables)
+
+
+def verify(destination, assay):
+    """Check the installed files, the recorded withdrawals and any update already seen. The host is not asked."""
+    with _Snapshot(destination, {"single": assay}, (DB,)) as reader:
+        bundle(reader._store.root, reader._descriptor, assay)
+        require(
+            reader._check(mode="offline") == reader._descriptor,
+            "selector changed during verification",
+        )
+        print(updates.notice("offline", reader._checked_at), file=sys.stderr)
+        if any(key.startswith("labs/") for group in ("files", "unavailable_files") for key in reader._descriptor[group]):
+            print("Only the results were checked. genome-sync sync --only lab checks and restores the lab files.", file=sys.stderr)
+        return reader._pins[assay].record["identity"]

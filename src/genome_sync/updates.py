@@ -1,0 +1,307 @@
+"""Track outstanding releases separately from the last successful query."""
+
+import csv
+import hashlib
+import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from itertools import pairwise
+from pathlib import Path
+
+from .journal import QUERIES, UPDATES, WITHDRAWN, identity, require_current, retired
+from .storage import (
+    GUIDE, REPORT, SnapshotStaleWithdrawn, decode, encode, exists, instant, load, put, read, regular, remove, require,
+)
+
+WAITING = b"""# Update waiting
+
+genome-sync has seen a newer release, correction or withdrawal that is not installed here.
+Do not use the files in this folder now, not even an earlier report. Run genome-sync sync --only results.
+When it prints "Sync complete.", open this page again.
+"""
+
+
+def _read(store):
+    path = store.base / QUERIES
+    if not exists(path):
+        return {"check": None, "pending": False, "controls": {}, "checked_at": None, "previous": None}
+    state = load(path)
+    require(set(state) == {"check", "pending", "controls", "checked_at", "previous"}, "invalid query state")
+    if state["checked_at"] is not None:
+        instant(state["checked_at"])
+    return state
+
+
+def unsettled(store):
+    """An update or notice already seen is not installed yet. Every reader stops here."""
+    return _read(store)["pending"] or exists(store.base / UPDATES)
+
+
+def _close(store):
+    """Until the update is settled no page leads to the old report. Its source stays in the release."""
+    if not exists(store.selector):
+        return
+    if exists(store.root / REPORT):
+        remove(store.root / REPORT)
+    guide = store.root / GUIDE
+    # The page of a withdrawal names its reason. Keep it.
+    if not exists(guide) or not read(guide).startswith(WITHDRAWN.encode()):
+        put(guide, WAITING)
+
+
+def _pending(path):
+    return load(path) if exists(path) else {"unread": [], "releases": {}}
+
+
+def _controls(rows):
+    """Every release, withdrawal and correction changes one of these files."""
+    for row in rows:
+        key = row.get("fileName") if isinstance(row, dict) else None
+        if not isinstance(key, str):
+            continue
+        parts = key.split("/")
+        if (len(parts) == 4 and parts[1] == "results"
+                and parts[-1] in ("_COMPLETE.json", "_currency.json", "_WITHDRAWN.json")):
+            yield key, row.get("contentSha1")
+
+
+def start(store, work):
+    # The writer lock comes after withdrawal capture. Remember which check
+    # preceded the listing so a stalled listing cannot take over a newer one.
+    (work / "before").write_bytes(encode(_read(store)))
+
+
+def begin(store, work, *, recapture=False):
+    """A listing with an unseen control must be resolved even if the downloader dies."""
+    try:
+        rows = load(work / "remote.json")
+        if rows == []:
+            (work / "empty").touch()
+            return
+    except (OSError, RuntimeError, ValueError):
+        rows = None  # Let the verifier report malformed remote evidence.
+    with store.visibility(True):
+        state = _read(store)
+        before = load(work / "before")
+        # An interrupted check of a listing that shows nothing new, or of one the
+        # host is deleting, says nothing against the verified local copy.
+        unseen = [[key, checksum] for key, checksum in _controls(rows if isinstance(rows, list) else [])
+                  if key.startswith(store.donor + "/") and (checksum in (None, "", "none")
+                      or checksum not in (state["controls"].get(key), before["controls"].get(key)))]
+        if unseen or rows is None:
+            pending = store.base / UPDATES
+            require(exists(pending) or not state["pending"], "lost pending release evidence")
+            evidence = _pending(pending)
+            for item in unseen:
+                if item not in evidence["unread"]:
+                    evidence["unread"].append(item)
+            put(pending, encode(evidence))
+            state["pending"] = True
+        # A stale or second listing still contributes negative evidence. Only
+        # the initial listing may claim the right to publish, independent of time.
+        if not recapture and state["check"] == before["check"]:
+            state["check"] = work.name
+        elif not unseen and rows is not None:
+            return
+        put(store.base / QUERIES, encode(state))
+        if unsettled(store):
+            _close(store)
+
+
+def captured(store, relative, data):
+    """Under exclusive visibility, discharge only the version actually read."""
+    path = store.base / UPDATES
+    evidence = _pending(path)
+    if not evidence["unread"]:
+        return
+    key = f"{store.donor}/{relative}"
+    checksum = hashlib.sha1(data, usedforsecurity=False).hexdigest()
+    remaining = [[name, pin] for name, pin in evidence["unread"]
+                 if name != key or pin not in (None, "", "none", checksum)]
+    if remaining != evidence["unread"]:
+        put(path, encode(dict(evidence, unread=remaining)))
+
+
+def remember(store, name, published_at):
+    """Bash holds the writer lock throughout preflight, including recapture."""
+    path = store.base / UPDATES
+    unseen, floor, known = _pending(path)["releases"].get(name, (None, 0, None))
+
+    def save(stamp, generation, pin):
+        with store.visibility(True):
+            evidence = _pending(path)
+            evidence["releases"][name] = [stamp, generation, pin]
+            put(path, encode(evidence))
+
+    # Until we can read the signed generation, keep the newest completion time.
+    if not unseen or instant(published_at) > instant(unseen):
+        save(published_at, floor, known)
+
+    def signed(generation, value=None):
+        # A signed generation supersedes this attempt's provisional timestamp.
+        # Keep earlier unresolved completions and pin only after full preflight.
+        if generation < floor or (generation == floor and known):
+            save(unseen, floor, known)
+        else:
+            save(unseen, generation, value)
+
+    return signed
+
+
+def resolved(store, work, active, journal):
+    """Require the observed releases under exclusive visibility before publishing."""
+    state = _read(store)
+    require(state["check"] == work.name, "overlapping update check")
+    path = store.base / UPDATES
+    require(exists(path) or not state["pending"], "lost pending release evidence")
+    evidence = _pending(path)
+    require(not evidence["unread"], "unread update control")
+    for name, (unseen, floor, known) in evidence["releases"].items():
+        if name not in active and name in retired(journal):
+            continue
+        value = active.get(name, {}).get("identity")
+        require(
+            known and value == identity(known) and value["generation"] == floor
+            and (not unseen or instant(value["authorized_at"]) >= instant(unseen)),
+            "unverified newer release",
+        )
+    state["controls"] = dict(_controls(load(work / "remote.json")))
+    return state
+
+
+def checked(store, state):
+    """Clear the independent release evidence last, under the publication lock."""
+    state.update(pending=False, checked_at=datetime.now(UTC).isoformat())
+    put(store.base / QUERIES, encode(state))
+    if exists(store.base / UPDATES):
+        remove(store.base / UPDATES)
+
+
+def refresh(store, assays):
+    """Use the bundled sync without the tool self-upgrade, prompts or SQL in argv."""
+    config = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    try:
+        (Path(config) / "genome-sync" / "config.json").lstat()
+    except FileNotFoundError:
+        return "offline"
+    command = Path(__file__).with_name("download-genome.sh")
+    result = subprocess.run(
+        ["bash", str(command), "sync", "--only", "results", "--yes"],
+        env={
+            **os.environ,
+            "GENOME_SYNC_PYTHON": sys.executable,
+            "GENOME_SYNC_QUERY_ROOT": str(store.root),
+            "GENOME_SYNC_QUERY_DONOR": store.donor,
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if result.returncode == 79:
+        return "offline"
+    if result.returncode == 80:
+        return "hosted_copy_unavailable"
+    if result.returncode:
+        with store.visibility():
+            chain = store.replay()
+            require_current(chain[next(reversed(chain))], assays)
+        raise SnapshotStaleWithdrawn("update not verified, run genome-sync to inspect")
+    return "current"
+
+
+def _changes(before, after):
+    changes = []
+    for name, stream in sorted(after["streams"].items()):
+        old = before["streams"].get(name, {})
+        prior = old.get("reserved")
+        current = stream["reserved"]
+        if current != prior:
+            changes.append({"assay": name, "release": current, "previous": prior})
+        if stream["minimum_generation"] != old.get("minimum_generation", 0):
+            changes.append({"assay": name, "minimum_generation": stream["minimum_generation"]})
+        previous = old.get("withdrawals", {})
+        for kind in ("entries", "corrections"):
+            for target, value in stream["withdrawals"][kind].items():
+                if previous.get(kind, {}).get(target) != value:
+                    changes.append({"assay": name, kind: {target: value}})
+    notices = after["history"]["withdrawals"]
+    for key in sorted(notices.keys() - before["history"]["withdrawals"].keys()):
+        changes.append({"notice": notices[key]})
+    return changes
+
+
+def _details(root, descriptor, changes):
+    """Only the matching active publication may supply details for a release.
+
+    Its list starts at the release before it. It cannot speak for a release that this store skipped."""
+    for change in changes:
+        if not change.get("release"):
+            continue
+        record = descriptor["active_results"].get(change["assay"])
+        active = record and record["identity"] == change["release"]
+        first, last = (change[side] and change[side]["generation"] for side in ("previous", "release"))
+        covered = active and first and last == first + 1
+        if first and not covered:
+            change["warning"] = (f"No change list covers generation {first} to {last}. "
+                                 "Check every earlier answer against the current folder and report.")
+        if not active:
+            continue
+        for name in ("CHANGES.md", "changes.tsv"):
+            key = f"{record['local_path']}/{name}"
+            if key in descriptor["files"]:
+                change[name] = key
+        if covered and "changes.tsv" in change:
+            key = change["changes.tsv"]
+            # JSON fields occupy one physical line. Keep only unsigned confirmation rows.
+            # A signed row can exceed csv's field limit or span megabytes of coverage.
+            digest = hashlib.sha256()
+            lines = []
+            with regular(root / key) as stream:
+                for number, line in enumerate(stream):
+                    digest.update(line)
+                    if not number or line.startswith(b"confirmation\t"):
+                        lines.append(line.decode())
+            require(digest.hexdigest() == descriptor["files"][key]["sha256"], "changes.tsv mismatch")
+            for row in csv.DictReader(lines, delimiter="\t"):
+                change.setdefault("unsigned_confirmations", []).append(dict(
+                    question=row["question"], gene=row["gene"], before=decode(row["before"]), after=decode(row["after"]),
+                ))
+
+
+def notice(mode, checked_at):
+    """The date of the last check goes with every answer that the host did not confirm."""
+    return (f"{mode.replace('_', ' ')}. Last successful results check {checked_at or 'unknown'}. "
+            "Newer corrections may exist.")
+
+
+def status(store, chain, mode, descriptor, *, deliver=None, answered=None):
+    """Read or advance the last successful query under the reader's visibility lock.
+
+    An open reader also hears every change since its own last answer, even if
+    another reader has already moved the shared cursor past it."""
+    if unsettled(store):
+        raise SnapshotStaleWithdrawn("update not verified, run genome-sync to retry")
+    state = _read(store)
+    if deliver is None:
+        return state["checked_at"]
+    checked_at = state["checked_at"]
+    prior = state["previous"]
+    latest = next(reversed(chain))
+    require(prior is None or prior in chain, "previous query missing from journal")
+    changes = []
+    keys = list(chain)
+    start = min((keys.index(key) for key in (prior, answered) if key), default=-1)
+    for before, after in pairwise(keys[start:]):
+        changes.extend(_changes(chain[before], chain[after]))
+    _details(store.root, descriptor, changes)
+    warning = None
+    if mode != "current":
+        warning = notice(mode, checked_at)
+        print(warning, file=sys.stderr)
+    result = deliver(dict(mode=mode, checked_at=checked_at, warning=warning,
+                          first_query=prior is None, changes=changes))
+    if prior != latest:
+        state["previous"] = latest
+        put(store.base / QUERIES, encode(state))
+    return result

@@ -1,0 +1,201 @@
+"""Console entry point for the bundled genome-sync Bash client.
+
+Donors run this once every few months and never upgrade anything by hand, so the
+client refreshes itself from the published source before each sync and before any
+step on the data. The refresh is deliberately best-effort: uv resolves the tracked
+branch on every call, but the already-installed client runs with no resolution at
+all, so an unreachable GitHub costs the donor a newer client — never the ability
+to synchronize data that lives in B2.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from importlib import metadata, resources
+from pathlib import Path
+from typing import NoReturn
+
+# Donors track `released`, never `main`. `main` is a candidate branch: a commit only
+# reaches a donor once `just donor-client-release` (in the genomics repo) has run both
+# this package's suite and the producer-consumer contract suite against it. That gate
+# exists because a commit can pass this repository's tests and still be wrong — the
+# 2026-08-06 prefetch change leaked b2 processes and only the contract suite caught it.
+# Rollback is `git branch -f released <good-sha>`, with no new code.
+SOURCE = "git+https://github.com/markusstrasser/genome-sync@released"
+DISABLE_VARIABLE = "GENOME_SYNC_NO_SELF_UPDATE"
+# The engine's embedded Python runs on this interpreter: the one uv resolved for the
+# package (requires-python >= 3.12). Without it the engine falls back to the donor's
+# first `python3`, which on stock macOS is 3.9 and broke repeat syncs (2026-10-14).
+INTERPRETER_VARIABLE = "GENOME_SYNC_PYTHON"
+# A stopped download is harmless, so a slow line gets time. A new version must start faster.
+DOWNLOAD_LIMIT_SECONDS = 600
+START_LIMIT_SECONDS = 60
+
+
+def _is_development_checkout() -> bool:
+    """True when imported from the source tree rather than an installed tool.
+
+    An installed wheel lives at `<env>/lib/pythonX.Y/site-packages/genome_sync/`,
+    whose grandparent holds no `pyproject.toml`. The `src/genome_sync/` checkout's
+    grandparent is the repository root, which does. Refreshing from there would
+    install the published client over a developer's working copy.
+    """
+
+    return (Path(__file__).resolve().parents[2] / "pyproject.toml").is_file()
+
+
+def _refresh_from_source() -> None:
+    """Best-effort upgrade to the newest published client.
+
+    Every failure mode here is non-fatal by design: no `uv`, no network, a GitHub
+    outage, a timeout, or a broken publish must not stop a donor from syncing the
+    client they already have. uv removes the installed command before it downloads
+    the new one, so a slow line could leave no command at all. Every download
+    therefore goes to a separate place, and Ctrl-C there goes on with the installed
+    client. The switch happens only for a new commit whose command starts there. It
+    needs no network, has no time limit and does not hear Ctrl-C. A version that
+    starts can update itself again, so a later repair still arrives.
+    """
+
+    if os.environ.get(DISABLE_VARIABLE):
+        return
+    if _is_development_checkout():
+        return
+    uv_executable = shutil.which("uv")
+    if uv_executable is None:
+        return
+
+    def install(source: str, *options: str, place: dict[str, str] | None = None, **run: int) -> None:
+        command = [uv_executable, "tool", "install", "--force", "--quiet", *options, source]
+        subprocess.run(command, env={**os.environ, **(place or {})}, capture_output=True, check=True, **run)
+
+    def commit(record: str | None) -> str | None:
+        return json.loads(record)["vcs_info"]["commit_id"] if record else None
+
+    def starts(command: str) -> bool:
+        try:
+            environment = {**os.environ, DISABLE_VARIABLE: "1"}
+            return not subprocess.run([command, "--help"], env=environment, timeout=START_LIMIT_SECONDS, capture_output=True).returncode
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    print("Checking for a new version of genome-sync and downloading it if there is one. "
+          "Ctrl-C goes on with the installed one.", file=sys.stderr, flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="genome-sync-", ignore_cleanup_errors=True) as stage:
+            install(SOURCE, timeout=DOWNLOAD_LIMIT_SECONDS, place={"UV_TOOL_DIR": f"{stage}/tools", "UV_TOOL_BIN_DIR": f"{stage}/bin"})
+            [record] = Path(stage).glob("tools/genome-sync/lib/python*/site-packages/genome_sync-*.dist-info/direct_url.json")
+            new = commit(record.read_text())
+            if new == commit(metadata.distribution("genome-sync").read_text("direct_url.json")):
+                return
+            if not starts(f"{stage}/bin/genome-sync"):
+                print("The new version of genome-sync does not start. The installed version runs.", file=sys.stderr)
+                return
+        ctrl_c = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            install(f"{SOURCE.rpartition('@')[0]}@{new}", "--offline", start_new_session=True)
+        finally:
+            signal.signal(signal.SIGINT, ctrl_c)
+    except KeyboardInterrupt:
+        print("The installed version runs.", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError):
+        print("genome-sync could not update itself. The installed version runs.", file=sys.stderr)
+
+
+def _local(arguments: list[str]) -> NoReturn:
+    """Offline inspection and repair never refresh the tool or contact B2."""
+    from .activation import collect, rebind, recover
+    from .reader import verify
+
+    parser = argparse.ArgumentParser(prog="genome-sync local")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    for name in ("verify", "recover", "rebind", "collect"):
+        command = commands.add_parser(name)
+        command.add_argument("destination", type=Path)
+        if name == "verify":
+            command.add_argument("assay")
+        if name == "collect":
+            command.add_argument("--prune", action="store_true")
+    args = parser.parse_args(arguments)
+    try:
+        if args.operation == "verify":
+            print(json.dumps(verify(args.destination, args.assay), sort_keys=True))
+        elif args.operation == "collect":
+            for folder in collect(args.destination, prune=args.prune):
+                print(f"Leased generation kept at {folder}")
+        elif args.operation == "recover":
+            recover(args.destination)
+        else:
+            rebind(args.destination)
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError, ImportError) as exc:
+        parser.exit(1, f"genome-sync: {exc}\n")
+    raise SystemExit(0)
+
+
+def _query(arguments: list[str]) -> NoReturn:
+    """Read the SQL locally. No query, paths or result values go to the publisher."""
+    from .journal import PlanWithdrawn
+    from .reader import CATALOG, DB, PairedReader, Reader
+
+    parser = argparse.ArgumentParser(prog="genome-sync query", description="Read one SELECT from stdin.")
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("assay", help="assay ID, or short-read ID with --hifi")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--catalog", action="store_true", help="use the unsigned evidence catalog")
+    mode.add_argument("--hifi", help="join the matching HiFi assay")
+    args = parser.parse_args(arguments)
+    try:
+        sql = sys.stdin.read()
+        reader = (
+            PairedReader(args.destination, sr=args.assay, hifi=args.hifi)
+            if args.hifi else Reader(args.destination, args.assay, database=CATALOG if args.catalog else DB)
+        )
+
+        def deliver(rows, freshness):
+            print(json.dumps({"freshness": freshness, "rows": rows}, default=str, allow_nan=False), flush=True)
+
+        with reader:
+            reader._query(sql, None, deliver)
+    except PlanWithdrawn as exc:
+        parser.exit(1, f"genome-sync: query withheld. {exc}\n")
+    except Exception:
+        parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")
+    raise SystemExit(0)
+
+
+def main() -> NoReturn:
+    """Refresh the client, then replace this process with Bash running it."""
+
+    if sys.argv[1:2] == ["local"]:
+        _local(sys.argv[2:])
+    if sys.argv[1:2] == ["query"]:
+        _query(sys.argv[2:])
+    bash = shutil.which("bash")
+    if bash is None:
+        print("error: genome-sync requires Bash", file=sys.stderr)
+        raise SystemExit(127)
+
+    # `--help` stays instant, and the refresh cannot mask a usage error.
+    arguments = sys.argv[1:]
+    if not any(argument in {"-h", "--help", "-n", "--dry-run"} for argument in arguments):
+        _refresh_from_source()
+
+    # Resolved after the refresh so the exec picks up replaced bytes. A refresh
+    # that changes this file takes effect now; one that changes the Python
+    # wrapper takes effect on the next invocation.
+    bundled_script = resources.files("genome_sync").joinpath("download-genome.sh")
+    with resources.as_file(bundled_script) as script_path:
+        if not script_path.is_file():
+            print(f"error: bundled client is missing: {script_path}", file=sys.stderr)
+            raise SystemExit(127)
+        os.environ[INTERPRETER_VARIABLE] = sys.executable
+        os.execv(bash, [bash, str(script_path), *arguments])
+
+    raise AssertionError("os.execv returned unexpectedly")

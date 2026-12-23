@@ -1,0 +1,1088 @@
+"""Bind unmodified logical deliveries and publish exactly one donor descriptor."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import shutil
+import stat
+import uuid
+from copy import deepcopy
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from . import updates
+from .controls import check_codec
+from .journal import (
+    COUNTERS,
+    JOURNAL,
+    PENDING,
+    SEQUENCE,
+    Journal,
+    admit,
+    assay_id,
+    eligible,
+    epoch_floor,
+    identity,
+    ledger,
+    retired,
+    veto,
+)
+from .native import DB, INSTALL, LEASE, inner
+from .storage import (
+    BASE,
+    GUIDE,
+    HISTORY,
+    REPORT,
+    SCHEMA,
+    SELECTOR,
+    Refused,
+    SnapshotStaleWithdrawn,
+    check,
+    children,
+    copy,
+    decode,
+    digest,
+    directory,
+    distinct,
+    encode,
+    exists,
+    fields,
+    hexdigest,
+    integer,
+    load,
+    lock,
+    members,
+    private_copy,
+    put,
+    read,
+    regular,
+    remote_path,
+    remove,
+    require,
+    sha,
+    source_path,
+    sync,
+)
+
+MANIFEST = "manifest.json"
+RECEIPT = "install.json"
+MARKER = "_COMPLETE.json"
+BUCKET = "computational-genomics"
+
+
+def target(root, name, record):
+    return (
+        root
+        / BASE
+        / assay_id(name)
+        / "generations"
+        / hexdigest(record["install_id"], 32)
+    )
+
+
+def local(name, install):
+    return f"results/{assay_id(name)}/{hexdigest(install, 32)}"
+
+
+def binding_pin(manifest, name, value):
+    selected = {
+        mode: item
+        for mode, item in manifest["assay_bindings"].items()
+        if item["assay_id"] == name
+    }
+    require(
+        len(selected) == 1
+        and next(iter(selected.values()))["plan_sha256"] == value["plan_sha256"],
+        "assay binding differs from completion",
+    )
+    return digest(selected)
+
+
+def claims_for(state, sample):
+    # A stream may retire, but its denials still protect this sample.
+    dates, entries, corrections = [], {}, {}
+    for _, stream in sorted(state["streams"].items()):
+        if stream["sample_id"] != sample:
+            continue
+        claims = stream["withdrawals"]
+        dates.append(claims["as_of"])
+        for key, reason in claims["entries"].items():
+            entries.setdefault(key, reason)
+        for key, edges in claims["corrections"].items():
+            for old, note in edges.items():
+                corrections.setdefault(key, {}).setdefault(old, note)
+    require(dates, "missing withdrawal ledger")
+    return ledger({"as_of": max(dates), "entries": entries, "corrections": corrections})
+
+
+def require_epoch(state, manifest):
+    epoch = manifest["e_kernel"]["install"]["withdrawal_epoch"]
+    floor = epoch_floor(state, manifest["sample_id"])
+    if floor is not None and epoch < floor:
+        raise SnapshotStaleWithdrawn("withdrawal epoch rollback")
+    return epoch
+
+
+def participants(manifest, active, state):
+    require_epoch(state, manifest)
+    for mode, item in manifest["assay_bindings"].items():
+        name, plan = item["assay_id"], item["plan_sha256"]
+        veto(state, name, plan)
+        require(name in active, "missing participating assay")
+        value = active[name]["identity"]
+        require(
+            value["plan_sha256"] == plan
+            and value["sample_id"] == manifest["sample_id"],
+            "participating plan mismatch",
+        )
+        if state["streams"][name]["reserved"] == value:
+            require(
+                digest({mode: item}) == state["streams"][name]["binding_sha256"],
+                "participating calls mismatch",
+            )
+        if value["generation"] < state["streams"][name]["minimum_generation"]:
+            raise SnapshotStaleWithdrawn("below minimum generation")
+
+
+def bundle(root, descriptor, name, *, verify=True, referenced=None):
+    """Reconstruct both inventories from their exact bytes, including on rebind."""
+    from .assets import validate_assets
+
+    record = descriptor["active_results"][name]
+    path = record["local_path"]
+    require(path == local(name, record["install_id"]), "activation path")
+    source = root / path
+    candidate = record["identity"]
+    marker_bytes = read(source / MARKER, candidate["completion_sha256"])
+    marker = decode(marker_bytes)
+    outer_bytes = read(
+        source / MANIFEST, descriptor["files"][f"{path}/{MANIFEST}"]["sha256"]
+    )
+    outer = decode(outer_bytes)
+    fields(outer, "schema_version donor_id sample_id assay_id objects object_count object_bytes transport_codec")
+    fields(marker, "schema_version donor_id sample_id assay_id plan_sha256 destination "
+           "object_set_sha256 object_count object_bytes published_at")
+    check_codec(outer["transport_codec"])
+    donor, sample = descriptor["donor"], candidate["sample_id"]
+    require(
+        marker["schema_version"] == "donor-results-completion/v5"
+        and marker["destination"]
+        == {
+            "sink": "b2",
+            "bucket": descriptor["bucket"],
+            "prefix": f"{donor}/results/{name}",
+            "representation": "flat",
+        }
+        and outer["schema_version"] == "donor-root-export-manifest/v5"
+        and all(
+            (item["sample_id"], item["donor_id"], item["assay_id"])
+            == (sample, donor, name)
+            for item in (marker, outer)
+        ),
+        "control scope",
+    )
+    require(
+        candidate["plan_sha256"] == marker["plan_sha256"]
+        and candidate["authorized_at"] == marker["published_at"],
+        "publication mismatch",
+    )
+    pins = {
+        MANIFEST: (len(outer_bytes), sha(outer_bytes)),
+        MARKER: (len(marker_bytes), sha(marker_bytes)),
+    }
+    stored = [{"path": MANIFEST, "bytes": len(outer_bytes), "sha256": sha(outer_bytes)}]
+    transports = {}
+    for raw in outer["objects"]:
+        fields(raw, "path bytes sha256" + (
+            " encoding logical_path logical_bytes logical_sha256" if "encoding" in raw else ""
+        ))
+        item = {
+            "path": remote_path(raw["path"], suffix=True),
+            "bytes": integer(raw["bytes"]),
+            "sha256": hexdigest(raw["sha256"]),
+        }
+        stored.append(item)
+        if "encoding" in raw:
+            rel = remote_path(raw["logical_path"], suffix=True)
+            require(
+                raw["encoding"] == "zstd" and raw["path"] == rel + ".zst",
+                "transport path",
+            )
+            pin = integer(raw["logical_bytes"]), hexdigest(raw["logical_sha256"])
+            transports[rel] = item
+        else:
+            rel, pin = item["path"], (item["bytes"], item["sha256"])
+        require(
+            rel not in pins and rel not in {"_WITHDRAWN.json", "_currency.json"}, "duplicate or reserved object"
+        )
+        pins[rel] = pin
+    distinct(pins)
+    total = sum(item["bytes"] for item in stored)
+    require(
+        integer(outer["object_count"]) == len(stored) - 1
+        and integer(outer["object_bytes"]) == total - len(outer_bytes)
+        and integer(marker["object_count"]) == len(stored)
+        and integer(marker["object_bytes"]) == total
+        and sha(encode(sorted(stored, key=lambda row: row["path"]), wire=True))
+        == marker["object_set_sha256"],
+        "marker binding",
+    )
+    require("v6/manifest.json" in pins, "missing v6 manifest")
+    files = descriptor["files"]
+    shared = {source_path(k, pins[k][1]) for k in pins if k.startswith("sources/")}
+    if referenced is not None:
+        referenced.update(shared)
+    bundled = pins.keys() - shared
+    require(
+        {key for key in files if key.startswith(path + "/")}
+        == {f"{path}/{key}" for key in bundled},
+        "descriptor membership",
+    )
+    for key in ("unavailable_files", "omitted_files"):
+        require(
+            not any(item.startswith(path + "/") for item in descriptor[key]),
+            "incomplete materialization",
+        )
+    for rel, (size, h) in pins.items():
+        key = rel if rel in shared else f"{path}/{rel}"
+        require(key in files, "missing result or shared source")
+        row = files[key]
+        require(
+            integer(row["size"]) == size and row["sha256"] == h, "logical pin mismatch"
+        )
+        if rel in transports:
+            transport = row["transport"]
+            stored_item = transports[rel]
+            require(
+                row["remote_sha1"] is None
+                and row["proof"]
+                in {
+                    "activated_plan_logical_sha256_verified",
+                    "activated_plan_zstd_decoded_sha256_verified",
+                }
+                and transport["encoding"] == "zstd"
+                and transport["path"] == (
+                    stored_item["path"] if rel in shared else f"results/{name}/{stored_item['path']}"
+                )
+                and (transport["bytes"], transport["sha256"])
+                == (stored_item["bytes"], stored_item["sha256"]),
+                "missing zstd proof",
+            )
+        else:
+            require(
+                row["proof"] == "activated_plan_sha256_verified"
+                and "transport" not in row,
+                "unbound file",
+            )
+        if verify or rel in {"CHANGES.md", "changes.tsv"}:
+            check(root / key, h, size)
+    require(members(source) == bundled, "bundle membership")
+    data = read(source / "v6" / MANIFEST, pins["v6/manifest.json"][1])
+    manifest, required = inner(data, donor, sample)
+    require(
+        {
+            key[3:]: pin
+            for key, pin in pins.items()
+            if key.startswith("v6/") and key != "v6/manifest.json"
+        }
+        == required,
+        "inner inventory differs from logical objects",
+    )
+    validate_assets(source, pins, manifest, verify=verify)
+    value = identity(
+        {
+            "sample_id": sample,
+            "plan_sha256": marker["plan_sha256"],
+            "authorized_at": marker["published_at"],
+            "completion_sha256": sha(marker_bytes),
+            "generation": manifest["generation"],
+            "manifest_sha256": sha(data),
+        }
+    )
+    return value, manifest
+
+
+def binding(base, claims, data):
+    return sha(encode([str(base), claims]) + data)
+
+
+def receipt_at(folder, record, donor, chain, *, moved=False):
+    value = identity(record["identity"])
+    raw = read(folder / RECEIPT, hexdigest(record["receipt_sha256"]))
+    receipt = decode(raw)
+    fields(
+        receipt,
+        "schema donor_id generation sequence binding root answers_sha256 manifest_sha256 withdrawals journal_sha256",
+    )
+    require(
+        receipt["schema"] == INSTALL
+        and raw == encode(receipt)
+        and integer(receipt["sequence"], 1)
+        <= integer(load(folder.parents[2] / SEQUENCE), 1)
+        and isinstance(receipt["root"], str),
+        "invalid install receipt",
+    )
+    uri = urlsplit(receipt["root"])
+    original = Path(unquote(uri.path))
+    require(
+        original.is_absolute()
+        and original.as_uri() == receipt["root"]
+        and original.parts[-4:] == folder.parts[-4:],
+        "invalid receipt URI",
+    )
+    require(moved or original == folder, "store moved, rebind required")
+    require(
+        receipt["donor_id"] == donor
+        and integer(receipt["generation"], 1) == value["generation"]
+        and receipt["manifest_sha256"] == value["manifest_sha256"]
+        and hexdigest(receipt["journal_sha256"]) in chain
+        and receipt["withdrawals"]
+        == claims_for(chain[receipt["journal_sha256"]], value["sample_id"]),
+        "uncovered receipt",
+    )
+    data = read(folder / MANIFEST, value["manifest_sha256"])
+    manifest = decode(data)
+    require(
+        receipt["answers_sha256"] == manifest["answers"]["sha256"]
+        and receipt["withdrawals"] == manifest["withdrawals"]
+        and receipt["binding"]
+        == binding(original.parent.parent, receipt["withdrawals"], data),
+        "receipt binding",
+    )
+    return receipt
+
+
+def integrity(folder, record, donor, chain, *, spool=None):
+    receipt = receipt_at(folder, record, donor, chain)
+    value = record["identity"]
+    manifest, pins = inner(
+        read(folder / MANIFEST, value["manifest_sha256"]), donor, value["sample_id"]
+    )
+    require(
+        manifest["generation"] == value["generation"]
+        and members(folder) == set(pins) | {MANIFEST, RECEIPT, LEASE},
+        "installed membership",
+    )
+    check(folder / LEASE, sha(b""), 0)
+    for rel, (size, h) in pins.items():
+        if spool is not None and rel == DB:
+            private_copy(folder / rel, spool / rel, h)
+            require((spool / rel).stat().st_size == size, f"size mismatch {rel}")
+        else:
+            check(folder / rel, h, size)
+    return receipt, manifest
+
+
+def choose_install(root, prior, name, value, state, chain, dry):
+    """Reuse verified published bytes, or resume only a private unfinished transfer."""
+    active = prior.get("active_results", {}).get(name)
+    claims = claims_for(state, value["sample_id"])
+    if (
+        prior.get("location") == str(root)
+        and active
+        and active.get("identity") == value
+    ):
+        try:
+            observed, _ = bundle(root, prior, name)
+            receipt, _ = integrity(
+                target(root, name, active), active, state["donor_id"], chain
+            )
+            if observed == value and receipt["withdrawals"] == claims:
+                return active["install_id"]
+        except (Refused, FileNotFoundError):
+            # Never repair in place. Select a fresh private destination.
+            pass
+    path = root / BASE / name / "candidate.json"
+    key = digest([value, claims])
+    if exists(path):
+        candidate = load(path)
+        install = hexdigest(candidate["install_id"], 32)
+        protected = {
+            x["install_id"] for x in prior.get("prior_installs", {}).get(name, ())
+        }
+        if active:
+            protected.add(active.get("install_id"))
+        if candidate["key"] != key and not prior and not dry:
+            # Until a selector exists this marker is the only ownership
+            # record for the partial transfer. Never orphan it on a retry.
+            require(
+                discard(
+                    path.parent / "generations" / install,
+                    root / local(name, install),
+                ),
+                "unfinished candidate still leased",
+            )
+        if candidate["key"] == key and install not in protected:
+            generation = path.parent / "generations" / install
+            transfer = root / local(name, install)
+            if not dry and exists(transfer):
+                # A copy killed before its rename leaves a file that the exact
+                # membership check would refuse on every later attempt.
+                for rel in members(transfer):
+                    if re.fullmatch(r"\.genome-temp-[0-9a-f]{32}", Path(rel).name):
+                        remove(transfer / rel)
+            if not exists(generation) or dry:
+                return install
+            # Keep the verified transfer and rebuild the unpublished generation.
+            with Journal(root, state["donor_id"]).visibility(True):
+                if discard(generation, None):
+                    return install
+    install = uuid.uuid4().hex
+    require(not exists(root / local(name, install)), "install id collision")
+    if not dry:
+        put(path, encode({"key": key, "install_id": install}))
+    return install
+
+
+def prepare(root, descriptor, name, chain):
+    current = chain[next(reversed(chain))]
+    record = descriptor["active_results"][name]
+    value, manifest = bundle(root, descriptor, name)
+    admit(current, name, value, chain, binding_pin(manifest, name, value))
+    require_epoch(current, manifest)
+    claims = claims_for(current, value["sample_id"])
+    require(value == record["identity"], "candidate changed")
+    if claims != manifest["withdrawals"]:
+        raise SnapshotStaleWithdrawn("withdrawals require a refreshed native delivery")
+    folder = target(root, name, record)
+    require(not exists(folder), "install id collision")
+    source = root / record["local_path"] / "v6"
+    put(folder / LEASE, b"", 0o400)
+    data = read(source / MANIFEST, value["manifest_sha256"])
+    put(folder / MANIFEST, data, 0o400)
+    for path, expected in manifest["e_kernel"]["manifest"]["files"].items():
+        if path != LEASE:
+            copy(source / path, folder / path, expected)
+    # Allocate before sealing, under the payload writer mutex. Gaps are safe.
+    counter = root / BASE / SEQUENCE
+    sequence = 1 + (integer(load(counter)) if exists(counter) else 0)
+    put(counter, encode(sequence))
+    receipt = {
+        "schema": INSTALL,
+        "donor_id": descriptor["donor"],
+        "generation": value["generation"],
+        "sequence": sequence,
+        "binding": binding(folder.parent.parent, claims, data),
+        "root": folder.as_uri(),
+        "answers_sha256": manifest["answers"]["sha256"],
+        "manifest_sha256": value["manifest_sha256"],
+        "withdrawals": claims,
+        "journal_sha256": next(reversed(chain)),
+    }
+    put(folder / RECEIPT, encode(receipt), 0o400)
+    descriptor["active_results"][name] = dict(
+        identity=value,
+        local_path=record["local_path"],
+        install_id=record["install_id"],
+        receipt_sha256=digest(receipt),
+        remote_activation_validated=True,
+        local_materialization_complete=True,
+        **dict.fromkeys(COUNTERS, 0),
+    )
+    integrity(folder, descriptor["active_results"][name], descriptor["donor"], chain)
+
+
+def check_shared(descriptor, referenced):
+    require(
+        referenced == {path for path in descriptor["files"] if path.startswith("sources/")},
+        "shared sources outside active inventories",
+    )
+
+
+def heads(store, chain, *, moved=False, verify_report=False):
+    from .controls import validate_local
+
+    descriptor = load(store.selector)
+    validate_local(store.root, descriptor, store.donor, BUCKET)
+    state = chain[next(reversed(chain))]
+    require(
+        descriptor["schema"] == SCHEMA
+        and descriptor["tool"] == "download-genome.sh"
+        and descriptor["bucket"] == BUCKET
+        and descriptor["donor"] == store.donor,
+        "descriptor scope",
+    )
+    require(
+        moved or descriptor["location"] == str(store.root),
+        "store moved, rebind required",
+    )
+    anchored = chain[descriptor["journal_sha256"]]
+    active = descriptor["active_results"]
+    require(descriptor["prior_installs"].keys() == active.keys(), "prior install scope")
+    require(
+        integer(descriptor["file_count"]) == len(descriptor["files"]),
+        "file count mismatch",
+    )
+    require(
+        previous(descriptor, descriptor) == descriptor["prior_installs"],
+        "invalid prior manifests",
+    )
+    tombstones = retired(state)
+    referenced = set()
+    reserved = {k for k, v in state["streams"].items() if v["reserved"]}
+    if active.keys() - tombstones != reserved - tombstones:
+        raise SnapshotStaleWithdrawn("missing assay or uncommitted floor")
+    for name, record in active.items():
+        stream = state["streams"][name]
+        if record["identity"] != stream["reserved"]:
+            raise SnapshotStaleWithdrawn("uncommitted floor")
+        if name in tombstones:
+            continue
+        eligible(record)
+        fields(
+            record,
+            "identity install_id local_path receipt_sha256 remote_activation_validated "
+            "local_materialization_complete " + " ".join(COUNTERS),
+        )
+        value = identity(record["identity"])
+        require(
+            record["local_path"] == local(name, record["install_id"]), "activation path"
+        )
+        veto(state, name, value["plan_sha256"])
+        if value["generation"] < stream["minimum_generation"]:
+            raise SnapshotStaleWithdrawn("below minimum generation")
+        require(value == anchored["streams"][name]["reserved"], "uncommitted floor")
+        observed, manifest = bundle(store.root, descriptor, name, verify=False, referenced=referenced)
+        participants(manifest, active, state)
+        require(
+            stream.get("withdrawal_epoch")
+            == manifest["e_kernel"]["install"]["withdrawal_epoch"],
+            "unbound withdrawal epoch",
+        )
+        require(
+            binding_pin(manifest, name, value) == stream["binding_sha256"],
+            "changed assay binding",
+        )
+        require(observed == value, "unbound descriptor")
+        folder = target(store.root, name, record)
+        receipt = receipt_at(folder, record, store.donor, chain, moved=moved)
+        if receipt["withdrawals"] != claims_for(state, value["sample_id"]):
+            raise SnapshotStaleWithdrawn("withdrawn snapshot")
+    if active.keys().isdisjoint(tombstones):
+        check_shared(descriptor, referenced)
+    # While an update is open there is no current report. The next sync also clears one that an interruption left.
+    if verify_report and not updates.unsettled(store):
+        expected = None
+        if descriptor["journal_sha256"] == next(reversed(chain)) and active.keys().isdisjoint(tombstones):
+            expected = current_report(store.root, descriptor)
+        observed = read(store.root / REPORT) if exists(store.root / REPORT) else None
+        require(expected == observed, "current report mismatch")
+    return descriptor
+
+
+def previous(prior, descriptor):
+    history = {}
+    for name, current in descriptor["active_results"].items():
+        old = prior.get("active_results", {}).get(name)
+        entries = []
+        if old:
+            entries = [
+                {
+                    "install_id": old["install_id"],
+                    "manifest_sha256": old["identity"]["manifest_sha256"],
+                },
+                *prior["prior_installs"][name],
+            ]
+        seen = {current["identity"]["manifest_sha256"]}
+        history[name] = []
+        for item in entries:
+            fields(item, "install_id manifest_sha256")
+            hexdigest(item["install_id"], 32)
+            h = hexdigest(item["manifest_sha256"])
+            if h not in seen and len(history[name]) < 2:
+                history[name].append(item)
+                seen.add(h)
+    return history
+
+
+def publish(store, chain, prior, descriptor, *, results=True, work=None):
+    state = deepcopy(chain[next(reversed(chain))])
+    active = descriptor["active_results"]
+    if prior:
+        require(
+            prior["schema"] == SCHEMA and previous(prior, prior) == prior["prior_installs"],
+            "invalid prior manifests",
+        )
+    if results:
+        needed = set(prior.get("active_results", {})) | {
+            k for k, v in state["streams"].items() if v["reserved"]
+        }
+        require(
+            needed - retired(state) <= active.keys(),
+            "missing previously active assay",
+        )
+        referenced = set()
+        for name, record in active.items():
+            eligible(record)
+            value, manifest = bundle(store.root, descriptor, name, referenced=referenced)
+            require(value == record["identity"], "candidate changed")
+            pin = binding_pin(manifest, name, value)
+            admit(state, name, value, chain, pin)
+            receipt, _ = integrity(
+                target(store.root, name, record), record, store.donor, chain
+            )
+            stream = state["streams"][name]
+            require(
+                receipt["withdrawals"] == claims_for(state, value["sample_id"]),
+                "stale staged ledger",
+            )
+            stream.update(
+                generation_floor=value["generation"],
+                reserved=value,
+                binding_sha256=pin,
+                withdrawal_epoch=require_epoch(state, manifest),
+            )
+        check_shared(descriptor, referenced)
+        for name, record in active.items():
+            raw = read(
+                target(store.root, name, record) / MANIFEST,
+                record["identity"]["manifest_sha256"],
+            )
+            participants(decode(raw), active, state)
+    else:
+        require(active == prior.get("active_results", {}), "unselected results changed")
+    descriptor.update(schema=SCHEMA, prior_installs=previous(prior, descriptor))
+    descriptor["protected_local_paths"] = sorted(
+        {BASE + "/", HISTORY, SELECTOR, GUIDE, REPORT, *(f"results/{name}/" for name in active)}
+    )
+    with store.visibility(True):
+        # Only the sync that settles an open update may lead to a report again. A rebind cannot.
+        waiting = not (results and work is not None) and updates.unsettled(store)
+        report = current_report(store.root, descriptor) if results and not waiting else None
+        require(
+            store.replay() == chain
+            and (load(store.selector) if exists(store.selector) else {}) == prior,
+            "local state changed",
+        )
+        if results and work is not None:
+            check = updates.resolved(store, work, active, state)
+        descriptor["journal_sha256"] = (
+            store.record(chain, state) if results else prior.get("journal_sha256", next(reversed(chain)))
+        )
+        # A rebind can change paths without changing the journal. Never let
+        # the old projection survive the selector swap, even after a crash.
+        # An identical one stays, so a full disk cannot take it away.
+        same = report is not None and exists(store.root / REPORT) and read(store.root / REPORT) == report
+        if results and not same and exists(store.root / REPORT):
+            remove(store.root / REPORT)
+        put(store.selector, encode(descriptor))
+        if report is not None and not same:
+            put(store.root / REPORT, report)
+        guides(store.root, descriptor, waiting)
+        if results and work is not None:
+            updates.checked(store, check)
+
+
+def reopen(store, chain, descriptor):
+    """A question settled the check without a new release. Lead to the verified report again."""
+    if descriptor["journal_sha256"] == next(reversed(chain)):
+        if (report := current_report(store.root, descriptor)) is not None:
+            put(store.root / REPORT, report)
+    guides(store.root, descriptor)
+
+
+OFFLINE = ("Without a connection you may still use this copy if genome-sync local verify passes. "
+           "Give the date of the last check and say that newer corrections may exist. "
+           "Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed.")
+
+
+def current_report(root, descriptor):
+    """Derive one current view only from verified active publications."""
+    sections = {}
+    missing = []
+    for name, record in sorted(descriptor["active_results"].items()):
+        path = record["local_path"]
+        key = f"{path}/donor_report.txt"
+        if key not in descriptor["files"]:
+            missing.append(name)
+            continue
+        value = record["identity"]
+        manifest_hash = value["manifest_sha256"]
+        report_hash = descriptor["files"][key]["sha256"]
+        manifest = decode(read(root / path / "v6/manifest.json", manifest_hash))
+        text = read(root / key, report_hash)
+        # Same sample or matching prose alone is not evidence of pairing.
+        if (manifest_hash, report_hash) in sections:
+            continue
+        scopes = ", ".join(
+            f"{binding['assay_id']} ({mode})" for mode, binding in sorted(manifest["assay_bindings"].items())
+        )
+        section = (
+            f"Assays covered: {scopes}\n"
+            f"Sample: {value['sample_id']} · generation {value['generation']} · "
+            f"as of {manifest['withdrawals']['as_of']}\n"
+            f"Manifest SHA-256: {manifest_hash}\n"
+            f"Report SHA-256: {report_hash}\n"
+            f"Source: {key}\n\n"
+        ).encode() + text
+        sections[manifest_hash, report_hash] = section
+    if not sections:
+        return None
+    header = [
+        f"Genome report for {descriptor['donor']}",
+        "This snapshot covers only the assays and evidence listed in each section.",
+        "Run genome-sync sync --only results before citing.",
+        "Check that Destination names this store. Reopen results/donor_report.txt here only after “Sync complete.”",
+        OFFLINE,
+        "genome-sync local verify works offline. It checks the installed files and cannot see a new withdrawal.",
+        "Verification of the files does not establish scientific accuracy.",
+    ]
+    if len(sections) > 1:
+        header.append("Read the sections independently. Installation together does not establish "
+                      "sample identity, agreement or a combined conclusion.")
+    if missing:
+        header.append("No report supplied for: " + ", ".join(missing))
+    return ("\n".join(header) + "\n\n").encode() + b"\n\n".join(sections.values())
+
+
+def guides(root, descriptor, waiting=False):
+    if waiting:
+        put(root / GUIDE, updates.WAITING)
+        return
+    files = descriptor["files"]
+    active = descriptor["active_results"]
+
+    def available(path):
+        return path in files and exists(root / path)
+
+    index = ["# Reading this genome store", ""]
+    if exists(root / REPORT):
+        index.append(f"To read the report yourself, open {REPORT}. It is plain text. The rest of this page "
+                     "is for an agent that answers questions from this folder.\n")
+    modalities = {"SR": [], "HIFI": []}
+    if active:
+        index.append(f"""The `genome-sync` command that made this folder also answers questions from it.
+Give it one SELECT on standard input as `genome-sync query . {min(active)}`.
+Use the assay ID you need from the list below. Include freshness.changes and
+any freshness.warning with every answer. {OFFLINE}
+Stop if the reader withholds it.
+""")
+    if exists(root / REPORT):
+        index.append(f"[Current donor report]({REPORT})")
+    elif active:
+        index.append("No current report is available. Verify each assay before using its evidence.")
+    if not active:
+        index.append("No genome results are active in this store.")
+    for name, record in sorted(active.items()):
+        base = record["local_path"]
+        links = [f"- Active assay `{name}`"]
+        if available(f"{base}/donor.duckdb") and available(f"{base}/v6/manifest.json"):
+            manifest = decode(read(root / base / "v6/manifest.json", record["identity"]["manifest_sha256"]))
+            mode = manifest["primary_assay"]
+            if manifest["assay_bindings"][mode]["assay_id"] == name:
+                modalities[mode].append(name)
+        for label, suffix in (
+            ("Changes", "CHANGES.md"),
+            ("Change table", "changes.tsv"),
+            ("Manifest", "v6/manifest.json"),
+            ("Evidence index", "agent_index.json"),
+            ("Summary", "living_summary.json"),
+            ("Sources", "sources.tsv"),
+            ("Unsigned catalog", "donor.duckdb"),
+        ):
+            if available(f"{base}/{suffix}"):
+                links.append(f"[{label}]({base}/{suffix})")
+        index.append(" · ".join(links))
+    labs = (
+        path for path in files
+        if path.startswith("labs/") and path.endswith("/lab_manifest.json") and path.count("/") == 2
+    )
+    for path in sorted(labs):
+        name = assay_id(path.split("/")[1])
+        if available(path) and available(f"labs/{name}/{MARKER}"):
+            index.append(f"- [Lab files for {name}](labs/{name}/)")
+    candidates = [name for name in modalities["HIFI"] if available(f"labs/{name}/lab_manifest.json")]
+    if candidates:
+        index.append(f"""
+## Inspect HiFi lab records
+
+For a small region, pass hifi_windows to PairedReader or to a HiFi catalog Reader.
+Use zero-based, half-open GRCh38 windows. This example covers one base.
+
+    from genome_sync.reader import Reader
+    with Reader(destination, {candidates[0]!r}, database="donor.duckdb",
+                hifi_windows=[("chr19", 53015152, 53015153)]) as lab:
+        tracks = lab.query("SELECT track, status, row_count FROM hifi_lab_sources")
+        rows = lab.query("SELECT source, fields, trgt_version, trgt_am_limit FROM hifi_lab_records")
+
+Check source and index digests and header in hifi_lab_sources. Each track
+lists one row per requested window. A missing overlap or unavailable track
+leaves the question open. Lab records are unconfirmed provider observations.
+A matching gVCF cannot authenticate the alignment or the specialist calls.
+For methylation, methylation_hap1 and methylation_hap2, keep score, type
+and coverage together. Haplotype labels alone cannot link separate blocks
+or identify a parent.
+
+For repeats, keep FORMAT/AM as raw data. Check trgt_version and trgt_am_limit.
+reverse_strand_clipping means the caller can misorder CpG values on reverse reads.
+evaluation_only marks a release candidate. unverified_version means the reader
+cannot establish the behavior of this build. A null limit means no AM key here.
+These warnings concern AM only. VCF MC counts motifs. pair_repeats omits AM.
+
+For provider gene reports, pass hifi_genes=True with or without hifi_windows.
+
+    with Reader(destination, {candidates[0]!r}, database="donor.duckdb", hifi_genes=True) as lab:
+        files = lab.query("SELECT track, status, row_count, metadata FROM hifi_gene_sources")
+        genes = lab.query("SELECT track, gene, report_source, source, json_pointer, payload "
+                          "FROM hifi_gene_records WHERE lower(gene) = lower(?)", ["CYP2D6"])
+
+Check hifi_gene_sources for versions and PharmCAT vcfWarnings. Keep every
+provider label, no-call, match and guideline source separate. A record may
+contain no usable value. Provider files do not establish medication use,
+a treatment recommendation or agreement with the other assay.
+
+For whole provider tables, pass hifi_tables=True with or without windows.
+
+    with Reader(destination, {candidates[0]!r}, database="donor.duckdb", hifi_tables=True) as lab:
+        files = lab.query("SELECT track, status, row_count, header FROM hifi_table_sources")
+        rows = lab.query("SELECT track, source, source_sha256, record_ordinal, fields "
+                         "FROM hifi_table_records WHERE track='trgt_dropouts' ORDER BY record_ordinal LIMIT 5")
+
+Inspect the recorded headers and original coordinates. HiPhase block ends
+are inclusive. The headerless copy_number track uses bedGraph. Empty fields,
+missing files and InsufficientData leave questions open. Files are unsigned.
+""")
+    if modalities["SR"] and modalities["HIFI"]:
+        names = {key: values[0] if len(values) == 1 else "choose-" + key for key, values in modalities.items()}
+        index.append(f"""
+## Compare short reads and HiFi
+
+Choose an active SR assay ({', '.join(modalities['SR'])}) and a HiFi assay ({', '.join(modalities['HIFI'])}).
+The paired reader requires a fingerprint match between those exact releases.
+With hifi_windows and short-read caller_repeats coordinates, query pair_repeats.
+Check match_status, trgt_filter and trgt_format_status. Even at an exact locus,
+TRGT motif totals can include interrupted runs and GT order can differ from AL.
+A matching sample does not make a result valid on the other assay.
+
+    from genome_sync.reader import PairedReader
+    with PairedReader(destination, sr={names["SR"]!r}, hifi={names["HIFI"]!r}) as pair:
+        rows = pair.query("SELECT * FROM pair_identity")
+
+Keep the same session for related queries. Each query rechecks the releases.
+Use pair_screens for coding and splice coverage, separate screen outcomes
+and refusal reasons. Check coverage_reason before reading the base counts.
+Use pair_scope_intervals to locate each gap and pair_site_calls to compare
+exact allele doses. An unknown dose stays null. Quote sr_caveat and hifi_caveat
+with every copy count, and hifi_caveat with every hifi_zygosity. Where a caveat
+is set, two agreeing assays do not confirm the count. These comparisons are
+unsigned. A joint_result of not_met applies only to the combined coding and
+splice target. Accuracy is unmeasured. Both partial screens must independently
+establish that only coverage is missing. Check joint_reason for a null result.
+Keep both signed results. Complete coverage cannot resolve a withheld finding.
+
+Inspect pair_sites for concordant, discordant and missing doses. A callset
+match cannot resolve a missing alignment check or override a reported swap.
+Use sr_answers.main.claims and hifi_answers.main.claims for signed claims.
+The sr and hifi catalogs and temporary hifi_* lookups provide unsigned evidence.
+Discover views in information_schema.tables. Check reference_table and status.
+A matching reference key does not establish agreement between assays.
+If pairing fails, keep the assays separate.
+""")
+
+    instructions = """
+Installing assays together does not prove sample identity or merge their results.
+Links show snapshots. Never cite _retained/ or an older install as current evidence.
+Read local_file in sources.tsv relative to this store's root.
+Check the latest withdrawal notices before using a snapshot. Check the current assay with genome_sync.reader.Reader(destination, assay).
+The default database, answers.duckdb, contains the signed results.
+Match each report [claim …] or [gap …] by full claim_id in living_summary.json
+under what_was_found or what_remains_uncertain, respectively. Cite the assay, full ID
+and active manifest SHA-256 from `genome_sync.reader.verify(destination, assay)["manifest_sha256"]`.
+Check evidence_kind, evidence_key and scope in the reader.
+Quote values only for status = 'value' and is_withdrawn = false, each with its caveat. Give the reason for a gap.
+
+A site_call ID uses a 0-based position (POS0).
+VCF POS is 1-based. For the same allele, VCF POS = POS0 + 1.
+scope_coverage payload.intervals and catalog start0/end0 are 0-based, half-open [start0, end0).
+
+Use Reader(destination, assay, database="donor.duckdb") for an available unsigned catalog.
+Neither catalog rows nor citations override a refusal. The primary caller records in
+caller_sv have a caller_status separate from result status and reason. Derived matches
+in caller_sv_pairs and gene overlaps in caller_sv_genes provide no independent confirmation.
+
+Use Reader.query with a single SELECT. Discover relations via information_schema.tables.
+In answers.duckdb, start with claims, assessed_scope and uncertain_items.
+Independent questions can share one verification pass by using named arrays.
+
+    SELECT ARRAY(SELECT struct_pack(*COLUMNS(*)) FROM (
+               SELECT table_name FROM information_schema.tables ORDER BY table_name
+           )) AS tables,
+           ARRAY(SELECT struct_pack(*COLUMNS(*)) FROM (
+               SELECT status, count(*) AS n FROM claims GROUP BY status ORDER BY status
+           )) AS counts
+
+Use struct_pack(*COLUMNS(*)) to keep all fields if a column shadows a table alias.
+Give inner columns distinct aliases. DuckDB may rename duplicates. Order and
+limit each inner query before packing. The reader refuses oversized results
+and releases all rows together only after checking integrity and withdrawals.
+Never infer a refused or revoked payload.
+Reader.query and PairedReader.query check for updates before each SELECT.
+Quote rows.freshness["caveats"] with the values they name. A null claim_id means
+you should check claim_id and caveat for each assay before quoting a dose.
+Read rows.freshness["changes"] for releases, withdrawals and corrections since
+the previous successful query. If rows.freshness["warning"] is present, include
+it with every answer, including empty results. It gives the last check time.
+"""
+    put(root / GUIDE, "\n".join([*index, instructions]).encode())
+
+
+def discard(folder, bundle_folder):
+    try:
+        held = (
+            lock(folder / LEASE, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if exists(folder / LEASE)
+            else None
+        )
+    except BlockingIOError:
+        return False
+    try:
+        require(held or not exists(folder / RECEIPT), "missing lease")
+        if exists(folder):
+            # A surviving receipt always requires its lease. Durably unseal
+            # first, so a crash at any later unlink leaves resumable staging.
+            if exists(folder / RECEIPT):
+                remove(folder / RECEIPT)
+            with directory(folder) as fd:
+                for name in os.listdir(fd):
+                    if name == LEASE:
+                        continue
+                    if stat.S_ISDIR(
+                        os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                    ):
+                        shutil.rmtree(name, dir_fd=fd)
+                    else:
+                        os.unlink(name, dir_fd=fd)
+                if held:
+                    os.unlink(LEASE, dir_fd=fd)
+            with directory(folder.parent) as fd:
+                os.rmdir(folder.name, dir_fd=fd)
+                sync(fd)
+        if bundle_folder is not None and exists(bundle_folder):
+            with directory(bundle_folder.parent) as fd:
+                shutil.rmtree(bundle_folder.name, dir_fd=fd)
+                sync(fd)
+        return True
+    finally:
+        if held:
+            held.close()
+
+
+def garbage(store, descriptor, state):
+    """Caller holds both locks. Leased generations and transport stay together."""
+    busy = []
+    for name in state["streams"]:
+        current = descriptor.get("active_results", {}).get(name)
+        generations = store.base / name / "generations"
+        bundles = store.root / "results" / name
+        keep = (
+            {
+                current["install_id"],
+                *(
+                    hexdigest(x["install_id"], 32)
+                    for x in descriptor["prior_installs"][name]
+                ),
+            }
+            if current and "install_id" in current
+            else set()
+        )
+        for install in {
+            p.name
+            for base in (generations, bundles)
+            if exists(base)
+            for p in children(base)
+        } - keep:
+            hexdigest(install, 32)
+            folder = generations / install
+            if not discard(folder, bundles / install):
+                busy.append(folder)
+    return busy
+
+
+def open_store(root):
+    root = Path(root).absolute()
+    return Journal(root, load(root / SELECTOR)["donor"])
+
+
+def unselected_store(root):
+    if exists(root / SELECTOR):
+        return open_store(root)
+    source = root / BASE / JOURNAL
+    pending = root / BASE / PENDING
+    if exists(pending):
+        entry = read(pending)
+    else:
+        with regular(source) as handle:
+            entry = handle.readline()
+    return Journal(root, decode(entry)["ledger"]["donor_id"])
+
+
+def recover(root):
+    from .controls import bootstrap, empty_bootstrap
+
+    root = Path(root).absolute()
+    with bootstrap(root):
+        if not any(exists(root / BASE / path) for path in (JOURNAL, PENDING)):
+            # No authenticated donor yet. Finish lock creation and let the
+            # next authenticated sync write the first journal record.
+            empty_bootstrap(root)
+            return
+        store = unselected_store(root)
+    store.recover()
+
+
+def collect(root, *, prune=False):
+    store = unselected_store(Path(root).absolute())
+    with store.writer(), store.visibility(True):
+        chain = store.replay()
+        state = chain[next(reversed(chain))]
+        prior = load(store.selector) if exists(store.selector) else {}
+        if not prior:
+            # Before the first selector only remove explicitly staged IDs.
+            busy = []
+            for name in state["streams"]:
+                candidate = store.base / name / "candidate.json"
+                if exists(candidate):
+                    install = hexdigest(load(candidate)["install_id"], 32)
+                    folder = candidate.parent / "generations" / install
+                    if not discard(folder, store.root / local(name, install)):
+                        busy.append(folder)
+            return busy
+        descriptor = heads(store, chain)
+        busy = garbage(store, descriptor, state)
+        if prune:
+            for rel in descriptor["retained_files"]:
+                require(rel.startswith("_retained/"), "unsafe attic entry")
+                if exists(store.root / rel):
+                    remove(store.root / rel, prune_to=store.root)
+            descriptor["retained_files"] = {}
+            descriptor["materialization"].update(
+                retained_bytes=0, retained_file_count=0
+            )
+            put(store.selector, encode(descriptor))
+        return busy
+
+
+def rebind(root):
+    store = open_store(root)
+    with store.writer():
+        chain = store.replay()
+        prior = heads(store, chain, moved=True)
+        descriptor = deepcopy(prior)
+        descriptor["location"] = str(store.root)
+        for name, record in descriptor["active_results"].items():
+            value, _ = bundle(store.root, prior, name)
+            require(value == record["identity"], "rebind identity")
+            old = record["local_path"]
+            record["install_id"] = uuid.uuid4().hex
+            record["local_path"] = local(name, record["install_id"])
+            for key, row in prior["files"].items():
+                if key.startswith(old + "/"):
+                    new = record["local_path"] + key[len(old) :]
+                    copy(store.root / key, store.root / new, row["sha256"])
+                    descriptor["files"][new] = descriptor["files"].pop(key)
+            prepare(store.root, descriptor, name, chain)
+        publish(store, chain, prior, descriptor)
+        with store.visibility(True):
+            garbage(store, descriptor, chain[next(reversed(chain))])
