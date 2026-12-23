@@ -6,7 +6,7 @@ import duckdb
 import pytest
 from conftest import make_fake_genome_sync
 from test_native_activation import ASSAY, DB, make_delivery, package, remote, sync
-from test_reader_evidence import report
+from test_reader_evidence import FAULTS, fault_answers, report
 from test_sync_integration import _manifest, _write_results_withdrawal
 
 from genome_sync import pair_identity
@@ -105,6 +105,7 @@ def test_joint_read_requires_matching_independent_samples(paired, monkeypatch):
                                 sr_status="value", hifi_status="value", checked=True)]
         for view in ("pair_screens", "pair_scope_intervals", "pair_site_calls"):
             assert pair.query(f"FROM {view}") == []
+        assert fault_answers(pair.query, "sr.main.") == fault_answers(pair.query, "hifi.main.") == list(FAULTS.values())
         for bad in (
             "UPDATE sr.main.observations SET depth = 1",
             "SELECT 1; SELECT 2",

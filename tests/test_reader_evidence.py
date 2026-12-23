@@ -12,6 +12,19 @@ from genome_sync.reader import Reader, verify
 from genome_sync.storage import SELECTOR, Refused, SnapshotStaleWithdrawn, encode, sha
 
 
+# Two questions that DuckDB 2.0.1 answers with 0 and with 20, 20 unless two of its steps are off. They need stored tables.
+FAULTS = {
+    """SELECT CASE WHEN sum(x) >= 1 THEN 1 ELSE 0 END AS answer
+       FROM (SELECT l.k, l.x FROM {0}left_side l LEFT JOIN {0}right_side r ON r.k = l.k AND r.tag IN ('b', 'c'))""": [1],
+    """SELECT e1.o AS answer FROM {0}link JOIN {0}ends e1 ON a = e1.k JOIN {0}ends e2 ON b = e2.k
+       UNION ALL SELECT e2.o FROM {0}link JOIN {0}ends e1 ON a = e1.k JOIN {0}ends e2 ON b = e2.k""": [10, 20],
+}
+
+
+def fault_answers(ask, prefix=""):
+    return [sorted(row["answer"] for row in ask(sql.format(prefix))) for sql in FAULTS]
+
+
 def report(tmp_path, *, defect="", withdrawals=EMPTY, mode="SR", calls=None):
     path = tmp_path / "donor.duckdb"
     ledger = dict(as_of=withdrawals["as_of"], withdrawal_epoch=7, corrections=[], entries=[
@@ -26,6 +39,10 @@ def report(tmp_path, *, defect="", withdrawals=EMPTY, mode="SR", calls=None):
              "sample_swap" if defect == "swap" else "unresolved"],
         )
         db.execute("CREATE TABLE observations AS SELECT ?::INTEGER AS depth", [12 if mode == "SR" else 21])
+        db.execute("CREATE TABLE left_side AS FROM (VALUES (1, 1), (1, 0), (1, 0)) t(k, x)")
+        db.execute("CREATE TABLE right_side AS FROM (VALUES (1, 'a')) t(k, tag)")
+        db.execute("CREATE TABLE ends AS FROM (VALUES (1, 10), (2, 20)) t(k, o)")
+        db.execute("CREATE TABLE link AS SELECT 1 AS a, 2 AS b")
         if (ledger["entries"] or calls) and defect != "absent":
             db.execute(
                 "CREATE TABLE catalog_provenance AS SELECT ? AS store_sha256, "
@@ -77,6 +94,17 @@ def test_rebuilt_catalog_requires_current_provenance(fake_genome_sync, tmp_path,
     else:
         with Reader(client.destination, ASSAY, database="donor.duckdb") as current:
             assert current.query("FROM observations") == [{"depth": 12}]
+
+
+def test_free_questions_avoid_the_two_faults_of_duckdb(fake_genome_sync, tmp_path):
+    client = fake_genome_sync
+    package(client, make_delivery(tmp_path / "kernel"), 1, extra=report(tmp_path))
+    sync(client)
+    with Reader(client.destination, ASSAY, database="donor.duckdb") as reader:
+        assert fault_answers(reader.query) == list(FAULTS.values())
+    # If this fails after an update of DuckDB, a fault is repaired and its step can go back on.
+    with duckdb.connect(str(tmp_path / "donor.duckdb"), read_only=True) as db:
+        assert fault_answers(lambda sql: [dict(answer=value) for value, in db.execute(sql).fetchall()]) == [[0], [20, 20]]
 
 
 def test_catalog_change_during_select_delivers_no_buffered_rows(fake_genome_sync, tmp_path):

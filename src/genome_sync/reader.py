@@ -165,6 +165,9 @@ class _Pin:
 
 
 _CONFIG = {
+    # DuckDB 2.0.1 can take sum(x) >= 1 behind a LEFT JOIN for false (duckdb#29456) and return one half of a UNION twice
+    # (duckdb#30706), both without an error. Switching off these two steps avoids it.
+    "disabled_optimizers": "statistics_propagation,common_subplan",
     "threads": "2",
     "memory_limit": "3GB",
     "python_enable_replacements": "false",
