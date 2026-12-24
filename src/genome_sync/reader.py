@@ -40,10 +40,10 @@ class QueryRefused(Refused):
 
 
 class NotCombined(SnapshotStaleWithdrawn):
-    """The query CLI may show this text."""
+    """No single report speaks for both assays. The query CLI may show this text."""
 
-    def __init__(self):
-        super().__init__("No combined report was made from the current releases of this folder. Ask each assay by its ID.")
+    def __init__(self, why):
+        super().__init__(f"{why} Ask each assay by its ID.")
 
 
 class Answer(list):
@@ -226,13 +226,15 @@ class _Snapshot:
     def _open(self, destination, assays, databases):
         self._store = store = open_store(destination)
         self._assays = assays
+        self._combined = COMBINED in databases
         with store.visibility():
             self._chain = chain = store.replay()
-            if COMBINED in databases:
+            if self._combined:
                 # An update can name other releases. So look the two assays up at every opening.
-                self._assays = assays = combined(store.root, load(store.selector)) or {}
-                if not assays:
-                    raise NotCombined
+                both, why = combined(store.root, load(store.selector))
+                self._assays = assays = both or {}
+                if not both:
+                    raise NotCombined(why or "This folder has no report of both assays.")
             require_current(chain[next(reversed(chain))], assays.values())
             self._descriptor = heads(store, chain)
             self._pins = {
@@ -250,7 +252,7 @@ class _Snapshot:
         _each_assay(assays, capture)
 
         self._marked = {}
-        if COMBINED in databases:
+        if self._combined:
             self._open_combined(private, assays)
         elif len(databases) == 1:
             self._db = self._resources.enter_context(
@@ -368,6 +370,11 @@ class _Snapshot:
             for name, pin in self._pins.items():
                 if current["active_results"].get(name) != pin.record:
                     raise SnapshotStaleWithdrawn("paired install changed" if len(self._pins) > 1 else "install changed")
+            if self._combined:
+                # Another assay can bring a second report while both pinned releases stay as they are.
+                both, why = combined(self._store.root, current)
+                if both != self._assays:
+                    raise NotCombined(why or "The report of both assays changed.")
             if self._lab_files and current != self._descriptor:
                 raise SnapshotStaleWithdrawn("HiFi lab selector changed")
             require(lab_valid, "HiFi lab SHA-256 or size mismatch")
@@ -438,7 +445,8 @@ class _Reader(_Snapshot):
         mode = updates.refresh(self._store, self._pins)
         with self._store.visibility():
             latest = load(self._store.selector)
-        if (self._lab_files and latest != self._descriptor) or any(
+            moved = self._combined and combined(self._store.root, latest)[0] != self._assays
+        if moved or (self._lab_files and latest != self._descriptor) or any(
             latest["active_results"].get(k) != p.record for k, p in self._pins.items()
         ):
             # Recompute paired identity, attached views and any lab bindings together.
@@ -459,7 +467,7 @@ class _Reader(_Snapshot):
         if failure is None:
             caveats = self._caveats(sql, parameters, rows)
             pins = {name: pin.manifest["answers"]["sha256"] for name, pin in self._pins.items()}
-            if COMBINED in self._settings[2]:
+            if self._combined:
                 pins[COMBINED] = self._pins[self._assays["hifi"]].catalog[1]
             return self._check(mode=mode, deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)))
         self._check(mode=mode)

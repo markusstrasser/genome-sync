@@ -690,18 +690,22 @@ OFFLINE = ("Without a connection you may still use this copy if genome-sync loca
 
 
 def combined(root, descriptor):
-    """The two assays of the combined report, if it was made from the releases that are active now.
+    """The two assays of the one combined report that speaks for the active releases, or None and the reason.
 
-    The short reads have releases of their own. A newer one puts the older combined report out of view."""
+    The short reads have releases of their own. A newer one puts the older combined report out of view. A second assay of
+    long reads can bring a report of its own. Then none of them speaks for the folder. Without any report there is no reason."""
     files, active = descriptor["files"], descriptor["active_results"]
-    found = []
+    found, why = [], None
     for name, record in active.items():
         key = f"{record['local_path']}/{COMBINED}/{MANIFEST}"
         if key in files:
+            why = "The short reads that the report of both assays names are no longer active."
             named = decode(read(root / key, files[key]["sha256"]))["sources"]["SR"]
             found += [{"sr": other, "hifi": name} for other, held in active.items()
                       if names_release(named, lambda path: files.get(f"{held['local_path']}/{path}", {}).get("sha256"))]
-    return found[0] if len(found) == 1 else None
+    if len(found) == 1:
+        return found[0], None
+    return None, "Several reports of both assays are active, and none of them speaks for the whole folder." if found else why
 
 
 def combined_section(root, descriptor, both):
@@ -726,7 +730,7 @@ def current_report(root, descriptor):
     """Derive one current view only from verified active publications."""
     sections = {}
     missing = []
-    both = combined(root, descriptor)
+    both, why = combined(root, descriptor)
     if both:
         sections[COMBINED] = combined_section(root, descriptor, both)
     for name, record in sorted(descriptor["active_results"].items()):
@@ -773,9 +777,8 @@ def current_report(root, descriptor):
                       "sample identity, agreement or a combined conclusion.")
     if missing:
         header.append("No report supplied for: " + ", ".join(missing))
-    if not both and any(f"{record['local_path']}/{COMBINED}/{MANIFEST}" in descriptor["files"]
-                        for record in descriptor["active_results"].values()):
-        header.append("The combined report in this folder was made from other releases than the current ones. It is not shown.")
+    if why:
+        header.append(f"{why} Only reports of single assays follow.")
     return ("\n".join(header) + "\n\n").encode() + b"\n\n".join(sections.values())
 
 
@@ -789,7 +792,7 @@ def guides(root, descriptor, waiting=False):
     def available(path):
         return path in files and exists(root / path)
 
-    both = combined(root, descriptor)
+    both, _ = combined(root, descriptor)
     index = ["# Reading this genome store", ""]
     if exists(root / REPORT):
         index.append(f"To read the report yourself, open {REPORT}. It is plain text. The rest of this page "

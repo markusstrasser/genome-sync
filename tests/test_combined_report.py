@@ -9,6 +9,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+import test_paired_reader
 from conftest import make_fake_genome_sync
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_native_activation import ASSAY, remote, sync
@@ -24,7 +25,9 @@ KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 DOMAIN = b"genome-engine/v6/combined/2\x00"
 TEXT = b"What both assays say together.\n"
 CAVEAT = "Copy count not settled."
-OUTDATED = "The combined report in this folder was made from other releases than the current ones. It is not shown."
+OUTDATED = "The short reads that the report of both assays names are no longer active."
+SEVERAL = "Several reports of both assays are active, and none of them speaks for the whole folder."
+SECOND = "longread2"
 FILES = dict(manifest_sha256="v6/manifest.json", catalog_sha256="donor.duckdb", report_sha256="donor_report.txt")
 
 
@@ -40,8 +43,9 @@ def table(path, statement=ANSWERS):
     return path.read_bytes()
 
 
-def combine(client, tmp_path, change=lambda files, document: None, *, key=KEY, carrier=LR):
+def combine(client, tmp_path, change=lambda files, document: None, *, key=KEY, hifi=LR, carrier=None):
     """Sign the report of the two newest releases and publish it inside one of them, with one fault if CHANGE makes it."""
+    carrier = carrier or hifi
     folder = remote(client, carrier)
     marker, inventory = load(folder / MARKER), load(folder / "manifest.json")
     entries = [_plain(name, (folder.parents[1] if name.startswith("sources/") else folder).joinpath(name).read_bytes())
@@ -50,7 +54,7 @@ def combine(client, tmp_path, change=lambda files, document: None, *, key=KEY, c
     document = dict(
         schema="genome-engine/v6-combined/2",
         sources={mode: {field: sha((remote(client, name) / path).read_bytes()) for field, path in FILES.items()}
-                 for mode, name in (("SR", ASSAY), ("HIFI", LR))},
+                 for mode, name in (("SR", ASSAY), ("HIFI", hifi))},
         files={name: sha(data) for name, data in files.items()},
         basis={},
     )
@@ -90,6 +94,13 @@ def other_table(statement):
             files["answers.duckdb"] = table(Path(folder) / "answers.duckdb", statement)
         document["files"]["answers.duckdb"] = sha(files["answers.duckdb"])
     return change
+
+
+def second_report(client, tmp_path, monkeypatch):
+    """Other long reads arrive, with a valid report of their own for the same short reads."""
+    monkeypatch.setattr(test_paired_reader, "LR", SECOND)
+    publish(client, tmp_path / "second", SECOND, 2)
+    combine(client, tmp_path / "second", hifi=SECOND)
 
 
 def text(client, name="results/donor_report.txt"):
@@ -142,7 +153,7 @@ def test_newer_short_reads_put_it_out_of_view(client, tmp_path):
     publish(client, tmp_path / "next", ASSAY, 2)
     sync(client)
     report = text(client)
-    assert TEXT.decode() not in report and OUTDATED in report and report.count("Evidence index") == 2
+    assert TEXT.decode() not in report and OUTDATED in report and SEVERAL not in report and report.count("Evidence index") == 2
 
     # The next release of the long reads names the newer short reads.
     publish(client, tmp_path / "both", LR, 2, caveat=CAVEAT)
@@ -199,7 +210,7 @@ def test_newer_short_reads_leave_the_single_assays_to_ask(client, tmp_path):
     with pytest.raises(NotCombined):
         Reader(client.destination, "combined")
     done = ask(client, "SELECT 1", "combined")
-    assert done.returncode == 1 and not done.stdout and "Ask each assay by its ID" in done.stderr
+    assert done.returncode == 1 and not done.stdout and f"{OUTDATED} Ask each assay by its ID." in done.stderr
     assert ask(client, "SELECT 1 AS x", LR).returncode == 0
 
     publish(client, tmp_path / "both", LR, 2, caveat=CAVEAT)
@@ -230,6 +241,51 @@ def test_an_update_during_a_query_discards_its_rows(client, tmp_path):
         with pytest.raises(SnapshotStaleWithdrawn):
             rows.extend(reader.query("SELECT update_now(case_number) FROM answers"))
         assert not rows
+
+
+def test_a_second_report_of_both_assays_withholds_every_answer(client, tmp_path, monkeypatch):
+    # With this configuration a reader fetches a new release on its own before it answers.
+    for name in ("HOME", "PATH", "FAKE_B2_ROOT", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, client.environment[name])
+    client.config_file.parent.mkdir(parents=True)
+    client.config_file.write_bytes(encode(dict(schema_version="genome-sync-config/v4", donor=client.donor,
+                                               destination=str(client.destination), only="results", exclude="")))
+    client.config_file.chmod(0o600)
+    with Reader(client.destination, "combined") as reader:
+        assert len(reader.query("FROM answers")) == 2
+        second_report(client, tmp_path, monkeypatch)
+        for _ in range(2):  # The refusal lasts.
+            with pytest.raises(NotCombined, match=SEVERAL):
+                reader.query("FROM answers")
+    assert _manifest(client)["active_results"].keys() == {ASSAY, LR, SECOND}
+    report, guide = text(client), text(client, "START_HERE.md")
+    assert SEVERAL in report and OUTDATED not in report and TEXT.decode() not in report and "query . combined" not in guide
+    done = ask(client, "FROM answers", "combined")
+    assert done.returncode == 1 and not done.stdout and SEVERAL in done.stderr
+    assert ask(client, "SELECT 1 AS x", LR).returncode == 0
+
+
+def test_a_second_report_during_a_query_discards_its_rows(client, tmp_path, monkeypatch):
+    second_report(client, tmp_path, monkeypatch)
+    with Reader(client.destination, "combined") as reader:
+        def update(value):
+            sync(client)
+            return value
+
+        # Both releases that this reader holds stay active.
+        reader._db.create_function("update_now", update, ["INTEGER"], "INTEGER", side_effects=True)
+        rows = []
+        with pytest.raises(NotCombined, match=SEVERAL):
+            rows.extend(reader.query("SELECT update_now(count(*)::INTEGER) FROM answers"))
+        assert not rows
+
+
+def test_a_folder_without_such_a_report_says_so(client, tmp_path):
+    publish(client, tmp_path / "next", LR, 2)
+    sync(client)
+    with pytest.raises(NotCombined, match="This folder has no report of both assays"):
+        Reader(client.destination, "combined")
+    assert OUTDATED not in text(client) and SEVERAL not in text(client)
 
 
 @pytest.mark.parametrize("name", ["answers.duckdb", "manifest.json", "donor_report.txt"])

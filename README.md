@@ -38,7 +38,7 @@ Open `START_HERE.md` at the destination. It links to the current report, the evi
 
 Each report section gives its assay scope, sample, generation, withdrawal date and SHA-256 digests for the manifest and original text. A paired release with identical verified manifest and report bytes appears once. Separate releases remain separate sections, even for the same sample ID. Installing two assays together establishes no biological match or combined conclusion.
 
-Long reads can carry one signed report from both assays in the folder `combined` of their release. It names the two releases that it was made from. The client checks its signature, its files, that it lies in the long reads that it names and that its table answers at least one question. While the active short reads are the ones that it names too, it stands in `results/donor_report.txt` in place of the two single reports, which stay in their release folders. Newer or withdrawn short reads put it out of view, and the report says so.
+Long reads can carry one signed report from both assays in the folder `combined` of their release. It names the two releases that it was made from. The client checks its signature, its files, that it lies in the long reads that it names and that its table answers at least one question. While the active short reads are the ones that it names too, it stands in `results/donor_report.txt` in place of the two single reports, which stay in their release folders. Newer or withdrawn short reads put it out of view, and so does a second report of both assays from other long reads. The current report then says why.
 
 If supplied, `sources.tsv` and `missing.txt` sit beside the original report. Read `local_file` from the destination root. Resolve relative links from the table's directory. A citation or copy provides context and cannot override a withheld result.
 
@@ -114,7 +114,7 @@ with Reader(root, "combined") as both:
 
 `because` lists the reasons. Never settle a case by choosing one assay. Agreement of two assays is no confirmation, because they share a reference genome and a caller. What the table lacks stands only in the single assays.
 
-The reader opens the table only while both named releases are active. It checks both of them and the table before and after every SELECT, and `rows.freshness["answers_sha256"]` names all three files. There is no `combined` catalog, and `local verify` takes one assay at a time.
+The reader opens the table only while both named releases are active and no second report of both assays stands beside it. Otherwise it withholds the rows and says which of the two is the case. It checks this choice, both releases and the table before and after every SELECT, and `rows.freshness["answers_sha256"]` names all three files. There is no `combined` catalog, and `local verify` takes one assay at a time.
 
 ## Query short reads and HiFi together
 
