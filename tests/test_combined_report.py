@@ -4,6 +4,8 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -26,12 +28,15 @@ OUTDATED = "The combined report in this folder was made from other releases than
 FILES = dict(manifest_sha256="v6/manifest.json", catalog_sha256="donor.duckdb", report_sha256="donor_report.txt")
 
 
-def table(path):
+ANSWERS = """CREATE TABLE answers AS FROM (VALUES
+    ('copies/CYP2D6', 7, 'gene/GENE', 'gene/GENE', []::VARCHAR[]),
+    ('controls.fingerprint/sample-001', 0, 'controls.fingerprint/sample-001', NULL, ['controls/identity_unverified'])
+) t(question, case_number, sr_claim, hifi_claim, because)"""
+
+
+def table(path, statement=ANSWERS):
     with duckdb.connect(str(path)) as db:
-        db.execute("""CREATE TABLE answers AS FROM (VALUES
-            ('copies/CYP2D6', 7, 'gene/GENE', 'gene/GENE', []::VARCHAR[]),
-            ('controls.fingerprint/sample-001', 0, 'controls.fingerprint/sample-001', NULL, ['controls/identity_unverified'])
-        ) t(question, case_number, sr_claim, hifi_claim, because)""")
+        db.execute(statement)
     return path.read_bytes()
 
 
@@ -78,6 +83,15 @@ def client(seed, fake_genome_sync):
     return fake_genome_sync
 
 
+def other_table(statement):
+    """A signed table with other contents."""
+    def change(files, document):
+        with tempfile.TemporaryDirectory() as folder:
+            files["answers.duckdb"] = table(Path(folder) / "answers.duckdb", statement)
+        document["files"]["answers.duckdb"] = sha(files["answers.duckdb"])
+    return change
+
+
 def text(client, name="results/donor_report.txt"):
     return (client.destination / name).read_text()
 
@@ -104,7 +118,9 @@ def test_one_report_stands_for_both_assays(client):
     (lambda files, document: document["sources"]["HIFI"].update(catalog_sha256=sha(b"x")), "combined report of another release"),
     (lambda files, document: files.update({"manifest.json": encode(dict(document, basis={"rule": "x"}))}),
      "invalid signature of the combined report"),
-], ids=["no_report", "no_signature", "extra", "other_report", "other_table", "schema", "other_text", "other_catalog", "unsigned_change"])
+    (other_table("CREATE TABLE answers(question VARCHAR, case_number TINYINT)"), "combined report without a question"),
+    (other_table("CREATE TABLE others AS SELECT 'copies/CYP2D6' question"), "combined report without a question"),
+], ids=["no_report", "no_signature", "extra", "other_report", "other_table", "schema", "other_text", "other_catalog", "unsigned_change", "no_question", "no_table"])
 def test_a_faulty_combined_report_stops_the_update(client, tmp_path, change, reason):
     publish(client, tmp_path / "next", LR, 2, caveat=CAVEAT)
     combine(client, tmp_path, change)

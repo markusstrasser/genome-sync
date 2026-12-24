@@ -56,6 +56,19 @@ def validate_combined(source, pins, manifest):
     )
     authentic(manifest["e_kernel"]["install_public_key"], proof["signature_hex"], _COMBINED_DOMAIN + raw,
               "invalid signature of the combined report")
+    require(_has_question(source / COMBINED / "answers.duckdb"), "combined report without a question")
+
+
+def _has_question(path):
+    import duckdb
+
+    from .reader import _CONFIG  # The reader imports this file.
+
+    try:
+        with duckdb.connect(str(path), read_only=True, config=dict(_CONFIG, enable_external_access="false")) as db:
+            return db.execute("SELECT question FROM answers LIMIT 1").fetchone() is not None
+    except duckdb.Error:
+        return False
 
 
 def _reading_list(source, pins, companions):
