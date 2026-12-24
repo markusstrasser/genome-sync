@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import updates
+from .assets import names_release, validate_assets, validate_combined
 from .controls import check_codec
 from .journal import (
     COUNTERS,
@@ -32,6 +33,7 @@ from .journal import (
 from .native import DB, INSTALL, LEASE, inner
 from .storage import (
     BASE,
+    COMBINED,
     GUIDE,
     HISTORY,
     REPORT,
@@ -148,8 +150,6 @@ def participants(manifest, active, state):
 
 def bundle(root, descriptor, name, *, verify=True, referenced=None):
     """Reconstruct both inventories from their exact bytes, including on rebind."""
-    from .assets import validate_assets
-
     record = descriptor["active_results"][name]
     path = record["local_path"]
     require(path == local(name, record["install_id"]), "activation path")
@@ -291,6 +291,7 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
         "inner inventory differs from logical objects",
     )
     validate_assets(source, pins, manifest, verify=verify)
+    validate_combined(source, pins, manifest)
     value = identity(
         {
             "sample_id": sample,
@@ -688,11 +689,49 @@ OFFLINE = ("Without a connection you may still use this copy if genome-sync loca
            "Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed.")
 
 
+def combined(root, descriptor):
+    """The two assays of the combined report, if it was made from the releases that are active now.
+
+    The short reads have releases of their own. A newer one puts the older combined report out of view."""
+    files, active = descriptor["files"], descriptor["active_results"]
+    found = []
+    for name, record in active.items():
+        key = f"{record['local_path']}/{COMBINED}/{MANIFEST}"
+        if key in files:
+            named = decode(read(root / key, files[key]["sha256"]))["sources"]["SR"]
+            found += [{"sr": other, "hifi": name} for other, held in active.items()
+                      if names_release(named, lambda path: files.get(f"{held['local_path']}/{path}", {}).get("sha256"))]
+    return found[0] if len(found) == 1 else None
+
+
+def combined_section(root, descriptor, both):
+    active, files = descriptor["active_results"], descriptor["files"]
+    place = f"{active[both['hifi']]['local_path']}/{COMBINED}"
+    manifest_hash, report_hash = (files[f"{place}/{name}"]["sha256"] for name in (MANIFEST, "donor_report.txt"))
+    values = {mode: active[name]["identity"] for mode, name in both.items()}
+    dates = {decode(read(root / active[name]["local_path"] / "v6/manifest.json", values[mode]["manifest_sha256"]))["withdrawals"]["as_of"]
+             for mode, name in both.items()}
+    return (
+        f"Assays covered: {both['hifi']} (HIFI), {both['sr']} (SR)\n"
+        f"Sample: {', '.join(sorted({value['sample_id'] for value in values.values()}))} · "
+        f"generation {values['hifi']['generation']} (HIFI), {values['sr']['generation']} (SR) · as of {', '.join(sorted(dates))}\n"
+        f"Manifest SHA-256: {manifest_hash}\n"
+        f"Report SHA-256: {report_hash}\n"
+        f"Source: {place}/donor_report.txt\n"
+        f"Reports of the single assays: {', '.join(active[name]['local_path'] + '/donor_report.txt' for name in both.values())}\n\n"
+    ).encode() + read(root / place / "donor_report.txt", report_hash)
+
+
 def current_report(root, descriptor):
     """Derive one current view only from verified active publications."""
     sections = {}
     missing = []
+    both = combined(root, descriptor)
+    if both:
+        sections[COMBINED] = combined_section(root, descriptor, both)
     for name, record in sorted(descriptor["active_results"].items()):
+        if both and name in both.values():
+            continue
         path = record["local_path"]
         key = f"{path}/donor_report.txt"
         if key not in descriptor["files"]:
@@ -734,6 +773,9 @@ def current_report(root, descriptor):
                       "sample identity, agreement or a combined conclusion.")
     if missing:
         header.append("No report supplied for: " + ", ".join(missing))
+    if not both and any(f"{record['local_path']}/{COMBINED}/{MANIFEST}" in descriptor["files"]
+                        for record in descriptor["active_results"].values()):
+        header.append("The combined report in this folder was made from other releases than the current ones. It is not shown.")
     return ("\n".join(header) + "\n\n").encode() + b"\n\n".join(sections.values())
 
 

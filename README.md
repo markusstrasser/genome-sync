@@ -38,6 +38,8 @@ Open `START_HERE.md` at the destination. It links to the current report, the evi
 
 Each report section gives its assay scope, sample, generation, withdrawal date and SHA-256 digests for the manifest and original text. A paired release with identical verified manifest and report bytes appears once. Separate releases remain separate sections, even for the same sample ID. Installing two assays together establishes no biological match or combined conclusion.
 
+Long reads can carry one signed report from both assays in the folder `combined` of their release. It names the two releases that it was made from. The client checks its signature, its files and that it lies in the long reads that it names. While the active short reads are the ones that it names too, it stands in `results/donor_report.txt` in place of the two single reports, which stay in their release folders. Newer or withdrawn short reads put it out of view, and the report says so.
+
 If supplied, `sources.tsv` and `missing.txt` sit beside the original report. Read `local_file` from the destination root. Resolve relative links from the table's directory. A citation or copy provides context and cannot override a withheld result.
 
 ## Query an active assay

@@ -94,6 +94,15 @@ def _journal(withdrawals, record):
     return encode(line, wire=True) + b"\n"
 
 
+def authentic(key, signature, message, reason):
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(hexdigest(key))).verify(
+            bytes.fromhex(hexdigest(signature, 128)), message
+        )
+    except InvalidSignature as exc:
+        raise Refused(reason) from exc
+
+
 def _signature(kernel):
     # The authenticated remote reservation pins the envelope, including the key.
     proof = kernel["proof"]
@@ -103,14 +112,8 @@ def _signature(kernel):
         and proof["sha256"] == sha(encode(kernel["install"], wire=True)),
         "unbound install proof",
     )
-    key = Ed25519PublicKey.from_public_bytes(
-        bytes.fromhex(hexdigest(kernel["install_public_key"]))
-    )
     message = DOMAIN + encode([proof["key_id"], proof["sha256"]], wire=True)
-    try:
-        key.verify(bytes.fromhex(hexdigest(proof["signature_hex"], 128)), message)
-    except InvalidSignature as exc:
-        raise Refused("invalid install signature") from exc
+    authentic(kernel["install_public_key"], proof["signature_hex"], message, "invalid install signature")
 
 
 def inner(data, donor, sample):

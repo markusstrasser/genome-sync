@@ -24,6 +24,7 @@ BASE = ".genome-state"
 GUIDE = "START_HERE.md"
 SCHEMA = 8
 REPORT = "results/donor_report.txt"
+COMBINED = "combined"  # One report from two assays. It travels in this folder of the long reads.
 PRIVATE = {
     BASE,
     HISTORY,

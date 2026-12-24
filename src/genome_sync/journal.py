@@ -8,6 +8,7 @@ from copy import deepcopy
 
 from .storage import (
     BASE,
+    COMBINED,
     GUIDE,
     HISTORY,
     REPORT,
@@ -59,7 +60,7 @@ COUNTERS = (
 def assay_id(value):
     remote_path(segment(value))
     require(
-        value.casefold() not in {REPORT.split("/")[1], SEQUENCE, QUERIES, UPDATES},
+        value.casefold() not in {REPORT.split("/")[1], SEQUENCE, QUERIES, UPDATES, COMBINED},
         "reserved assay",
     )
     return value

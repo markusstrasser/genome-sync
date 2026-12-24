@@ -3,7 +3,8 @@
 import csv
 import io
 
-from .storage import Refused, decode, hexdigest, read, require, source_path
+from .native import authentic
+from .storage import COMBINED, Refused, decode, fields, hexdigest, read, require, source_path
 
 _REPORT = {"agent_index.json", "donor_report.txt"}
 _SOURCES = {
@@ -19,6 +20,42 @@ _COLUMNS = [
     "identifier", "title", "link", "join_kind", "join_key", "supports",
     "local_file", "sha256", "check", "warning", "input_sha256",
 ]
+
+_COMBINED_DOMAIN = b"genome-engine/v6/combined/2\x00"
+_COMBINED_FILES = {"answers.duckdb", "donor_report.txt"}
+# The combined report names each of its two releases by these three files.
+_RELEASE = {"manifest_sha256": "v6/manifest.json", "catalog_sha256": "donor.duckdb", "report_sha256": "donor_report.txt"}
+
+
+def names_release(named, digest):
+    """Whether a combined report was made from this release. DIGEST gives the SHA-256 of one of its files."""
+    return all(named[field] == digest(path) for field, path in _RELEASE.items())
+
+
+def validate_combined(source, pins, manifest):
+    """The long reads can carry one signed report from two assays. It must name the release that it lies in."""
+    names = {name for name in pins if name.partition("/")[0].casefold() == COMBINED}
+    if not names:
+        return
+    files = _COMBINED_FILES | {"manifest.json", "manifest.sig.json"}
+    require(names == {f"{COMBINED}/{name}" for name in files}, "incomplete combined report")
+    raw, proof = (read(source / COMBINED / name, pins[f"{COMBINED}/{name}"][1]) for name in ("manifest.json", "manifest.sig.json"))
+    document, proof = decode(raw), decode(proof)
+    fields(document, "schema sources files basis")
+    fields(document["sources"], "SR HIFI")
+    fields(proof, "key_id signature_hex")
+    require(
+        document["schema"] == "genome-engine/v6-combined/2"
+        and document["files"] == {name: pins[f"{COMBINED}/{name}"][1] for name in _COMBINED_FILES},
+        "combined report file mismatch",
+    )
+    require(
+        manifest["primary_assay"] == "HIFI"
+        and names_release(document["sources"]["HIFI"], lambda path: pins[path][1] if path in pins else None),
+        "combined report of another release",
+    )
+    authentic(manifest["e_kernel"]["install_public_key"], proof["signature_hex"], _COMBINED_DOMAIN + raw,
+              "invalid signature of the combined report")
 
 
 def _reading_list(source, pins, companions):
