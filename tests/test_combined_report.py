@@ -1,6 +1,9 @@
 """One signed report from both assays. The long reads carry it, and it holds only for the two releases that it names."""
 
+import json
+import re
 import shutil
+import subprocess
 
 import duckdb
 import pytest
@@ -12,7 +15,8 @@ from test_sync_integration import _manifest, _plain, _write_results_snapshot, _w
 
 from genome_sync.activation import MARKER, rebind
 from genome_sync.journal import assay_id
-from genome_sync.storage import Refused, encode, load, sha
+from genome_sync.reader import NotCombined, Reader
+from genome_sync.storage import Refused, SnapshotStaleWithdrawn, encode, load, sha
 
 KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 DOMAIN = b"genome-engine/v6/combined/2\x00"
@@ -140,3 +144,90 @@ def test_withdrawn_short_reads_put_it_out_of_view(client):
 def test_its_name_is_no_assay():
     with pytest.raises(Refused, match="reserved assay"):
         assay_id("Combined")
+
+
+def ask(client, sql, *args):
+    return subprocess.run([client.command, "query", str(client.destination), *args], input=sql, env=client.environment,
+                          text=True, capture_output=True, check=False)
+
+
+def test_the_query_of_the_guide_gives_both_signed_answers(client):
+    guide = text(client, "START_HERE.md")
+    assert "genome-sync query . combined" in guide and "## Compare short reads and HiFi" not in guide
+    sql, = re.findall(r"^    SELECT a\.question.*?\n(?=\n)", guide, re.M | re.S)
+    done = ask(client, sql, "combined")
+    assert done.returncode == 0, done.stderr
+    answer = json.loads(done.stdout)
+    row, = answer["rows"]
+    assert row == dict(question="copies/CYP2D6", case_number=7, because=[], sr_status="value", sr_reason=None, sr_answer="7",
+                       sr_caveat=None, hifi_status="value", hifi_reason=None, hifi_answer="7", hifi_caveat=CAVEAT)
+    active = _manifest(client)["active_results"]
+    files = {ASSAY: (ASSAY, "v6"), LR: (LR, "v6"), "combined": (LR, "combined")}
+    assert answer["freshness"]["answers_sha256"] == {
+        name: sha((client.destination / active[assay]["local_path"] / folder / "answers.duckdb").read_bytes())
+        for name, (assay, folder) in files.items()}
+
+
+def test_a_caveat_that_the_query_leaves_out_comes_with_the_answer(client):
+    with Reader(client.destination, "combined") as reader:
+        rows = reader.query("SELECT a.hifi_claim, h.payload_json AS copies FROM answers a JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim")
+        assert rows == [{"hifi_claim": "gene/GENE", "copies": "7"}]
+        assert dict(assay=LR, claim_id="gene/GENE", caveat=CAVEAT) in rows.freshness["caveats"]
+
+
+def test_newer_short_reads_leave_the_single_assays_to_ask(client, tmp_path):
+    publish(client, tmp_path / "next", ASSAY, 2)
+    sync(client)
+    guide = text(client, "START_HERE.md")
+    assert "query . combined" not in guide and "## Compare short reads and HiFi" in guide
+    with pytest.raises(NotCombined):
+        Reader(client.destination, "combined")
+    done = ask(client, "SELECT 1", "combined")
+    assert done.returncode == 1 and not done.stdout and "Ask each assay by its ID" in done.stderr
+    assert ask(client, "SELECT 1 AS x", LR).returncode == 0
+
+    publish(client, tmp_path / "both", LR, 2, caveat=CAVEAT)
+    combine(client, tmp_path)
+    sync(client)
+    with Reader(client.destination, "combined") as reader:
+        assert len(reader.query("FROM answers")) == 2
+
+
+def test_withdrawn_short_reads_withhold_every_answer(client):
+    _write_results_withdrawal(client)
+    sync(client)
+    with pytest.raises(SnapshotStaleWithdrawn):
+        Reader(client.destination, "combined")
+    done = ask(client, "FROM answers", "combined")
+    assert done.returncode == 1 and not done.stdout
+
+
+def test_an_update_during_a_query_discards_its_rows(client, tmp_path):
+    publish(client, tmp_path / "next", ASSAY, 2)
+    with Reader(client.destination, "combined") as reader:
+        def update(value):
+            sync(client)
+            return value
+
+        reader._db.create_function("update_now", update, ["INTEGER"], "INTEGER", side_effects=True)
+        rows = []
+        with pytest.raises(SnapshotStaleWithdrawn):
+            rows.extend(reader.query("SELECT update_now(case_number) FROM answers"))
+        assert not rows
+
+
+@pytest.mark.parametrize("name", ["answers.duckdb", "manifest.json", "donor_report.txt"])
+def test_a_damaged_file_withholds_every_answer(client, name):
+    path = client.destination / _manifest(client)["active_results"][LR]["local_path"] / "combined" / name
+    path.chmod(0o600)
+    path.write_bytes(path.read_bytes()[:-1] + b"x")
+    with pytest.raises(Refused):
+        Reader(client.destination, "combined")
+
+
+def test_it_has_no_catalog(client):
+    with pytest.raises(Refused, match="ask a single assay"):
+        Reader(client.destination, "combined", database="donor.duckdb")
+    for option in (["--catalog"], ["--hifi", LR]):
+        done = ask(client, "SELECT 1", "combined", *option)
+        assert done.returncode == 2 and "neither --catalog nor --hifi" in done.stderr

@@ -142,15 +142,18 @@ def _local(arguments: list[str]) -> NoReturn:
 def _query(arguments: list[str]) -> NoReturn:
     """Read the SQL locally. No query, paths or result values go to the publisher."""
     from .journal import PlanWithdrawn
-    from .reader import CATALOG, DB, PairedReader, Reader
+    from .reader import CATALOG, DB, NotCombined, PairedReader, Reader
+    from .storage import COMBINED
 
     parser = argparse.ArgumentParser(prog="genome-sync query", description="Read one SELECT from stdin.")
     parser.add_argument("destination", type=Path)
-    parser.add_argument("assay", help="assay ID, or short-read ID with --hifi")
+    parser.add_argument("assay", help="assay ID, short-read ID with --hifi, or combined for the one answer from both assays")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--catalog", action="store_true", help="use the unsigned evidence catalog")
     mode.add_argument("--hifi", help="join the matching HiFi assay")
     args = parser.parse_args(arguments)
+    if args.assay == COMBINED and (args.catalog or args.hifi):
+        parser.error("combined takes neither --catalog nor --hifi")
     try:
         sql = sys.stdin.read()
         reader = (
@@ -163,7 +166,7 @@ def _query(arguments: list[str]) -> NoReturn:
 
         with reader:
             reader._query(sql, None, deliver)
-    except PlanWithdrawn as exc:
+    except (PlanWithdrawn, NotCombined) as exc:
         parser.exit(1, f"genome-sync: query withheld. {exc}\n")
     except Exception:
         parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")

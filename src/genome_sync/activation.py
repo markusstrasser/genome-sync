@@ -789,6 +789,7 @@ def guides(root, descriptor, waiting=False):
     def available(path):
         return path in files and exists(root / path)
 
+    both = combined(root, descriptor)
     index = ["# Reading this genome store", ""]
     if exists(root / REPORT):
         index.append(f"To read the report yourself, open {REPORT}. It is plain text. The rest of this page "
@@ -796,8 +797,8 @@ def guides(root, descriptor, waiting=False):
     modalities = {"SR": [], "HIFI": []}
     if active:
         index.append(f"""The `genome-sync` command that made this folder also answers questions from it.
-Give it one SELECT on standard input as `genome-sync query . {min(active)}`.
-Use the assay ID you need from the list below. Include freshness.changes and
+Give it one SELECT on standard input as `genome-sync query . {COMBINED if both else min(active)}`.
+{"This asks both assays at once, see below. For the rest use" if both else "Use"} the assay ID you need from the list below. Include freshness.changes and
 any freshness.warning with every answer. {OFFLINE}
 Stop if the reader withholds it.
 """)
@@ -886,7 +887,32 @@ Inspect the recorded headers and original coordinates. HiPhase block ends
 are inclusive. The headerless copy_number track uses bedGraph. Empty fields,
 missing files and InsufficientData leave questions open. Files are unsigned.
 """)
-    if modalities["SR"] and modalities["HIFI"]:
+    if both:
+        index.append(f"""
+## One answer from both assays
+
+The report was made from `{both["sr"]}` (SR) and `{both["hifi"]}` (HIFI). Its table answers gives
+each question one case. Ask it before you ask a single assay. The same query reads both signed answers.
+
+    SELECT a.question, a.case_number, a.because,
+           s.status AS sr_status, s.reason AS sr_reason, s.payload_json AS sr_answer, s.caveat AS sr_caveat,
+           h.status AS hifi_status, h.reason AS hifi_reason, h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
+    FROM answers a
+    LEFT JOIN sr_answers.main.claims s ON s.claim_id = a.sr_claim
+    LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
+    WHERE a.question LIKE '%/CYP2D6'
+
+case_number is 0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay alone, 5 each assay
+saw another change, 7 both the same. Case 7 also stands where neither assay has an answer, so read both
+statuses. Do not settle the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because.
+Two assays that agree are no confirmation. They share a reference genome and a caller and can make the
+same mistake, above all in duplicated sequence.
+
+What this table lacks stands only in the single assays, for example coverage, HLA and KIR typing. Ask each
+by its ID and name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
+genome-sync local verify takes one assay ID. Verify both.
+""")
+    elif modalities["SR"] and modalities["HIFI"]:
         names = {key: values[0] if len(values) == 1 else "choose-" + key for key, values in modalities.items()}
         index.append(f"""
 ## Compare short reads and HiFi
@@ -923,8 +949,9 @@ A matching reference key does not establish agreement between assays.
 If pairing fails, keep the assays separate.
 """)
 
-    instructions = """
-Installing assays together does not prove sample identity or merge their results.
+    if not both:
+        index.append("\nInstalling assays together does not prove sample identity or merge their results.")
+    instructions = """\
 Links show snapshots. Never cite _retained/ or an older install as current evidence.
 Read local_file in sources.tsv relative to this store's root.
 Check the latest withdrawal notices before using a snapshot. Check the current assay with genome_sync.reader.Reader(destination, assay).

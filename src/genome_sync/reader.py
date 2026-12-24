@@ -20,6 +20,7 @@ from .activation import (
     LEASE,
     bundle,
     claims_for,
+    combined,
     heads,
     integrity,
     open_store,
@@ -27,7 +28,7 @@ from .activation import (
     target,
 )
 from .journal import require_current
-from .storage import Refused, SnapshotStaleWithdrawn, check, decode, hexdigest, load, lock, private_copy, read, require
+from .storage import COMBINED, Refused, SnapshotStaleWithdrawn, check, decode, hexdigest, load, lock, private_copy, read, require
 
 CATALOG = "donor.duckdb"
 MAX_ROWS = 100_000
@@ -36,6 +37,13 @@ MAX_RESULT_BYTES = 64 * 1024 * 1024
 
 class QueryRefused(Refused):
     """The SELECT failed. Both snapshot checks passed."""
+
+
+class NotCombined(SnapshotStaleWithdrawn):
+    """The query CLI may show this text."""
+
+    def __init__(self):
+        super().__init__("No combined report was made from the current releases of this folder. Ask each assay by its ID.")
 
 
 class Answer(list):
@@ -76,18 +84,22 @@ class _Pin:
         )
         self.claims = receipt["withdrawals"]
         if CATALOG in databases:
-            key = f"{self.record['local_path']}/{CATALOG}"
-            require(key in descriptor["files"], "unsigned catalog unavailable")
-            pin = descriptor["files"][key]
-            self.catalog = store.root / key, pin["sha256"], pin["size"]
-            private_copy(store.root / key, private / CATALOG, pin["sha256"])
-            require((private / CATALOG).stat().st_size == pin["size"], "catalog size mismatch")
+            self.copy(store, descriptor, CATALOG, private / CATALOG)
             if DB in databases:
                 index = f"{self.record['local_path']}/agent_index.json"
                 body = decode(read(store.root / index, descriptor["files"][index]["sha256"]))
                 context = body.get("context")
                 require(isinstance(context, dict), "native catalog context required")
                 self.ingest = hexdigest(context.get("manifest_sha256"))
+
+    def copy(self, store, descriptor, name, target):
+        """A database beside the signed install. Every check of this pin compares the original again."""
+        key = f"{self.record['local_path']}/{name}"
+        require(key in descriptor["files"], "unsigned catalog unavailable")
+        pin = descriptor["files"][key]
+        self.catalog = store.root / key, pin["sha256"], pin["size"]
+        private_copy(store.root / key, target, pin["sha256"])
+        require(target.stat().st_size == pin["size"], "catalog size mismatch")
 
     def validate_identity(self, db, alias, sample):
         # Missing alignment evidence permits a separate callset comparison.
@@ -213,8 +225,14 @@ class _Snapshot:
 
     def _open(self, destination, assays, databases):
         self._store = store = open_store(destination)
+        self._assays = assays
         with store.visibility():
             self._chain = chain = store.replay()
+            if COMBINED in databases:
+                # An update can name other releases. So look the two assays up at every opening.
+                self._assays = assays = combined(store.root, load(store.selector)) or {}
+                if not assays:
+                    raise NotCombined
             require_current(chain[next(reversed(chain))], assays.values())
             self._descriptor = heads(store, chain)
             self._pins = {
@@ -232,7 +250,9 @@ class _Snapshot:
         _each_assay(assays, capture)
 
         self._marked = {}
-        if len(databases) == 1:
+        if COMBINED in databases:
+            self._open_combined(private, assays)
+        elif len(databases) == 1:
             self._db = self._resources.enter_context(
                 duckdb.connect(
                     str(private / "single" / databases[0]),
@@ -247,6 +267,19 @@ class _Snapshot:
                 self._load_caveats(assays["single"], "main")
         else:
             self._open_attached(private, assays)
+
+    def _open_combined(self, private, assays):
+        """The table gives each question its case. Its claim IDs lead to both signed answers, so these are open beside it."""
+        table = private / "combined.duckdb"
+        self._pins[assays["hifi"]].copy(self._store, self._descriptor, f"{COMBINED}/{DB}", table)
+        self._db = db = self._resources.enter_context(duckdb.connect(config=_CONFIG))
+        for alias, path in ((COMBINED, table), *((f"{alias}_answers", private / alias / DB) for alias in assays)):
+            db.execute(f"ATTACH ? AS {alias} (TYPE DUCKDB, READ_ONLY)", [str(path)])
+        db.execute("SET enable_external_access=false")
+        db.execute("SET lock_configuration=true")
+        db.execute(f"USE {COMBINED}")
+        for alias, name in assays.items():
+            self._load_caveats(name, f"{alias}_answers.main")
 
     def _open_attached(self, private, assays):
         from .joint_evidence import install_joint_views
@@ -384,7 +417,7 @@ class _Reader(_Snapshot):
             super().__init__(destination, assays, *args)
         except SnapshotStaleWithdrawn:
             # A withdrawal can precede its replacement. Local verify stays offline.
-            if updates.refresh(self._store, assays.values()) != "current":
+            if updates.refresh(self._store, self._assays.values()) != "current":
                 raise
             super().__init__(destination, assays, *args)
         self._answered = next(reversed(self._chain))
@@ -426,17 +459,23 @@ class _Reader(_Snapshot):
         if failure is None:
             caveats = self._caveats(sql, parameters, rows)
             pins = {name: pin.manifest["answers"]["sha256"] for name, pin in self._pins.items()}
+            if COMBINED in self._settings[2]:
+                pins[COMBINED] = self._pins[self._assays["hifi"]].catalog[1]
             return self._check(mode=mode, deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)))
         self._check(mode=mode)
         raise QueryRefused(failure)
 
 
 class Reader(_Reader):
-    """Pin one assay. Return rows only after checking it again."""
+    """Pin one assay, or both assays of the combined report. Return rows only after checking them again."""
 
     def __init__(self, destination, assay, *, database=DB, hifi_windows=None, hifi_genes=False, hifi_tables=False):
         require(database in (DB, CATALOG), "unknown database")
-        if hifi_windows is None and hifi_genes is False and hifi_tables is False:
+        if assay == COMBINED:
+            require(database == DB and hifi_windows is None and not hifi_genes and not hifi_tables,
+                    "ask a single assay for its catalog and lab records")
+            super().__init__(destination, {}, (DB, COMBINED))
+        elif hifi_windows is None and hifi_genes is False and hifi_tables is False:
             super().__init__(destination, {"single": assay}, (database,))
         else:
             require(database == CATALOG, "HiFi lab records require donor.duckdb")

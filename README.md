@@ -52,7 +52,7 @@ For each `rows = reader.query(sql)`, read `rows.freshness`. Include its `warning
 
 Use one query at a time per reader. A concurrent query on the same reader is refused.
 
-The CLI accepts one SELECT on standard input and returns JSON with `freshness` and `rows`. Use `genome-sync query DIRECTORY ASSAY`, add `--catalog` for the exploratory database or `--hifi ASSAY` to pair a short-read assay with HiFi. Local verification and repair commands remain offline.
+The CLI accepts one SELECT on standard input and returns JSON with `freshness` and `rows`. Use `genome-sync query DIRECTORY ASSAY`, add `--catalog` for the exploratory database or `--hifi ASSAY` to pair a short-read assay with HiFi. `genome-sync query DIRECTORY combined` asks the report of both assays. Local verification and repair commands remain offline.
 
 ```python
 from genome_sync.reader import Reader
@@ -84,6 +84,37 @@ with Reader(root, "shortread", database="donor.duckdb") as catalog:
 ```
 
 The catalog and `agent_index.json` are unsigned. Treat them as evidence and navigation. They cannot override a refusal or establish a signed result. The client checks the sample and the supplied callset digest. After a withdrawal it requires a rebuilt catalog bound to the current store, knowledge release and journal. Directly opened files are historical snapshots.
+
+## Ask the report of both assays
+
+If `START_HERE.md` has the section "One answer from both assays", ask this table first. It gives each question one case and leads to both signed answers.
+
+```python
+with Reader(root, "combined") as both:
+    rows = both.query("""
+        SELECT a.question, a.case_number, a.because,
+               s.status AS sr_status, s.payload_json AS sr_answer, s.caveat AS sr_caveat,
+               h.status AS hifi_status, h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
+        FROM answers a
+        LEFT JOIN sr_answers.main.claims s ON s.claim_id = a.sr_claim
+        LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
+        WHERE a.case_number = 3
+    """)
+```
+
+| `case_number` | Meaning |
+| --- | --- |
+| 0 | Withheld |
+| 1 | A finding |
+| 2 | Left open |
+| 3 | The assays differ |
+| 4 | One assay alone |
+| 5 | Each assay saw another change |
+| 7 | Both the same, also when neither has an answer |
+
+`because` lists the reasons. Never settle a case by choosing one assay. Agreement of two assays is no confirmation, because they share a reference genome and a caller. What the table lacks stands only in the single assays.
+
+The reader opens the table only while both named releases are active. It checks both of them and the table before and after every SELECT, and `rows.freshness["answers_sha256"]` names all three files. There is no `combined` catalog, and `local verify` takes one assay at a time.
 
 ## Query short reads and HiFi together
 
