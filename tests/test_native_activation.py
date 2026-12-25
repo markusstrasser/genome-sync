@@ -811,7 +811,10 @@ def test_guide_links_only_the_current_report_and_evidence(fake_genome_sync, deli
     assert "site_call ID uses a 0-based position" in guide and "VCF POS is 1-based" in guide
     assert "start0/end0 are 0-based, half-open" in guide
     assert "[gap …]" in guide and "is_withdrawn = false" in guide
-    assert "caller_sv_pairs" in guide and "no independent confirmation" in guide
+    assert "genome-sync query . ASSAY --catalog" in guide
+    assert "SET disabled_optimizers='statistics_propagation,common_subplan'" in guide
+    assert not re.search(r"genome-sync local verify(?! \S+ \S+`)", guide)
+    assert all(name not in guide for name in ("caller_sv", "caller_sv_pairs", "caller_sv_genes"))
     shutil.rmtree(remote(client).parents[1] / "sources")
     package(client, delivery_bytes, 2)
     sync(client)
@@ -1693,3 +1696,52 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
     with pytest.raises(Refused):
         inner(resign(install | {"install_root_sha256": "/Users/mac/build"}), "tester", SAMPLE)
 
+@pytest.mark.parametrize(
+    "tables",
+    [
+        (),
+        ("caller_sv",),
+        ("caller_sv", "caller_sv_genes"),
+        ("caller_sv", "caller_sv_pairs", "caller_sv_genes"),
+    ],
+    ids=["none", "sv-only", "sv-and-genes", "all-three"],
+)
+def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync, delivery_bytes, tmp_path, tables):
+    from test_reader_evidence import report
+
+    client = fake_genome_sync
+    files = report(tmp_path)
+    if tables:
+        db_path = tmp_path / "donor.duckdb"
+        with duckdb.connect(str(db_path)) as db:
+            for name in tables:
+                db.execute(f"CREATE TABLE {name} (x INTEGER)")
+        new_db = db_path.read_bytes()
+        by_name = {entry["path"]: data for entry, data in files}
+        by_name["donor.duckdb"] = new_db
+        index = json.loads(by_name["agent_index.json"])
+        index["files"]["donor.duckdb"] = sha(new_db)
+        new_index = encode(index)
+        by_name["agent_index.json"] = new_index
+        by_name["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(new_index)}\n".encode()
+        files = [_plain(k, v) for k, v in by_name.items()]
+    package(client, delivery_bytes, 1, extra=files)
+    result = _run(client, "--dest", str(client.destination), "--yes", client.donor)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+    start = (client.destination / "START_HERE.md").read_text()
+    report_head = (client.destination / "results/donor_report.txt").read_text().split("\n\n")[0]
+    assert not re.search(r"genome-sync local verify(?! \S+ \S+`)", start)
+    assert not re.search(r"genome-sync local verify(?! \S+ \S+`)", report_head)
+    assert "(labs/shortread/)" in start
+    assert "lab_manifest.json" in start
+    assert "The original reads and the laboratory's calls" in start
+    assert "docs/reader/EVIDENCE.md" in start
+    assert "donor.duckdb)" in start
+    assert "--catalog" in start and "disabled_optimizers" in start
+    for name in ("caller_sv", "caller_sv_pairs", "caller_sv_genes"):
+        assert (name in start) == (name in tables), (name, tables)
+    if "caller_sv_pairs" in tables or "caller_sv_genes" in tables:
+        assert "no independent confirmation" in start
+    else:
+        assert "no independent confirmation" not in start

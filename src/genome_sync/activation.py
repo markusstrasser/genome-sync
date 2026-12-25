@@ -684,9 +684,27 @@ def reopen(store, chain, descriptor):
     guides(store.root, descriptor)
 
 
-OFFLINE = ("Without a connection you may still use this copy if genome-sync local verify passes. "
+OFFLINE = ("Without a connection you may still use this copy if `genome-sync local verify . ASSAY` passes "
+           "(it checks the results alone). "
            "Give the date of the last check and say that newer corrections may exist. "
            "Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed.")
+
+
+_SV_TABLES = frozenset({"caller_sv", "caller_sv_pairs", "caller_sv_genes"})
+
+
+def _catalog_tables(path):
+    import duckdb
+
+    from .reader import _CONFIG
+
+    try:
+        with duckdb.connect(str(path), read_only=True, config=dict(_CONFIG, enable_external_access="false")) as db:
+            return {name for name, in db.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+            ).fetchall()}
+    except duckdb.Error:
+        return set()
 
 
 def combined(root, descriptor):
@@ -769,7 +787,7 @@ def current_report(root, descriptor):
         "Run genome-sync sync --only results before citing.",
         "Check that Destination names this store. Reopen results/donor_report.txt here only after “Sync complete.”",
         OFFLINE,
-        "genome-sync local verify works offline. It checks the installed files and cannot see a new withdrawal.",
+        "`genome-sync local verify . ASSAY` works offline. It checks the installed results alone and cannot see a new withdrawal.",
         "Verification of the files does not establish scientific accuracy.",
     ]
     if len(sections) > 1:
@@ -811,9 +829,12 @@ Stop if the reader withholds it.
         index.append("No current report is available. Verify each assay before using its evidence.")
     if not active:
         index.append("No genome results are active in this store.")
+    sv_tables = set()
     for name, record in sorted(active.items()):
         base = record["local_path"]
         links = [f"- Active assay `{name}`"]
+        if available(f"{base}/donor.duckdb"):
+            sv_tables |= _catalog_tables(root / base / "donor.duckdb") & _SV_TABLES
         if available(f"{base}/donor.duckdb") and available(f"{base}/v6/manifest.json"):
             manifest = decode(read(root / base / "v6/manifest.json", record["identity"]["manifest_sha256"]))
             mode = manifest["primary_assay"]
@@ -835,10 +856,17 @@ Stop if the reader withholds it.
         path for path in files
         if path.startswith("labs/") and path.endswith("/lab_manifest.json") and path.count("/") == 2
     )
+    lab_assays = []
     for path in sorted(labs):
         name = assay_id(path.split("/")[1])
         if available(path) and available(f"labs/{name}/{MARKER}"):
+            lab_assays.append(name)
             index.append(f"- [Lab files for {name}](labs/{name}/)")
+    if lab_assays:
+        index.append(
+            "Each `labs/ASSAY/` folder holds unsigned original reads and laboratory calls listed in `lab_manifest.json`. "
+            "See \"The original reads and the laboratory's calls\" in `docs/reader/EVIDENCE.md` for its contents and offline check."
+        )
     candidates = [name for name in modalities["HIFI"] if available(f"labs/{name}/lab_manifest.json")]
     if candidates:
         index.append(f"""
@@ -918,7 +946,7 @@ above all in duplicated sequence.
 
 What this table lacks stands only in the single assays, for example coverage, HLA and KIR typing. Ask each
 by its ID and name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
-genome-sync local verify takes one assay ID. Verify both.
+`genome-sync local verify . ASSAY` takes one assay ID and checks the results alone. Verify both.
 """)
     elif modalities["SR"] and modalities["HIFI"]:
         names = {key: values[0] if len(values) == 1 else "choose-" + key for key, values in modalities.items()}
@@ -960,6 +988,21 @@ If pairing fails, keep the assays separate.
     if not both:
         index.append("\nInstalling assays together does not prove sample identity or merge their results.")
     single = "\nThis example asks one assay by its ID. The table of both assays has no claims." if both else ""
+    sv_notes = []
+    if "caller_sv" in sv_tables:
+        sv_notes.append(
+            "The primary caller records in caller_sv have a caller_status separate from result status and reason."
+        )
+    derived = [
+        note for name, note in (
+            ("caller_sv_pairs", "Derived matches in caller_sv_pairs"),
+            ("caller_sv_genes", "gene overlaps in caller_sv_genes"),
+        ) if name in sv_tables
+    ]
+    if derived:
+        sentence = " and ".join(derived)
+        sv_notes.append(f"{sentence[0].upper()}{sentence[1:]} provide no independent confirmation.")
+    sv_caveat = (" " + " ".join(sv_notes)) if sv_notes else ""
     instructions = f"""\
 Links show snapshots. Never cite _retained/ or an older install as current evidence.
 Read local_file in sources.tsv relative to this store's root.
@@ -975,10 +1018,9 @@ A site_call ID uses a 0-based position (POS0).
 VCF POS is 1-based. For the same allele, VCF POS = POS0 + 1.
 scope_coverage payload.intervals and catalog start0/end0 are 0-based, half-open [start0, end0).
 
-Use Reader(destination, assay, database="donor.duckdb") for an available unsigned catalog.
-Neither catalog rows nor citations override a refusal. The primary caller records in
-caller_sv have a caller_status separate from result status and reason. Derived matches
-in caller_sv_pairs and gene overlaps in caller_sv_genes provide no independent confirmation.
+Use `genome-sync query . ASSAY --catalog` or Reader(destination, assay, database="donor.duckdb") for an available unsigned catalog.
+If you open donor.duckdb directly in DuckDB, first run `SET disabled_optimizers='statistics_propagation,common_subplan'`.
+Neither catalog rows nor citations override a refusal.{sv_caveat}
 
 Use Reader.query with a single SELECT. Discover relations via information_schema.tables.
 In answers.duckdb, start with claims, assessed_scope and uncertain_items.

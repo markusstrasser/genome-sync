@@ -107,7 +107,8 @@ def test_report_and_guide_state_the_offline_rule_of_the_reader(configured, deliv
     client, root, files = configured, configured.destination, report(tmp_path)
     package(client, delivery_bytes, 2, extra=files)
     sync(client)
-    rule = ("Without a connection you may still use this copy if genome-sync local verify passes. "
+    rule = ("Without a connection you may still use this copy if `genome-sync local verify . ASSAY` passes "
+            "(it checks the results alone). "
             "Give the date of the last check and say that newer corrections may exist. "
             "Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed.")
     head = (root / "results/donor_report.txt").read_text().split("\n\n")[0]
