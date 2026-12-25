@@ -481,7 +481,7 @@ def test_reopen_after_lab_only_update(installed, tmp_path):
             PREFIX + "reads.cram.crai": b"crai-data",
             PREFIX + "reference.txt": b"GRCh38.fa\n",
         },
-        f"samtools view -T <GRCh38.fa> {PREFIX}reads.cram chr19:53015153-53015153",
+        f"samtools view -T /path/to/GRCh38.fa {PREFIX}reads.cram chr19:53015153-53015153",
         True,
     ),
     (
@@ -506,10 +506,12 @@ def test_reads_only_hifi_lab_guide_omits_failing_provider_commands(installed, pa
         "hifi_genes",
         "hifi_tables",
         "pair_repeats",
+        "<GRCh38.fa>",
     ):
         assert forbidden not in guide
     assert "## Inspect HiFi reads" in guide
     assert expected_cmd in guide
+    assert "<" not in expected_cmd and ">" not in expected_cmd
     assert (f"{PREFIX}reference.txt" in guide) is expect_ref
     # Positive control: hifi_windows actually fails on this reads-only/mismatched HiFi lab section.
     with pytest.raises(Refused, match="callset mismatch"):

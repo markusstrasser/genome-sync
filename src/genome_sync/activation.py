@@ -1068,12 +1068,12 @@ missing files and InsufficientData leave questions open. Files are unsigned.
                 ref_note = (
                     f" (see `labs/{name}/reference.txt` for the pinned GRCh38 FASTA)"
                     if has_ref
-                    else " (pass `-T <GRCh38.fa>` for the matching GRCh38 FASTA)"
+                    else " (pass `-T /path/to/GRCh38.fa` for the matching GRCh38 FASTA)"
                 )
                 reads_lines.append(
                     f"For `{name}`, inspect the delivered HiFi read alignment and index listed in "
                     f"`labs/{name}/lab_manifest.json` directly with `samtools` or `pysam`{ref_note}, "
-                    f"for example: `samtools view -T <GRCh38.fa> labs/{name}/{reads_rel} chr19:53015153-53015153`."
+                    f"for example: `samtools view -T /path/to/GRCh38.fa labs/{name}/{reads_rel} chr19:53015153-53015153`."
                 )
             elif reads_rel and reads_rel.endswith(".bam"):
                 reads_lines.append(
