@@ -918,11 +918,13 @@ def test_paired_vector_and_unselected_lab(active, delivery_bytes):
     assert all(f"Active assay `{name}`" in guide for name in both["active_results"])
     assert "does not prove sample identity or merge" in guide
     assert "labs/" not in guide
+    assert "No `labs/` folder is delivered here for:" not in guide
     lab = _run(client, "--dest", str(root), "--yes", "--only", "lab", client.donor)
     assert lab.returncode == 0, lab.stderr + lab.stdout
     assert _manifest(client)["active_results"] == both["active_results"]
     guide = (root / "START_HERE.md").read_text()
     assert f"](labs/{ASSAY}/)" in guide and "labs/paired/" not in guide
+    assert "No `labs/` folder is delivered here for: paired." in guide
     before = (root / SELECTOR).read_bytes()
     with Reader(root, "paired") as reader:
         shutil.rmtree(second)
@@ -1637,6 +1639,7 @@ def test_first_download_with_new_long_reads(fake_genome_sync, tmp_path, saved):
     guide = (root / "START_HERE.md").read_text()
     assert long in downloads
     assert (short in downloads) == (saved != b"short")
+    assert "No `labs/` folder is delivered here for:" not in guide
     for assay in (ASSAY, "longread"):
         assert f"](labs/{assay}/)" in guide
         assert verify(root, assay)["generation"] == 1
@@ -1737,7 +1740,9 @@ def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync,
     assert "(labs/shortread/)" in start
     assert "lab_manifest.json" in start
     assert "The original reads and the laboratory's calls" in start
-    assert "docs/reader/EVIDENCE.md" in start
+    assert "in the `docs/reader/EVIDENCE.md` entry in `sources.tsv` for its contents" in start
+    assert "in `docs/reader/EVIDENCE.md` for" not in start
+    assert "No `labs/` folder is delivered here for:" not in start
     assert "donor.duckdb)" in start
     assert "--catalog" in start and "disabled_optimizers" in start
     for name in ("caller_sv", "caller_sv_pairs", "caller_sv_genes"):
@@ -1746,3 +1751,148 @@ def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync,
         assert "no independent confirmation" in start
     else:
         assert "no independent confirmation" not in start
+
+
+def _sources_with_evidence(files, evidence_bytes=None):
+    report_hash = next(entry["sha256"] for entry, _ in files if entry["path"] == "donor_report.txt")
+    rows = [
+        "identifier\ttitle\tlink\tjoin_kind\tjoin_key\tsupports\tlocal_file\tsha256\tcheck\twarning\tinput_sha256",
+        f"donor_report.txt\treport\tdonor_report.txt\treport\t{report_hash}\treading list\tabsent\t\tabsent\t\t{report_hash}",
+    ]
+    companions = {"missing.txt": b""}
+    if evidence_bytes is None:
+        rows.append("docs/reader/EVIDENCE.md\tguide\thttps://example.org/EVIDENCE.md\ttable\tx\tdoc\tabsent\t\tabsent\t\t")
+        companions["missing.txt"] = b"docs/reader/EVIDENCE.md\n"
+        path = None
+    else:
+        digest = sha(evidence_bytes)
+        path = f"sources/documents/{digest}/EVIDENCE.md"
+        rows.append(
+            f"docs/reader/EVIDENCE.md\tguide\t../../../{path}\ttable\tx\tdoc\t{path}\t{digest}\tdocument\t\t{digest}"
+        )
+        companions[path] = evidence_bytes
+    companions["sources.tsv"] = ("\n".join(rows) + "\n").encode()
+    return companions, path
+
+
+def test_start_page_links_verified_evidence_guide_and_notes_missing_labs(fake_genome_sync, tmp_path):
+    from test_reader_evidence import report
+
+    client = fake_genome_sync
+    root = client.destination
+
+    sr_rep, lr_rep = tmp_path / "sr-rep", tmp_path / "lr-rep"
+    sr_rep.mkdir()
+    lr_rep.mkdir()
+    sr_files = report(sr_rep)
+    sr_comp, sr_guide = _sources_with_evidence(sr_files, b"# Evidence v1\n")
+    package(client, make_delivery(tmp_path / "sr", ASSAY), 1, extra=sr_files + [_encoded(k, v) for k, v in sr_comp.items()])
+    result = _run(client, "--dest", str(root), "--yes", client.donor)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+    start = (root / "START_HERE.md").read_text()
+    assert f"[EVIDENCE.md]({sr_guide}) (listed as `docs/reader/EVIDENCE.md` in `sources.tsv`)" in start
+    assert (root / sr_guide).is_file()
+    assert "in `docs/reader/EVIDENCE.md` for" not in start
+    assert "No `labs/` folder is delivered here for:" not in start
+
+    # Second active assay shares the same EVIDENCE.md bytes and has no labs/ folder.
+    lr_files = report(lr_rep)
+    lr_comp, lr_guide = _sources_with_evidence(lr_files, b"# Evidence v1\n")
+    assert lr_guide == sr_guide
+    package(
+        client,
+        make_delivery(tmp_path / "lr", "longread", paired=True),
+        1,
+        assay="longread",
+        extra=lr_files + [_encoded(k, v) for k, v in lr_comp.items()],
+    )
+    sync(client)
+    start = (root / "START_HERE.md").read_text()
+    assert f"[EVIDENCE.md]({sr_guide}) (listed as `docs/reader/EVIDENCE.md` in `sources.tsv`)" in start
+    assert "No `labs/` folder is delivered here for: longread." in start
+
+    # A newer EVIDENCE.md on longread plus a third active assay without labs/ links both verified guides
+    # and lists all missing-lab assays sorted.
+    lr2_comp, lr2_guide = _sources_with_evidence(lr_files, b"# Evidence v2\n")
+    assert lr2_guide != sr_guide
+    package(
+        client,
+        make_delivery(tmp_path / "lr2", "longread", paired=True),
+        2,
+        assay="longread",
+        extra=lr_files + [_encoded(k, v) for k, v in lr2_comp.items()],
+    )
+    package(client, make_delivery(tmp_path / "third", "third", paired=True), 1, assay="third")
+    sync(client)
+    start = (root / "START_HERE.md").read_text()
+    assert f"[EVIDENCE.md (longread)]({lr2_guide}) and [EVIDENCE.md ({ASSAY})]({sr_guide})" in start
+    assert (root / lr2_guide).is_file() and (root / sr_guide).is_file()
+    assert "No `labs/` folder is delivered here for: longread, third." in start
+
+
+def test_start_page_falls_back_when_evidence_guide_is_absent(fake_genome_sync, delivery_bytes, tmp_path):
+    from test_reader_evidence import report
+
+    client = fake_genome_sync
+    files = report(tmp_path)
+    comp, _ = _sources_with_evidence(files, None)
+    package(client, delivery_bytes, 1, extra=files + [_encoded(k, v) for k, v in comp.items()])
+    result = _run(client, "--dest", str(client.destination), "--yes", client.donor)
+    assert result.returncode == 0, result.stderr + result.stdout
+
+    start = (client.destination / "START_HERE.md").read_text()
+    assert "in the `docs/reader/EVIDENCE.md` entry in `sources.tsv` for its contents" in start
+    assert "[EVIDENCE.md](" not in start
+
+
+def test_evidence_guide_rejects_unsafe_paths_and_mismatches(tmp_path):
+    from genome_sync.activation import _evidence_guide
+
+    root = tmp_path / "store"
+    base = "results/shortread/" + "a" * 32
+    (root / base).mkdir(parents=True)
+    header = "identifier\ttitle\tlink\tjoin_kind\tjoin_key\tsupports\tlocal_file\tsha256\tcheck\twarning\tinput_sha256\n"
+    payload = b"# guide\n"
+    digest = sha(payload)
+    valid = f"sources/documents/{digest}/EVIDENCE.md"
+
+    def write_table(local_file, row_sha=digest):
+        raw = (
+            header
+            + f"docs/reader/EVIDENCE.md\tguide\t../../../{local_file}\ttable\tx\tdoc\t{local_file}\t{row_sha}\tdocument\t\t{row_sha}\n"
+        ).encode()
+        (root / base / "sources.tsv").write_bytes(raw)
+        return {f"{base}/sources.tsv": {"sha256": sha(raw)}, local_file: {"sha256": digest}}
+
+    # Valid regular file passes.
+    target_file = root / valid
+    target_file.parent.mkdir(parents=True)
+    target_file.write_bytes(payload)
+    assert _evidence_guide(root, write_table(valid), base) == valid
+
+    # Traversal, outside sources/, absent, hash mismatch, markdown-breaking chars, missing file, dir, symlink all fail closed.
+    bad_chars = f"sources/documents/{digest}/EVIDENCE)bad.md"
+    (root / bad_chars).write_bytes(payload)
+    outside = f"{base}/EVIDENCE.md"
+    (root / outside).write_bytes(payload)
+    for bad_path, bad_sha in (
+        (f"sources/documents/{digest}/../EVIDENCE.md", digest),
+        ("../EVIDENCE.md", digest),
+        (outside, digest),
+        ("absent", ""),
+        (bad_chars, digest),
+        (valid, sha(b"other")),
+        (f"sources/documents/{digest}/missing.md", digest),
+    ):
+        assert _evidence_guide(root, write_table(bad_path, bad_sha), base) is None
+
+    # Directory in place of regular file -> None.
+    as_dir = f"sources/documents/{digest}/dir_guide.md"
+    (root / as_dir).mkdir()
+    assert _evidence_guide(root, write_table(as_dir), base) is None
+
+    # Symlink in place of regular file -> None.
+    as_link = f"sources/documents/{digest}/link_guide.md"
+    (root / as_link).symlink_to(target_file)
+    assert _evidence_guide(root, write_table(as_link), base) is None

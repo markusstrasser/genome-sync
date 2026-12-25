@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import fcntl
+import io
 import os
 import re
 import shutil
@@ -13,6 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import updates
+from .assets import _COLUMNS as _SOURCES_COLUMNS
 from .assets import names_release, validate_assets, validate_combined
 from .controls import check_codec
 from .journal import (
@@ -691,6 +694,7 @@ OFFLINE = ("Without a connection you may still use this copy if `genome-sync loc
 
 
 _SV_TABLES = frozenset({"caller_sv", "caller_sv_pairs", "caller_sv_genes"})
+_EVIDENCE_GUIDE = "docs/reader/EVIDENCE.md"
 
 
 def _catalog_tables(path):
@@ -705,6 +709,54 @@ def _catalog_tables(path):
             ).fetchall()}
     except duckdb.Error:
         return set()
+
+
+def _table_columns(path, table):
+    import duckdb
+
+    from .reader import _CONFIG
+
+    try:
+        with duckdb.connect(str(path), read_only=True, config=dict(_CONFIG, enable_external_access="false")) as db:
+            return {name for name, in db.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'main' AND table_name = ?",
+                [table],
+            ).fetchall()}
+    except duckdb.Error:
+        return set()
+
+
+def _evidence_guide(root, files, base):
+    """Return the verified store-relative local_file for docs/reader/EVIDENCE.md from sources.tsv, or None."""
+    key = f"{base}/sources.tsv"
+    if key not in files:
+        return None
+    try:
+        raw = read(root / key, files[key]["sha256"])
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", newline="") as stream:
+            rows = csv.reader(stream, delimiter="\t", strict=True)
+            if next(rows, None) != _SOURCES_COLUMNS:
+                return None
+            for row in rows:
+                if len(row) != len(_SOURCES_COLUMNS) or row[0] != _EVIDENCE_GUIDE:
+                    continue
+                local_file, row_sha = row[6], row[7]
+                if (
+                    local_file == "absent"
+                    or not local_file.startswith("sources/")
+                    or any(ch.isspace() or ch in "()[]<>" for ch in local_file)
+                ):
+                    continue
+                pin = files.get(local_file)
+                if not pin or pin.get("sha256") != row_sha:
+                    continue
+                source_path(local_file, row_sha)
+                with regular(root / local_file):
+                    return local_file
+    except (Refused, OSError, csv.Error, UnicodeError):
+        return None
+    return None
 
 
 def combined(root, descriptor):
@@ -863,10 +915,26 @@ Stop if the reader withholds it.
             lab_assays.append(name)
             index.append(f"- [Lab files for {name}](labs/{name}/)")
     if lab_assays:
-        index.append(
+        evidence_guides = {}
+        for name, record in sorted(active.items()):
+            if guide_path := _evidence_guide(root, files, record["local_path"]):
+                evidence_guides.setdefault(guide_path, []).append(name)
+        if len(evidence_guides) == 1:
+            (guide_path,) = evidence_guides
+            guide_ref = f"[EVIDENCE.md]({guide_path}) (listed as `{_EVIDENCE_GUIDE}` in `sources.tsv`)"
+        elif evidence_guides:
+            parts = [f"[EVIDENCE.md ({', '.join(assays)})]({path})" for path, assays in evidence_guides.items()]
+            guide_ref = f"{', '.join(parts[:-1])} and {parts[-1]} (listed as `{_EVIDENCE_GUIDE}` in `sources.tsv`)"
+        else:
+            guide_ref = f"the `{_EVIDENCE_GUIDE}` entry in `sources.tsv`"
+        lab_note = (
             "Each `labs/ASSAY/` folder holds unsigned original reads and laboratory calls listed in `lab_manifest.json`. "
-            "See \"The original reads and the laboratory's calls\" in `docs/reader/EVIDENCE.md` for its contents and offline check."
+            f"See \"The original reads and the laboratory's calls\" in {guide_ref} for its contents and offline check."
         )
+        missing_labs = sorted(set(active) - set(lab_assays))
+        if missing_labs:
+            lab_note += f" No `labs/` folder is delivered here for: {', '.join(missing_labs)}."
+        index.append(lab_note)
     candidates = [name for name in modalities["HIFI"] if available(f"labs/{name}/lab_manifest.json")]
     if candidates:
         index.append(f"""
@@ -919,6 +987,25 @@ are inclusive. The headerless copy_number track uses bedGraph. Empty fields,
 missing files and InsufficientData leave questions open. Files are unsigned.
 """)
     if both:
+        combined_db = f"{active[both['hifi']]['local_path']}/{COMBINED}/answers.duckdb"
+        sv_comparison_cols = (
+            _table_columns(root / combined_db, "sv_comparison")
+            if available(combined_db)
+            else set()
+        )
+        sv_comparison_note = ""
+        if sv_comparison_cols:
+            trap_lead = (
+                "Always read its `trap` column before using any row, especially "
+                if "trap" in sv_comparison_cols
+                else "Treat every row with caution, especially "
+            )
+            sv_comparison_note = (
+                "\n`genome-sync query . combined` can also query `sv_comparison` in `combined/answers.duckdb` "
+                "(unsigned paired structural variants; accuracy is unmeasured).\n"
+                f"{trap_lead}`> 10 Mb` inversions/duplications (usually L1/mobile-element insertions or mapping errors) "
+                "and duplicated sequence where agreement between callers is not confirmation.\n"
+            )
         index.append(f"""
 ## One answer from both assays
 
@@ -947,7 +1034,7 @@ above all in duplicated sequence.
 What this table lacks stands only in the single assays, for example coverage, HLA and KIR typing. Ask each
 by its ID and name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
 `genome-sync local verify . ASSAY` takes one assay ID and checks the results alone. Verify both.
-""")
+{sv_comparison_note}""")
     elif modalities["SR"] and modalities["HIFI"]:
         names = {key: values[0] if len(values) == 1 else "choose-" + key for key, values in modalities.items()}
         index.append(f"""

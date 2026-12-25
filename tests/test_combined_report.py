@@ -313,3 +313,63 @@ def test_it_has_no_catalog(client):
     for option in (["--catalog"], ["--hifi", LR]):
         done = ask(client, "SELECT 1", "combined", *option)
         assert done.returncode == 2 and "neither --catalog nor --hifi" in done.stderr
+
+
+def test_start_page_documents_sv_comparison_and_traps(client, tmp_path):
+    # Without an sv_comparison table (e.g. Sawfish absent/plan-held), do not advertise it.
+    guide = text(client, "START_HERE.md")
+    assert "## One answer from both assays" in guide
+    assert "sv_comparison" not in guide
+
+    # With sv_comparison including its trap column, document querying it and reading trap.
+    trap_text = (
+        "An inversion or duplication above 10 Mb is usually an inserted L1 or other mobile element. "
+        "Agreement between short-read and long-read callers is not independent confirmation, especially in duplicated sequence."
+    )
+    with_trap = (
+        ANSWERS
+        + "; CREATE TABLE sv_comparison AS FROM (VALUES "
+        + f"('both', 'INV', 'chr1', 1000::BIGINT, 99501000::BIGINT, 99500000::BIGINT, '{trap_text}')"
+        + ") s(status, svtype, contig, start0, end0, size_bp, trap)"
+    )
+    publish(client, tmp_path / "lr2", LR, 2, caveat=CAVEAT)
+    combine(client, tmp_path / "lr2", other_table(with_trap))
+    sync(client)
+
+    guide = text(client, "START_HERE.md")
+    combined_section = guide.split("## One answer from both assays", 1)[1].split("\nLinks show snapshots.", 1)[0]
+    assert "`genome-sync query . combined` can also query `sv_comparison` in `combined/answers.duckdb`" in combined_section
+    assert "Always read its `trap` column before using any row" in combined_section
+    assert "> 10 Mb" in combined_section and "L1/mobile-element" in combined_section
+    assert "duplicated sequence" in combined_section and "not confirmation" in combined_section
+
+    # Positive control: genome-sync query . combined actually queries sv_comparison and returns trap.
+    done = ask(client, "SELECT status, svtype, size_bp, trap FROM sv_comparison", "combined")
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["rows"] == [
+        dict(status="both", svtype="INV", size_bp=99_500_000, trap=trap_text)
+    ]
+
+    # Legacy sv_comparison without a trap column still warns on >10 Mb and duplicated sequence without naming `trap`.
+    without_trap = (
+        ANSWERS
+        + "; CREATE TABLE sv_comparison AS FROM (VALUES "
+        + "('both', 'INV', 'chr1', 1000::BIGINT, 99501000::BIGINT, 99500000::BIGINT)"
+        + ") s(status, svtype, contig, start0, end0, size_bp)"
+    )
+    publish(client, tmp_path / "lr3", LR, 3, caveat=CAVEAT)
+    combine(client, tmp_path / "lr3", other_table(without_trap))
+    sync(client)
+
+    guide = text(client, "START_HERE.md")
+    combined_section = guide.split("## One answer from both assays", 1)[1].split("\nLinks show snapshots.", 1)[0]
+    assert "sv_comparison" in combined_section
+    assert "`trap` column" not in combined_section
+    assert "> 10 Mb" in combined_section and "not confirmation" in combined_section
+
+    # Once newer short reads put the combined report out of view, sv_comparison guidance disappears.
+    publish(client, tmp_path / "sr2", ASSAY, 2)
+    sync(client)
+    guide = text(client, "START_HERE.md")
+    assert "## One answer from both assays" not in guide
+    assert "sv_comparison" not in guide
