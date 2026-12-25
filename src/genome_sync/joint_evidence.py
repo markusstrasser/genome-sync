@@ -4,8 +4,6 @@ Each projection is unsealed. Never substitute an assay's ANY projection, or
 use base coverage to settle a screen or to infer an absent site's genotype.
 """
 
-from .joint_replay import replay
-
 
 def _sites(arm):
     return f"""
@@ -42,8 +40,6 @@ def _screens(arm):
                s.evidence_kind AS {arm}_evidence_kind, s.evidence_key AS {arm}_evidence_key,
                CASE WHEN s.status='value' AND NOT s.is_withdrawn
                     THEN json_extract_string(s.payload_json, '$.result') END AS {arm}_result,
-               CASE WHEN s.status='value' AND NOT s.is_withdrawn
-                    THEN json_extract_string(s.payload_json, '$.coverage_witness') END AS {arm}_coverage_witness,
                c.claim_id AS {arm}_scope_id, c.status AS {arm}_scope_status,
                c.reason AS {arm}_scope_reason, c.refused_by AS {arm}_scope_refused_by,
                c.is_withdrawn AS {arm}_scope_is_withdrawn, c.evidence_kind AS {arm}_scope_evidence_kind,
@@ -105,7 +101,7 @@ def install_joint_views(db):
     """)
 
     db.execute(f"""
-        CREATE TEMP TABLE pair_screens AS
+        CREATE TEMP VIEW pair_screens AS
         WITH lengths AS (
             SELECT gene, end0-start0 AS n, sr_state, hifi_state,
                    sr_state='callable' AS s, hifi_state='callable' AS h
@@ -121,26 +117,8 @@ def install_joint_views(db):
                CASE WHEN sr_scope_id IS NULL OR hifi_scope_id IS NULL THEN 'missing_scope'
                     WHEN sr_scope_is_withdrawn OR hifi_scope_is_withdrawn THEN 'withdrawn_scope'
                     WHEN sr_scope_status<>'value' OR hifi_scope_status<>'value' THEN 'unavailable_scope'
-                    WHEN target IS NULL THEN 'invalid_or_different_targets' END AS coverage_reason,
-               NULL::VARCHAR AS joint_result, 'unmeasured' AS joint_accuracy,
-               CASE WHEN count(*) OVER (PARTITION BY gene) <> 1 THEN 'ambiguous_screen'
-                    WHEN coverage_reason IS NOT NULL THEN coverage_reason
-                    WHEN sr_claim_id IS NULL OR hifi_claim_id IS NULL THEN 'missing_screen'
-                    WHEN sr_is_withdrawn OR hifi_is_withdrawn THEN 'withdrawn_screen'
-                    WHEN sr_result IS DISTINCT FROM 'not_met_where_checked'
-                      OR hifi_result IS DISTINCT FROM 'not_met_where_checked' THEN 'not_two_partial_screens'
-                    WHEN neither_callable>0 THEN 'incomplete_union'
-                    WHEN sr_only=0 OR hifi_only=0 THEN 'not_complementary'
-                    WHEN sr_claim_id<>hifi_claim_id OR sr_rule_version<>hifi_rule_version THEN 'different_rules'
-                    WHEN NOT coalesce(regexp_full_match(sr_coverage_witness,'[0-9a-f]{{64}}'),false)
-                      OR NOT coalesce(regexp_full_match(hifi_coverage_witness,'[0-9a-f]{{64}}'),false)
-                        THEN 'missing_coverage_witness'
-                    WHEN sr_coverage_witness<>hifi_coverage_witness THEN 'different_witnesses'
-                    WHEN (list_contains(sr_inputs, sr_scope_id) AND list_contains(hifi_inputs, hifi_scope_id))
-                         IS NOT TRUE THEN 'missing_or_invalid_input'
-               END AS joint_reason
+                    WHEN target IS NULL THEN 'invalid_or_different_targets' END AS coverage_reason
         FROM ({_screens('sr')}) FULL JOIN ({_screens('hifi')}) USING (gene)
         LEFT JOIN coverage USING (gene)
         WHERE (SELECT verdict FROM pair_identity)='same_donor'
     """)
-    replay(db)

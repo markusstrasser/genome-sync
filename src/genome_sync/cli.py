@@ -72,16 +72,22 @@ def _refresh_from_source() -> None:
     if uv_executable is None:
         return
 
+    clean_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"B2_APPLICATION_KEY", "B2_APPLICATION_KEY_ID"}
+    }
+
     def install(source: str, *options: str, place: dict[str, str] | None = None, **run: int) -> None:
         command = [uv_executable, "tool", "install", "--force", "--quiet", *options, source]
-        subprocess.run(command, env={**os.environ, **(place or {})}, capture_output=True, check=True, **run)
+        subprocess.run(command, env={**clean_env, **(place or {})}, capture_output=True, check=True, **run)
 
     def commit(record: str | None) -> str | None:
         return json.loads(record)["vcs_info"]["commit_id"] if record else None
 
     def starts(command: str) -> bool:
         try:
-            environment = {**os.environ, DISABLE_VARIABLE: "1"}
+            environment = {**clean_env, DISABLE_VARIABLE: "1"}
             return not subprocess.run([command, "--help"], env=environment, timeout=START_LIMIT_SECONDS, capture_output=True).returncode
         except (OSError, subprocess.SubprocessError):
             return False

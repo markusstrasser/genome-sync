@@ -187,6 +187,40 @@ def test_refresh_without_uv_on_path_is_never_fatal(tmp_path: Path) -> None:
         cli._refresh_from_source()  # must return, not raise
 
 
+def test_refresh_strips_b2_credentials_from_subprocesses(tmp_path: Path) -> None:
+    log = tmp_path / "env.log"
+    _fake_uv(tmp_path / "bin", f"""
+printf 'uv:%s:%s:%s\\n' "$*" "${{B2_APPLICATION_KEY_ID-UNSET}}" "${{B2_APPLICATION_KEY-UNSET}}" >> {log}
+case "$*" in *--offline*) exit 0 ;; esac
+new="$UV_TOOL_DIR/genome-sync/lib/python3/site-packages/genome_sync-1.dist-info"
+mkdir -p "$new" "$UV_TOOL_BIN_DIR"
+echo '{{"vcs_info": {{"commit_id": "new"}}}}' > "$new/direct_url.json"
+cat > "$UV_TOOL_BIN_DIR/genome-sync" << 'EOF'
+#!/bin/sh
+printf 'probe:%s:%s\\n' "${{B2_APPLICATION_KEY_ID-UNSET}}" "${{B2_APPLICATION_KEY-UNSET}}" >> {log}
+exit 0
+EOF
+chmod 700 "$UV_TOOL_BIN_DIR/genome-sync"
+""")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+        patch.setenv("B2_APPLICATION_KEY_ID", "leaked-key-id")
+        patch.setenv("B2_APPLICATION_KEY", "leaked-app-key")
+        patch.delenv(cli.DISABLE_VARIABLE, raising=False)
+        patch.setattr(cli, "_is_development_checkout", lambda: False)
+        patch.setattr(cli.metadata, "distribution", lambda name: SimpleNamespace(read_text=lambda file: '{"vcs_info": {"commit_id": "old"}}'))
+        cli._refresh_from_source()
+        # Parent process still keeps credentials for the subsequent execv into download-genome.sh.
+        assert os.environ["B2_APPLICATION_KEY_ID"] == "leaked-key-id"
+        assert os.environ["B2_APPLICATION_KEY"] == "leaked-app-key"
+    lines = log.read_text().splitlines()
+    assert len(lines) == 3, lines
+    assert lines[0].endswith(":UNSET:UNSET") and "genome-sync@released" in lines[0]
+    assert lines[1] == "probe:UNSET:UNSET"
+    assert lines[2].endswith(":UNSET:UNSET") and "--offline" in lines[2]
+    assert "leaked-key-id" not in log.read_text() and "leaked-app-key" not in log.read_text()
+
+
 def test_donors_track_the_released_branch_not_main() -> None:
     # main is a candidate branch. Pointing donors at it would make every push a
     # release, which is how the 2026-08-06 b2 process leak reached a pushed commit.

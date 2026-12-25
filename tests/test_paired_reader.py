@@ -94,6 +94,8 @@ def test_joint_read_requires_matching_independent_samples(paired, monkeypatch):
     root = paired.destination
     guide = (root / "START_HERE.md").read_text()
     assert all(name in guide for name in ("PairedReader", "pair_scope_intervals", "pair_site_calls", "pair_screens"))
+    assert "combined/answers.duckdb" in guide
+    assert all(token not in guide for token in ("joint_result", "joint_reason", "hifi_windows", "pair_repeats"))
     with PairedReader(root, sr=ASSAY, hifi=LR) as pair:
         assert pair.query("""
             SELECT s.depth AS sr_depth, h.depth AS hifi_depth,

@@ -1,12 +1,12 @@
 """Exercise the donor's paired projections against independently assembled claims."""
 
+import importlib.util
 import json
 
 import duckdb
 import pytest
 
 from genome_sync.joint_evidence import install_joint_views
-from genome_sync.joint_replay import replay
 
 
 def claim(db, arm, key, kind, payload, *, reason=None, inputs=(), blockers=(), withdrawn=False, caveat=None):
@@ -171,100 +171,36 @@ def test_insufficient_identity_suppresses_all_three_projections(pair, verdict):
         assert bool(pair.execute(f"FROM {view}").fetchall()) is (verdict == "same_donor")
 
 
-def complementary(db, arm, defect=None):
-    mode = arm.upper()
-    tables = ["k_cds_models", "k_screen_roster", "k_clinvar", "k_clinvar_reference", "k_clinvar_conditions"]
-    if defect != "unbound":
-        tables.append("k_allele_annotations")
-    if defect == "missing_pin":
-        tables.remove("k_screen_roster")
-    catalog = {"table_checksums": [
-        dict(relative_path=f"k/{table}.parquet",
-             sha256="a" * 64 if defect == table or table == "k_allele_annotations" and arm == "hifi" else "b" * 64)
-        for table in tables
-    ]}
-    release = {"rules": [
-        dict(rule_id=rule, rule_class=rule.replace("/", "."), rule_version=1,
-             rule_digest="e" * 64 if defect == rule else "c" * 64)
-        for rule in ("acmg/sf.all_plp", "scope_coverage", "site_call")
-    ]}
-    ledger = dict(entries=[{"target": "old"}] if defect == "ledger" else [], corrections=[])
-    db.execute(f"""
-        CREATE TABLE {arm}_answers.main._internal_metadata AS
-        SELECT ? AS rule_release, ? AS k_ref_release, ? AS journal
-    """, [json.dumps(entry) for entry in (release, catalog, ledger)])
-    db.execute(f"ALTER TABLE {arm}_answers.main.claims ADD COLUMN evidence_basis VARCHAR")
-    chrom = "chrX" if defect == "sex" else "chr1"
-    if arm == "sr":
-        parts, counts = [[chrom, 1, 5, "callable"], [chrom, 5, 6, "blind"]], [5, 4, 1, 0]
-    else:
-        end = 6 if defect != "gap" else 5
-        parts = [[chrom, 1, 2, "uncovered"], [chrom, 2, end, "callable"]]
-        if defect == "gap":
-            parts.append([chrom, 5, 6, "uncovered"])
-        counts = [5, end - 2, 0, 7 - end]
-    scope_id = f"scope_coverage/A|cds_splice|{mode}"
-    site_id = f"site_call/{chrom}:3:G:A"
-    screen = dict(result="not_met_where_checked", sex_karyotype=dict(resolved_binary_karyotype=None))
-    if defect != "no_proof":
-        screen["coverage_witness"] = {"witness": "e" * 64, "malformed": "z" * 64}.get(defect, "f" * 64)
-    inputs = ([] if defect == "scope" else [scope_id]) + ([] if defect == "parent" else [site_id])
-    for key, kind, value, evidence, basis, withdrawn, links in (
-        (scope_id, "scope_coverage", dict(assay=mode, intervals=parts, counts=counts, complete=False),
-         "native_observations", "derived", False, []),
-        (site_id, "site_call", 2 if defect == "dose" else 1, "native_observations",
-         "evidence_backed_unmeasured", defect == "withdrawn_parent", []),
-        ("acmg/sf.all_plp/A", "acmg.sf.all_plp", screen, "acmg_snapshot",
-         "measured" if defect == "plan" else "evidence_backed_unmeasured", defect == "withdrawn", inputs),
-    ):
-        if defect == "missing" and kind == "site_call":
-            continue
-        db.execute(f"""
-            INSERT INTO {arm}_answers.main.claims VALUES (?, ?, 1, 'value', NULL, ?, ?, [], ?, ?, ?, NULL, ?)
-        """, [key, kind, withdrawn, links, evidence, arm + "/" + key, json.dumps(value), basis])
+def test_complementary_or_still_open_screens_never_close_via_joint_result(pair):
+    assert importlib.util.find_spec("genome_sync.joint_replay") is None
 
+    witness = "f" * 64
+    # Complementary partial coverage (like HG002 TMEM43) and a still_open structural finding (LOSTEXON):
+    # neither assay may close an open screen on the other.
+    for gene, hifi_result in (("TMEM43", "not_met_where_checked"), ("LOSTEXON", "not_met_where_checked"), ("OPENEXON", "still_open")):
+        sr_scope = scope(pair, "sr", [["chr1", 1, 5, "callable"], ["chr1", 5, 6, "blind"]], [5, 4, 1, 0], gene=gene)
+        hf_scope = scope(pair, "hifi", [["chr1", 1, 2, "uncovered"], ["chr1", 2, 6, "callable"]], [5, 4, 0, 1], gene=gene)
+        screen = f"acmg/sf.all_plp/{gene}"
+        claim(pair, "sr", screen, "acmg.sf.all_plp",
+              {"result": "not_met_where_checked", "coverage_witness": witness}, inputs=[sr_scope])
+        hf_payload = {"result": hifi_result, "coverage_witness": witness}
+        if gene == "LOSTEXON":
+            hf_payload["still_open"] = "loss of 5,040 bases"
+        claim(pair, "hifi", screen, "acmg.sf.all_plp", hf_payload, inputs=[hf_scope])
 
-@pytest.mark.parametrize("defect,reason", [
-    (None, None),
-    ("no_proof", "missing_coverage_witness"),
-    ("malformed", "missing_coverage_witness"),
-    ("witness", "different_witnesses"),
-    ("gap", "incomplete_union"),
-    ("withdrawn", "withdrawn_screen"),
-    ("ledger", "withdrawal_history"),
-    ("withdrawn_parent", "missing_or_invalid_input"),
-    ("scope", "missing_or_invalid_input"),
-    ("missing", "missing_or_invalid_input"),
-    ("parent", "different_parent_doses"),
-    ("dose", "different_parent_doses"),
-    ("plan", "incompatible_evidence_basis"),
-    ("unbound", "unbound_knowledge"),
-    ("missing_pin", "incomplete_knowledge"),
-    ("k_clinvar", "different_knowledge"),
-    ("k_cds_models", "different_knowledge"),
-    ("acmg/sf.all_plp", "different_rules"),
-    ("scope_coverage", "different_rules"),
-    ("site_call", "different_rules"),
-    ("sex", "unresolved_ploidy"),
-])
-def test_only_coverage_can_be_completed(pair, defect, reason):
-    complementary(pair, "sr", defect if defect in ("sex", "no_proof") else None)
-    complementary(pair, "hifi", defect)
     install_joint_views(pair)
-    result = "not_met" if reason is None else None
-    assert pair.execute("""
-        SELECT layer, joint_accuracy, sr_result, hifi_result, joint_result, joint_reason FROM pair_screens
-    """).fetchall() == [("unsealed", "unmeasured", "not_met_where_checked",
-                         None if defect == "withdrawn" else "not_met_where_checked", result, reason)]
 
+    columns = {name for name, *_ in pair.execute("DESCRIBE pair_screens").fetchall()}
+    assert columns.isdisjoint({"joint_result", "joint_reason", "joint_accuracy", "sr_coverage_witness", "hifi_coverage_witness"})
 
-@pytest.mark.parametrize("defect,reason", [("gap", "incomplete_union"), ("witness", "different_witnesses")])
-def test_replay_uses_the_source_intervals_and_witness_even_if_sql_misses_a_gap(pair, defect, reason):
-    complementary(pair, "sr")
-    complementary(pair, "hifi", defect)
-    install_joint_views(pair)
-    pair.execute("""
-        UPDATE pair_screens SET joint_reason=NULL, neither_callable=0, hifi_coverage_witness=sr_coverage_witness
-    """)
-    replay(pair)
-    assert pair.execute("SELECT joint_result, joint_reason FROM pair_screens").fetchall() == [(None, reason)]
+    rows = pair.execute("""
+        SELECT layer, gene, target, both_callable, sr_only, hifi_only, neither_callable,
+               coverage_reason, sr_result, hifi_result
+        FROM pair_screens ORDER BY gene
+    """).fetchall()
+    assert rows == [
+        ("unsealed", "LOSTEXON", 5, 3, 1, 1, 0, None, "not_met_where_checked", "not_met_where_checked"),
+        ("unsealed", "OPENEXON", 5, 3, 1, 1, 0, None, "not_met_where_checked", "still_open"),
+        ("unsealed", "TMEM43", 5, 3, 1, 1, 0, None, "not_met_where_checked", "not_met_where_checked"),
+    ]
+    assert all("not_met" not in row for row in rows)

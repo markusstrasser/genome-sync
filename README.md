@@ -146,7 +146,7 @@ Keep one verified session open for related queries. Each query checks the active
 Within that session, find the genes where each assay covers a gap in the other.
 
 ```sql
-SELECT gene, target, sr_only, hifi_only, neither_callable, joint_result, joint_reason,
+SELECT gene, target, sr_only, hifi_only, neither_callable,
        sr_result, sr_reason, sr_refused_by, hifi_result, hifi_reason, hifi_refused_by
 FROM pair_screens
 WHERE coverage_reason IS NULL AND sr_only > 0 AND hifi_only > 0
@@ -157,9 +157,7 @@ ORDER BY neither_callable, gene
 - `pair_scope_intervals` shows the zero-based, half-open segments and whether each assay called them, was blind or left them uncovered. The counts measure territory within each gene. Overlapping genes can count the same genomic position.
 - `pair_site_calls` aligns exact alleles from signed site claims. Use `WHERE dosage_disagrees` for conflicting known doses. Missing or refused calls yield null doses and a null comparison. Quote `sr_caveat` and `hifi_caveat` with each count. In duplicated sequence both assays can make the same mistake, so agreement does not confirm a marked count. Match each arm’s claim ID against the corresponding screen inputs to trace a result. The one-based `allele_key` and zero-based `start0` denote the same position.
 
-All three comparisons are exploratory. A `joint_result` of `not_met` means the reporting criterion was not met within the combined coding and splice target. Accuracy is unmeasured. Both original partial results remain signed separately. A null joint result has a `joint_reason`. The comparison cannot settle a disputed variant, rule out disease or assess a missing alignment.
-
-A joint result requires two partial screens whose signed `coverage_witness` digests agree. Each witness means only coverage remains incomplete after the engine checked all candidates and reviewed sites. The reader checks the matching rule and knowledge versions, the parent doses and the exact union of callable intervals. A missing witness, an unbound knowledge release or withdrawal history prevents this conclusion. Inspect `sr_reason`, `hifi_reason` and the corresponding `refused_by` lists for the original limits.
+All three comparisons are exploratory and unsigned. Neither complementary base coverage nor the other assay's result ever closes an open screen or settles a withheld finding. Keep both signed results separate, inspect `sr_reason`, `hifi_reason` and the corresponding `refused_by` lists for each assay's limits, and use `combined/answers.duckdb` (`Reader(root, "combined")` or `genome-sync query DIRECTORY combined`) as the one combined answer when installed. The comparison cannot settle a disputed variant, rule out disease or assess a missing alignment.
 
 The fixed [GRCh38 panel](src/genome_sync/pair_panel.tsv) has 1,294 SNVs from the [gnomAD AF release](https://storage.googleapis.com/gatk-best-practices/somatic-hg38/af-only-gnomad.hg38.vcf.gz) used by the engine's 26-window identity pilot. Each row pairs a one-based allele key with its ALT frequency. Within each 300 kb window, exclude positions with multiple records. Keep the first PASS biallelic SNV with ALT frequency from 0.25 through 0.75 per 5 kb bin aligned to the chromosome start. The windows begin at the following zero-based positions in kilobases.
 
@@ -180,9 +178,15 @@ Temporary views `hifi_allele_context`, `hifi_allele_scores`, `hifi_variant_repor
 
 Allow temporary space for private copies of both catalogs and both answer databases. They close with the session. The reader checks both installs and withdrawals before and after every SELECT. When a release changes, the reader reopens the pair and compares the fingerprints again.
 
-## Inspect regional HiFi lab records
+## Inspect HiFi lab files
 
-With matching HiFi results and lab data, pass `hifi_windows` to `PairedReader` or
+An engine-published HiFi `labs/<assay>/` folder normally delivers only the original read alignment and index files (for example `reads.bam` + `reads.bam.bai`, or `reads.cram` + `reads.cram.crai` with `reference.txt` naming the pinned GRCh38 FASTA). Inspect those files directly with `samtools` or `pysam`, and run `genome-sync sync --only lab` to verify or restore them.
+
+Only when the installed HiFi `labs/<assay>/lab_manifest.json` also includes a single provider `.g.vcf.gz` whose digest matches the active HiFi `calls_sha256` (shown by an `Inspect HiFi lab records` section in `START_HERE.md`) can you pass `hifi_windows`, `hifi_genes=True`, or `hifi_tables=True` to `PairedReader` or to `Reader(root, "hifi", database="donor.duckdb", ...)`. On a reads-only HiFi lab folder those options refuse with a callset mismatch because no provider `.g.vcf.gz` is present.
+
+### Inspect regional HiFi provider records
+
+With matching HiFi results and a provider-call HiFi lab section containing that `.g.vcf.gz`, pass `hifi_windows` to `PairedReader` or
 to `Reader(root, "hifi", database="donor.duckdb", hifi_windows=windows)`. Use
 the actual assay IDs from `START_HERE.md`. The example requests one GRCh38 base
 and checks a structural call that could start upstream of the site.

@@ -467,3 +467,50 @@ def test_reopen_after_lab_only_update(installed, tmp_path):
         assert reader.query(sql) == [{"trgt_version": None}]
         _sync_lab(installed, _payloads(tmp_path, trgt_versions=("5.0.0",)))
         assert reader.query(sql) == [{"trgt_version": "5.0.0"}]
+
+
+@pytest.mark.parametrize("payloads,expected_cmd,expect_ref", [
+    (
+        {PREFIX + "reads.bam": b"bam-data", PREFIX + "reads.bam.bai": b"bai-data"},
+        f"samtools view {PREFIX}reads.bam chr19:53015153-53015153",
+        False,
+    ),
+    (
+        {
+            PREFIX + "reads.cram": b"cram-data",
+            PREFIX + "reads.cram.crai": b"crai-data",
+            PREFIX + "reference.txt": b"GRCh38.fa\n",
+        },
+        f"samtools view -T <GRCh38.fa> {PREFIX}reads.cram chr19:53015153-53015153",
+        True,
+    ),
+    (
+        {PREFIX + "reads.bam": b"bam-data", PREFIX + "s.g.vcf.gz": b"wrong-calls"},
+        f"samtools view {PREFIX}reads.bam chr19:53015153-53015153",
+        False,
+    ),
+], ids=["bam", "cram", "mismatched_gvcf"])
+def test_reads_only_hifi_lab_guide_omits_failing_provider_commands(installed, payloads, expected_cmd, expect_ref):
+    _sync_lab(installed, payloads)
+    root = installed.destination
+    guide = (root / "START_HERE.md").read_text()
+    for forbidden in (
+        "## Inspect HiFi lab records",
+        "hifi_lab_sources",
+        "hifi_lab_records",
+        "hifi_gene_sources",
+        "hifi_gene_records",
+        "hifi_table_sources",
+        "hifi_table_records",
+        "hifi_windows",
+        "hifi_genes",
+        "hifi_tables",
+        "pair_repeats",
+    ):
+        assert forbidden not in guide
+    assert "## Inspect HiFi reads" in guide
+    assert expected_cmd in guide
+    assert (f"{PREFIX}reference.txt" in guide) is expect_ref
+    # Positive control: hifi_windows actually fails on this reads-only/mismatched HiFi lab section.
+    with pytest.raises(Refused, match="callset mismatch"):
+        Reader(root, LR, database=CATALOG, hifi_windows=WINDOWS)

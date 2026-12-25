@@ -44,6 +44,7 @@ from .storage import (
     SELECTOR,
     Refused,
     SnapshotStaleWithdrawn,
+    canonical,
     check,
     children,
     copy,
@@ -759,6 +760,68 @@ def _evidence_guide(root, files, base):
     return None
 
 
+def _safe_lab_rel(rel):
+    try:
+        return canonical(rel) == rel and bool(re.fullmatch(r"[A-Za-z0-9._/-]+", rel))
+    except Refused:
+        return False
+
+
+def _inspect_hifi_lab(root, descriptor, name, calls_sha256, has_catalog):
+    """Classify an installed HiFi lab folder as provider-call (.g.vcf.gz) or reads-only."""
+    files = descriptor["files"]
+    prefix = f"labs/{name}/"
+    manifest_key = prefix + "lab_manifest.json"
+    marker_key = prefix + MARKER
+    if not (manifest_key in files and marker_key in files
+            and exists(root / manifest_key) and exists(root / marker_key)):
+        return None, None, False
+    try:
+        plan = decode(read(root / manifest_key, files[manifest_key]["sha256"]))
+        objects = plan.get("objects")
+        if not isinstance(objects, list):
+            return "reads", None, False
+    except (Refused, OSError, KeyError, TypeError, ValueError):
+        return "reads", None, False
+
+    incomplete = any(
+        key.startswith(prefix)
+        for group in ("unavailable_files", "omitted_files")
+        for key in descriptor.get(group, ())
+    )
+    gvcfs = [
+        obj for obj in objects
+        if isinstance(obj, dict)
+        and isinstance(obj.get("relative_path"), str)
+        and obj["relative_path"].endswith(".g.vcf.gz")
+    ]
+    if has_catalog and not incomplete and len(gvcfs) == 1:
+        rel = gvcfs[0]["relative_path"]
+        gvcf_key = prefix + rel
+        pin = files.get(gvcf_key)
+        if (
+            _safe_lab_rel(rel)
+            and pin is not None
+            and exists(root / gvcf_key)
+            and gvcfs[0].get("sha256") == pin.get("sha256") == calls_sha256
+        ):
+            return "provider", None, False
+
+    reads_rel = None
+    has_ref = False
+    for obj in objects:
+        if not isinstance(obj, dict) or not isinstance(obj.get("relative_path"), str):
+            continue
+        rel = obj["relative_path"]
+        if not _safe_lab_rel(rel) or not (prefix + rel in files and exists(root / (prefix + rel))):
+            continue
+        if rel == "reference.txt":
+            has_ref = True
+        elif reads_rel is None and rel.endswith((".cram", ".bam")):
+            reads_rel = rel
+    return "reads", reads_rel, has_ref
+
+
 def combined(root, descriptor):
     """The two assays of the one combined report that speaks for the active releases, or None and the reason.
 
@@ -868,6 +931,7 @@ def guides(root, descriptor, waiting=False):
         index.append(f"To read the report yourself, open {REPORT}. It is plain text. The rest of this page "
                      "is for an agent that answers questions from this folder.\n")
     modalities = {"SR": [], "HIFI": []}
+    hifi_assays = {}
     if active:
         index.append(f"""The `genome-sync` command that made this folder also answers questions from it.
 Give it one SELECT on standard input as `genome-sync query . {COMBINED if both else min(active)}`.
@@ -885,13 +949,17 @@ Stop if the reader withholds it.
     for name, record in sorted(active.items()):
         base = record["local_path"]
         links = [f"- Active assay `{name}`"]
-        if available(f"{base}/donor.duckdb"):
+        has_catalog = available(f"{base}/donor.duckdb")
+        if has_catalog:
             sv_tables |= _catalog_tables(root / base / "donor.duckdb") & _SV_TABLES
-        if available(f"{base}/donor.duckdb") and available(f"{base}/v6/manifest.json"):
+        if available(f"{base}/v6/manifest.json"):
             manifest = decode(read(root / base / "v6/manifest.json", record["identity"]["manifest_sha256"]))
             mode = manifest["primary_assay"]
             if manifest["assay_bindings"][mode]["assay_id"] == name:
-                modalities[mode].append(name)
+                if has_catalog:
+                    modalities[mode].append(name)
+                if mode == "HIFI":
+                    hifi_assays[name] = (manifest["assay_bindings"][mode].get("calls_sha256"), has_catalog)
         for label, suffix in (
             ("Changes", "CHANGES.md"),
             ("Change table", "changes.tsv"),
@@ -935,8 +1003,15 @@ Stop if the reader withholds it.
         if missing_labs:
             lab_note += f" No `labs/` folder is delivered here for: {', '.join(missing_labs)}."
         index.append(lab_note)
-    candidates = [name for name in modalities["HIFI"] if available(f"labs/{name}/lab_manifest.json")]
-    if candidates:
+    provider_candidates = []
+    reads_candidates = []
+    for name, (calls_sha256, has_catalog) in hifi_assays.items():
+        kind, reads_rel, has_ref = _inspect_hifi_lab(root, descriptor, name, calls_sha256, has_catalog)
+        if kind == "provider":
+            provider_candidates.append(name)
+        elif kind == "reads":
+            reads_candidates.append((name, reads_rel, has_ref))
+    if provider_candidates:
         index.append(f"""
 ## Inspect HiFi lab records
 
@@ -944,7 +1019,7 @@ For a small region, pass hifi_windows to PairedReader or to a HiFi catalog Reade
 Use zero-based, half-open GRCh38 windows. This example covers one base.
 
     from genome_sync.reader import Reader
-    with Reader(destination, {candidates[0]!r}, database="donor.duckdb",
+    with Reader(destination, {provider_candidates[0]!r}, database="donor.duckdb",
                 hifi_windows=[("chr19", 53015152, 53015153)]) as lab:
         tracks = lab.query("SELECT track, status, row_count FROM hifi_lab_sources")
         rows = lab.query("SELECT source, fields, trgt_version, trgt_am_limit FROM hifi_lab_records")
@@ -965,7 +1040,7 @@ These warnings concern AM only. VCF MC counts motifs. pair_repeats omits AM.
 
 For provider gene reports, pass hifi_genes=True with or without hifi_windows.
 
-    with Reader(destination, {candidates[0]!r}, database="donor.duckdb", hifi_genes=True) as lab:
+    with Reader(destination, {provider_candidates[0]!r}, database="donor.duckdb", hifi_genes=True) as lab:
         files = lab.query("SELECT track, status, row_count, metadata FROM hifi_gene_sources")
         genes = lab.query("SELECT track, gene, report_source, source, json_pointer, payload "
                           "FROM hifi_gene_records WHERE lower(gene) = lower(?)", ["CYP2D6"])
@@ -977,7 +1052,7 @@ a treatment recommendation or agreement with the other assay.
 
 For whole provider tables, pass hifi_tables=True with or without windows.
 
-    with Reader(destination, {candidates[0]!r}, database="donor.duckdb", hifi_tables=True) as lab:
+    with Reader(destination, {provider_candidates[0]!r}, database="donor.duckdb", hifi_tables=True) as lab:
         files = lab.query("SELECT track, status, row_count, header FROM hifi_table_sources")
         rows = lab.query("SELECT track, source, source_sha256, record_ordinal, fields "
                          "FROM hifi_table_records WHERE track='trgt_dropouts' ORDER BY record_ordinal LIMIT 5")
@@ -986,6 +1061,35 @@ Inspect the recorded headers and original coordinates. HiPhase block ends
 are inclusive. The headerless copy_number track uses bedGraph. Empty fields,
 missing files and InsufficientData leave questions open. Files are unsigned.
 """)
+    if reads_candidates:
+        reads_lines = ["\n## Inspect HiFi reads\n"]
+        for name, reads_rel, has_ref in reads_candidates:
+            if reads_rel and reads_rel.endswith(".cram"):
+                ref_note = (
+                    f" (see `labs/{name}/reference.txt` for the pinned GRCh38 FASTA)"
+                    if has_ref
+                    else " (pass `-T <GRCh38.fa>` for the matching GRCh38 FASTA)"
+                )
+                reads_lines.append(
+                    f"For `{name}`, inspect the delivered HiFi read alignment and index listed in "
+                    f"`labs/{name}/lab_manifest.json` directly with `samtools` or `pysam`{ref_note}, "
+                    f"for example: `samtools view -T <GRCh38.fa> labs/{name}/{reads_rel} chr19:53015153-53015153`."
+                )
+            elif reads_rel and reads_rel.endswith(".bam"):
+                reads_lines.append(
+                    f"For `{name}`, inspect the delivered HiFi read alignment and index listed in "
+                    f"`labs/{name}/lab_manifest.json` directly with `samtools` or `pysam`, "
+                    f"for example: `samtools view labs/{name}/{reads_rel} chr19:53015153-53015153`."
+                )
+            else:
+                reads_lines.append(
+                    f"For `{name}`, inspect the delivered HiFi read alignment and index files listed in "
+                    f"`labs/{name}/lab_manifest.json` directly with `samtools` or `pysam`."
+                )
+        reads_lines.append(
+            "Files under `labs/` are unsigned. Run `genome-sync sync --only lab` to check or restore them.\n"
+        )
+        index.append("\n".join(reads_lines))
     if both:
         combined_db = f"{active[both['hifi']]['local_path']}/{COMBINED}/answers.duckdb"
         sv_comparison_cols = (
@@ -1037,15 +1141,18 @@ by its ID and name the assay in your answer. In Python the table opens as Reader
 {sv_comparison_note}""")
     elif modalities["SR"] and modalities["HIFI"]:
         names = {key: values[0] if len(values) == 1 else "choose-" + key for key, values in modalities.items()}
+        repeats_note = (
+            "With hifi_windows and short-read caller_repeats coordinates, query pair_repeats.\n"
+            "Check match_status, trgt_filter and trgt_format_status. Even at an exact locus,\n"
+            "TRGT motif totals can include interrupted runs and GT order can differ from AL.\n"
+            if provider_candidates else ""
+        )
         index.append(f"""
 ## Compare short reads and HiFi
 
 Choose an active SR assay ({', '.join(modalities['SR'])}) and a HiFi assay ({', '.join(modalities['HIFI'])}).
 The paired reader requires a fingerprint match between those exact releases.
-With hifi_windows and short-read caller_repeats coordinates, query pair_repeats.
-Check match_status, trgt_filter and trgt_format_status. Even at an exact locus,
-TRGT motif totals can include interrupted runs and GT order can differ from AL.
-A matching sample does not make a result valid on the other assay.
+{repeats_note}A matching sample does not make a result valid on the other assay.
 
     from genome_sync.reader import PairedReader
     with PairedReader(destination, sr={names["SR"]!r}, hifi={names["HIFI"]!r}) as pair:
@@ -1058,10 +1165,9 @@ Use pair_scope_intervals to locate each gap and pair_site_calls to compare
 exact allele doses. An unknown dose stays null. Quote sr_caveat and hifi_caveat
 with every copy count, and hifi_caveat with every hifi_zygosity. Where a caveat
 is set, two agreeing assays do not confirm the count. These comparisons are
-unsigned. A joint_result of not_met applies only to the combined coding and
-splice target. Accuracy is unmeasured. Both partial screens must independently
-establish that only coverage is missing. Check joint_reason for a null result.
-Keep both signed results. Complete coverage cannot resolve a withheld finding.
+unsigned. Keep both signed results separate: complementary base coverage never
+closes an open screen or settles a withheld finding. Use a current combined
+release (`combined/answers.duckdb`) for the one combined answer across both assays.
 
 Inspect pair_sites for concordant, discordant and missing doses. A callset
 match cannot resolve a missing alignment check or override a reported swap.
