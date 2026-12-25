@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pexpect
 import pytest
-from conftest import FakeGenomeSync, _write_lab_snapshot
+from conftest import SETUP_KEYS, FakeGenomeSync, _write_lab_snapshot
 
 from genome_sync.transport import zstd
 
@@ -20,10 +20,17 @@ from genome_sync.transport import zstd
 TRANSFER_TIMEOUT = 60
 
 
-def _run(client: FakeGenomeSync, *arguments: str) -> subprocess.CompletedProcess[str]:
+def _run(
+    client: FakeGenomeSync,
+    *arguments: str,
+    environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = client.environment if environment is None else environment
+    if environment is None and client.donor in arguments:
+        env = {**SETUP_KEYS, **env}
     return subprocess.run(
         [client.command, *arguments],
-        env=client.environment,
+        env=env,
         text=True,
         capture_output=True,
         check=False,
@@ -145,7 +152,7 @@ def test_interactive_setup_and_sync_ask_only_for_sections(
     setup = pexpect.spawn(
         str(client.command),
         ["setup", "--dest", str(client.destination), client.donor],
-        env=client.environment,
+        env={**client.environment, **SETUP_KEYS},
         encoding="utf-8",
         timeout=15,
     )
@@ -197,7 +204,7 @@ def test_one_off_run_asks_which_sections_to_sync(
     one_off = pexpect.spawn(
         str(client.command),
         ["--dest", str(client.destination), client.donor],
-        env=client.environment,
+        env={**client.environment, **SETUP_KEYS},
         encoding="utf-8",
         timeout=15,
     )
@@ -224,7 +231,7 @@ def test_one_off_honours_an_explicit_section_without_asking(
     one_off = pexpect.spawn(
         str(client.command),
         ["--dest", str(client.destination), "--only", "lab", "--yes", client.donor],
-        env=client.environment,
+        env={**client.environment, **SETUP_KEYS},
         encoding="utf-8",
         timeout=15,
     )
@@ -269,7 +276,7 @@ def test_repeated_setup_prefills_and_commits_only_after_confirmation(
     repeated = pexpect.spawn(
         str(client.command),
         ["setup", client.donor],
-        env=client.environment,
+        env={**client.environment, **SETUP_KEYS},
         encoding="utf-8",
         timeout=15,
     )
@@ -466,7 +473,7 @@ def test_repeated_setup_failure_preserves_saved_configuration(
     # Corrupt a landed payload so the next run must re-download exactly it.
     corrupted = client.destination / "labs" / "shortread" / "payload-1.bin"
     corrupted.write_bytes(b"X" * len(client.payloads["labs/shortread/payload-1.bin"]))
-    failing_environment = dict(client.environment)
+    failing_environment = {**client.environment, **SETUP_KEYS}
     failing_environment["FAKE_B2_FAIL_DOWNLOAD_SUFFIX"] = "payload-1.bin"
 
     completed = subprocess.run(
@@ -1016,6 +1023,7 @@ def _sync_results(
     *arguments: str,
     environment: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    env = client.environment if environment is None else environment
     return subprocess.run(
         [
             client.command,
@@ -1027,7 +1035,7 @@ def _sync_results(
             *arguments,
             client.donor,
         ],
-        env=client.environment if environment is None else environment,
+        env={**SETUP_KEYS, **env},
         text=True,
         capture_output=True,
         check=False,
@@ -1391,7 +1399,7 @@ def test_results_validation_survives_without_an_accepted_results_update(
         cancelled = pexpect.spawn(
             str(client.command),
             ["--dest", str(client.destination), "--only", "results", client.donor],
-            env=client.environment,
+            env={**client.environment, **SETUP_KEYS},
             encoding="utf-8",
             timeout=15,
         )
@@ -1935,7 +1943,7 @@ def test_prune_through_tee_still_asks_on_terminal(fake_genome_sync, tmp_path, pu
         "bash",
         ["-c", '"$1" --dest "$2" --only results --prune "$3" | tee "$4"', "test",
          str(client.command), str(client.destination), client.donor, str(tmp_path / "preview.log")],
-        env=client.environment, encoding="utf-8", timeout=15,
+        env={**client.environment, **SETUP_KEYS}, encoding="utf-8", timeout=15,
     )
     child.expect(r"Apply this verified update\?.*\[Y/n\]")
     child.sendline("n")
@@ -1944,3 +1952,41 @@ def test_prune_through_tee_still_asks_on_terminal(fake_genome_sync, tmp_path, pu
     child.close()
     assert child.exitstatus == 0
     assert (_results_dir(client) / "stage_a/old").read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize(
+    "extra_env",
+    [
+        {"B2_APPLICATION_KEY_ID": "other-id", "B2_APPLICATION_KEY": "other-secret"},
+        {"B2_APPLICATION_KEY_ID": "other-id"},
+        {"B2_APPLICATION_KEY": "other-secret"},
+    ],
+    ids=["both", "key-id-only", "app-key-only"],
+)
+@pytest.mark.parametrize(
+    "args",
+    [(), ("sync", "--yes"), ("--only", "lab", "--yes"), ("--dest", "/tmp/other", "--yes")],
+    ids=["bare", "explicit-sync", "implicit-options", "dest-without-donor"],
+)
+def test_sync_without_donor_refuses_environment_keys(
+    fake_genome_sync: FakeGenomeSync,
+    extra_env: dict[str, str],
+    args: tuple[str, ...],
+) -> None:
+    client = fake_genome_sync
+    _setup(client)
+    remote = Path(client.environment["FAKE_B2_ROOT"])
+    updated = {name: b"new-" + data for name, data in client.payloads.items()}
+    _write_lab_snapshot(remote, client.donor, updated)
+    before = {path: path.read_bytes() for path in client.destination.rglob("*") if path.is_file()}
+
+    refused = _run(client, *args, environment={**client.environment, **extra_env})
+    assert refused.returncode == 1
+    assert "B2_APPLICATION_KEY_ID or B2_APPLICATION_KEY is set without a donor" in refused.stderr
+    assert {path: path.read_bytes() for path in client.destination.rglob("*") if path.is_file()} == before
+
+    # Explicit donor (one-off) with env keys and configured sync without env keys both still work.
+    clean = _run(client, "sync", "--yes")
+    assert clean.returncode == 0, clean.stderr + clean.stdout
+    for name, data in updated.items():
+        assert (client.destination / name).read_bytes() == data

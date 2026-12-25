@@ -12,6 +12,12 @@ from pathlib import Path
 import pytest
 
 
+SETUP_KEYS = {
+    "B2_APPLICATION_KEY_ID": "setup-key-id",
+    "B2_APPLICATION_KEY": "setup-application-key",
+}
+
+
 @dataclass(frozen=True)
 class FakeGenomeSync:
     command: Path
@@ -238,6 +244,8 @@ elif operation not in {"set", "delete"}:
     config_home = tmp_path / "config"
     state_home = tmp_path / "state"
     environment = os.environ.copy()
+    environment.pop("B2_APPLICATION_KEY_ID", None)
+    environment.pop("B2_APPLICATION_KEY", None)
     environment.update(
         {
             "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
@@ -245,8 +253,6 @@ elif operation not in {"set", "delete"}:
             "XDG_CONFIG_HOME": str(config_home),
             "XDG_STATE_HOME": str(state_home),
             "FAKE_B2_ROOT": str(remote_root),
-            "B2_APPLICATION_KEY_ID": "setup-key-id",
-            "B2_APPLICATION_KEY": "setup-application-key",
             "NO_COLOR": "1",
         }
     )

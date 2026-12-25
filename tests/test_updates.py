@@ -52,6 +52,11 @@ def test_reader_checks_each_query_and_upgrades_before_sql(configured, delivery_b
         assert log.read_text().count("_currency.json") >= 3
     with Reader(client.destination, ASSAY) as reader:
         assert reader.query("SELECT 1").freshness["changes"] == []
+    # Internal query refresh still succeeds if B2 env keys happen to be exported in the shell.
+    monkeypatch.setenv("B2_APPLICATION_KEY_ID", "exported-key")
+    monkeypatch.setenv("B2_APPLICATION_KEY", "exported-secret")
+    with Reader(client.destination, ASSAY) as reader:
+        assert reader.query("SELECT rule FROM snapshot_info") == [{"rule": "updated"}]
 
 
 def test_reader_refuses_invalid_update_even_after_disconnect(configured, delivery_bytes):

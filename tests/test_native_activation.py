@@ -15,7 +15,7 @@ from pathlib import Path
 import duckdb
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
-from conftest import _write_lab_snapshot, make_fake_genome_sync
+from conftest import SETUP_KEYS, _write_lab_snapshot, make_fake_genome_sync
 from test_sync_integration import (
     ASSAY,
     _encoded,
@@ -986,7 +986,7 @@ def test_missing_runtime_refuses(fake_genome_sync, delivery_bytes, tmp_path):
             "results",
             client.donor,
         ],
-        env={**client.environment, "GENOME_SYNC_PYTHON": str(bare / "bin/python")},
+        env={**client.environment, **SETUP_KEYS, "GENOME_SYNC_PYTHON": str(bare / "bin/python")},
         text=True,
         capture_output=True,
         check=False,
@@ -1128,7 +1128,7 @@ def test_concurrent_recapture_during_stalled_payload(active, delivery_bytes, b2_
         Reader(root, ASSAY) as reader,
         subprocess.Popen(
             command,
-            env={**active.environment, "FAKE_B2_STALL": path},
+            env={**active.environment, **SETUP_KEYS, "FAKE_B2_STALL": path},
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         ) as first,
@@ -1141,7 +1141,7 @@ def test_concurrent_recapture_during_stalled_payload(active, delivery_bytes, b2_
             (sibling / "_currency.json").write_bytes(b"{}")
             second = subprocess.run(
                 command,
-                env=active.environment,
+                env={**active.environment, **SETUP_KEYS},
                 capture_output=True,
                 timeout=12,
                 check=False,
@@ -1695,6 +1695,7 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
         inner(resign(install, b"genome-engine/v6/ekernel-install/3\x00"), "tester", SAMPLE)
     with pytest.raises(Refused):
         inner(resign(install | {"install_root_sha256": "/Users/mac/build"}), "tester", SAMPLE)
+
 
 @pytest.mark.parametrize(
     "tables",

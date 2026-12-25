@@ -393,6 +393,10 @@ case "$COMMAND" in
       echo "error: sync uses the configured donor; run setup to change it" >&2
       exit 1
     fi
+    if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ -n "$KEY_ID" ] || [ -n "$APP_KEY" ]; }; then
+      echo "error: B2_APPLICATION_KEY_ID or B2_APPLICATION_KEY is set without a donor; pass <donor> for a one-off sync or unset them to sync the configured donor" >&2
+      exit 1
+    fi
     if [ "$DEST_EXPLICIT" -eq 1 ]; then
       echo "error: sync uses the configured destination; run setup --dest DIR to change it" >&2
       exit 1
