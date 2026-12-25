@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -27,7 +26,7 @@ DB = "answers.duckdb"
 LEASE = ".reader.lock"
 INSTALL = "genome-engine/v6-install/1"
 ASSETS = {GUIDE, JOURNAL, "shards/claims.parquet", "shards/personal_prs.parquet"}
-DOMAIN = b"genome-engine/v6/ekernel-install/3\x00"
+DOMAIN = b"genome-engine/v6/ekernel-install/4\x00"
 
 
 def _text(value):
@@ -157,24 +156,19 @@ def inner(data, donor, sample):
     record = kernel["install"]
     fields(
         record,
-        "schema install_root root donor_id generation withdrawal_epoch manifest_sha256 "
+        "schema install_root_sha256 donor_id generation withdrawal_epoch manifest_sha256 "
         "answers_sha256 journal_sha256 applied_ledger journal_relative_path as_of "
         "store_digest k_ref_digest rule_release_digest",
     )
-    require(_text(record["install_root"]), "missing install root")
-    origin = Path(record["install_root"])
     require(
-        record["schema"] == "v6/install/3"
-        and origin.is_absolute()
-        and ".." not in origin.parts
-        and record["root"] == origin.as_uri()
+        record["schema"] == "v6/install/4"
         and record["donor_id"] == donor
         and integer(record["generation"], 1) == integer(manifest["generation"], 1)
         and record["manifest_sha256"] == sha(encode(document, wire=True))
         and record["answers_sha256"] == files[DB] == answers["sha256"],
         "unbound native install",
     )
-    for key in ("store_digest", "k_ref_digest", "rule_release_digest"):
+    for key in ("install_root_sha256", "store_digest", "k_ref_digest", "rule_release_digest"):
         hexdigest(record[key])
     line = _journal(manifest["withdrawals"], record)
     require(pins[JOURNAL] == (len(line), sha(line)), "unbound journal")

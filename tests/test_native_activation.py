@@ -128,9 +128,8 @@ def signed(objects, manifest):
     document = dict(schema="v6/manifest/1", files=files)
     origin = Path("/compiler/β")
     record = dict(
-        schema="v6/install/3",
-        install_root=str(origin),
-        root=origin.as_uri(),
+        schema="v6/install/4",
+        install_root_sha256=sha(str(origin).encode()),
         donor_id=manifest["donor_id"],
         generation=manifest["generation"],
         withdrawal_epoch=epoch,
@@ -146,7 +145,7 @@ def signed(objects, manifest):
     )
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     digest = sha(encode(record, wire=True))
-    message = b"genome-engine/v6/ekernel-install/3\x00" + encode(["test", digest], wire=True)
+    message = b"genome-engine/v6/ekernel-install/4\x00" + encode(["test", digest], wire=True)
     proof = dict(key_id="test", sha256=digest, signature_hex=key.sign(message).hex())
     manifest["e_kernel"] = dict(
         manifest=document,
@@ -1655,3 +1654,42 @@ def test_zstd_stream_bounds_and_unsupported_skippable_frame():
             list(decode_frame(BytesIO(frame[:-1]), len(data)))
     with pytest.raises(Refused, match="missing frame header"):
         list(decode_frame(BytesIO(b"\x50\x2a\x4d\x18\x00\x00\x00\x00"), 0))
+
+
+def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
+    from genome_sync.native import inner
+
+    objects, manifest, _ = delivery_bytes
+    _, body = signed(objects, dict(manifest, generation=1))
+    raw = encode(body)
+    assert b"/compiler/" not in raw
+    parsed, _ = inner(raw, "tester", SAMPLE)
+    install = parsed["e_kernel"]["install"]
+    assert install["schema"] == "v6/install/4"
+    assert "install_root" not in install and "root" not in install
+
+    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+
+    def resign(mutated_install, domain=b"genome-engine/v6/ekernel-install/4\x00"):
+        copy = deepcopy(body)
+        copy["e_kernel"]["install"] = mutated_install
+        digest = sha(encode(mutated_install, wire=True))
+        sig = key.sign(domain + encode(["test", digest], wire=True)).hex()
+        copy["e_kernel"]["proof"] = dict(key_id="test", sha256=digest, signature_hex=sig)
+        return encode(copy)
+
+    # Old v3 shape (with raw install_root/root) and old signature domain are both refused.
+    v3_install = {k: v for k, v in install.items() if k != "install_root_sha256"} | {
+        "schema": "v6/install/3",
+        "install_root": "/Users/mac/build",
+        "root": "file:///Users/mac/build",
+    }
+    with pytest.raises(Refused):
+        inner(resign(v3_install, b"genome-engine/v6/ekernel-install/3\x00"), "tester", SAMPLE)
+    with pytest.raises(Refused):
+        inner(resign(v3_install), "tester", SAMPLE)
+    with pytest.raises(Refused):
+        inner(resign(install, b"genome-engine/v6/ekernel-install/3\x00"), "tester", SAMPLE)
+    with pytest.raises(Refused):
+        inner(resign(install | {"install_root_sha256": "/Users/mac/build"}), "tester", SAMPLE)
+
