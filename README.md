@@ -87,14 +87,16 @@ The catalog and `agent_index.json` are unsigned. Treat them as evidence and navi
 
 ## Ask the report of both assays
 
-If `START_HERE.md` has the section "One answer from both assays", ask this table first. It gives each question one case and leads to both signed answers.
+If `START_HERE.md` has the section "One answer from both assays", ask this table first. It gives each question one case and names the signed answers behind it. A claim ID is NULL where that assay signed no answer to the question. That also happens where the assays differ.
 
 ```python
 with Reader(root, "combined") as both:
     rows = both.query("""
         SELECT a.question, a.case_number, a.because,
-               s.status AS sr_status, s.payload_json AS sr_answer, s.caveat AS sr_caveat,
-               h.status AS hifi_status, h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
+               a.sr_claim, s.status AS sr_status, s.reason AS sr_reason, s.is_withdrawn AS sr_withdrawn,
+               s.payload_json AS sr_answer, s.caveat AS sr_caveat,
+               a.hifi_claim, h.status AS hifi_status, h.reason AS hifi_reason, h.is_withdrawn AS hifi_withdrawn,
+               h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
         FROM answers a
         LEFT JOIN sr_answers.main.claims s ON s.claim_id = a.sr_claim
         LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
@@ -108,11 +110,11 @@ with Reader(root, "combined") as both:
 | 1 | A finding |
 | 2 | Left open |
 | 3 | The assays differ |
-| 4 | One assay alone |
+| 4 | One assay has the better answer |
 | 5 | Each assay saw another change |
-| 7 | Both the same, also when neither has an answer |
+| 7 | No difference. One signed answer or both can still be refused or missing |
 
-`because` lists the reasons. Never settle a case by choosing one assay. Agreement of two assays is no confirmation, because they share a reference genome and a caller. What the table lacks stands only in the single assays.
+The case is no signed status, so read both statuses, reasons and withdrawn flags. `because` lists the reasons. Never settle a case by choosing one assay. Agreement of two assays is no confirmation, because they share a reference genome and a caller. What the table lacks stands only in the single assays.
 
 The reader opens the table only while both named releases are active and no second report of both assays stands beside it. Otherwise it withholds the rows and says which of the two is the case. It checks this choice, both releases and the table before and after every SELECT, and `rows.freshness["answers_sha256"]` names all three files. There is no `combined` catalog, and `local verify` takes one assay at a time.
 

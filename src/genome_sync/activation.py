@@ -895,21 +895,26 @@ missing files and InsufficientData leave questions open. Files are unsigned.
 ## One answer from both assays
 
 The report was made from `{both["sr"]}` (SR) and `{both["hifi"]}` (HIFI). Its table answers gives
-each question one case. Ask it before you ask a single assay. The same query reads both signed answers.
+each question one case and the claim IDs of the signed answers behind it. Ask it before you ask a single
+assay. The same query reads these answers. A claim ID is NULL where that assay signed no answer to the
+question. That also happens where the assays differ.
 
     SELECT a.question, a.case_number, a.because,
-           s.status AS sr_status, s.reason AS sr_reason, s.payload_json AS sr_answer, s.caveat AS sr_caveat,
-           h.status AS hifi_status, h.reason AS hifi_reason, h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
+           a.sr_claim, s.status AS sr_status, s.reason AS sr_reason, s.is_withdrawn AS sr_withdrawn,
+           s.payload_json AS sr_answer, s.caveat AS sr_caveat,
+           a.hifi_claim, h.status AS hifi_status, h.reason AS hifi_reason, h.is_withdrawn AS hifi_withdrawn,
+           h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
     FROM answers a
     LEFT JOIN sr_answers.main.claims s ON s.claim_id = a.sr_claim
     LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
     WHERE a.question LIKE '%/CYP2D6'
 
-case_number is 0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay alone, 5 each assay
-saw another change, 7 both the same. Case 7 also stands where neither assay has an answer, so read both
-statuses. Do not settle the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because.
-Two assays that agree are no confirmation. They share a reference genome and a caller and can make the
-same mistake, above all in duplicated sequence.
+case_number is 0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay has the better
+answer, 5 each assay saw another change, 7 no difference. The case is no signed status. In case 7 one signed
+answer or both can be refused or missing. So read both statuses, reasons and withdrawn flags. Do not settle
+the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because. Two assays
+that agree are no confirmation. They share a reference genome and a caller and can make the same mistake,
+above all in duplicated sequence.
 
 What this table lacks stands only in the single assays, for example coverage, HLA and KIR typing. Ask each
 by its ID and name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
@@ -954,7 +959,8 @@ If pairing fails, keep the assays separate.
 
     if not both:
         index.append("\nInstalling assays together does not prove sample identity or merge their results.")
-    instructions = """\
+    single = "\nThis example asks one assay by its ID. The table of both assays has no claims." if both else ""
+    instructions = f"""\
 Links show snapshots. Never cite _retained/ or an older install as current evidence.
 Read local_file in sources.tsv relative to this store's root.
 Check the latest withdrawal notices before using a snapshot. Check the current assay with genome_sync.reader.Reader(destination, assay).
@@ -984,7 +990,7 @@ Independent questions can share one verification pass by using named arrays.
            ARRAY(SELECT struct_pack(*COLUMNS(*)) FROM (
                SELECT status, count(*) AS n FROM claims GROUP BY status ORDER BY status
            )) AS counts
-
+{single}
 Use struct_pack(*COLUMNS(*)) to keep all fields if a column shadows a table alias.
 Give inner columns distinct aliases. DuckDB may rename duplicates. Order and
 limit each inner query before packing. The reader refuses oversized results

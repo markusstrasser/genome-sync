@@ -186,13 +186,23 @@ def test_the_query_of_the_guide_gives_both_signed_answers(client):
     assert done.returncode == 0, done.stderr
     answer = json.loads(done.stdout)
     row, = answer["rows"]
-    assert row == dict(question="copies/CYP2D6", case_number=7, because=[], sr_status="value", sr_reason=None, sr_answer="7",
-                       sr_caveat=None, hifi_status="value", hifi_reason=None, hifi_answer="7", hifi_caveat=CAVEAT)
+    assert row == dict(question="copies/CYP2D6", case_number=7, because=[],
+                       sr_claim="gene/GENE", sr_status="value", sr_reason=None, sr_withdrawn=False, sr_answer="7", sr_caveat=None,
+                       hifi_claim="gene/GENE", hifi_status="value", hifi_reason=None, hifi_withdrawn=False, hifi_answer="7",
+                       hifi_caveat=CAVEAT)
     active = _manifest(client)["active_results"]
     files = {ASSAY: (ASSAY, "v6"), LR: (LR, "v6"), "combined": (LR, "combined")}
     assert answer["freshness"]["answers_sha256"] == {
         name: sha((client.destination / active[assay]["local_path"] / folder / "answers.duckdb").read_bytes())
         for name, (assay, folder) in files.items()}
+
+
+def test_the_last_example_of_the_guide_asks_a_single_assay(client):
+    guide = text(client, "START_HERE.md")
+    sql, = re.findall(r"^    SELECT ARRAY.*?AS counts\n", guide, re.M | re.S)
+    assert guide.partition(sql)[2].startswith("\nThis example asks one assay by its ID.")
+    assert ask(client, sql, ASSAY).returncode == 0
+    assert ask(client, sql, "combined").returncode == 1
 
 
 def test_a_caveat_that_the_query_leaves_out_comes_with_the_answer(client):
