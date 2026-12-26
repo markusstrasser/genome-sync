@@ -72,6 +72,7 @@ from .storage import (
     source_path,
     sync,
 )
+from .transaction import sweep_temp_dirs
 
 MANIFEST = "manifest.json"
 RECEIPT = "install.json"
@@ -1546,6 +1547,7 @@ def collect(root, *, prune=False):
         descriptor = heads(store, chain)
         busy = garbage(store, descriptor, chain)
         if prune:
+            sweep_temp_dirs(store.root, require_rollback_recovery=True)
             for rel in descriptor["retained_files"]:
                 require(rel.startswith("_retained/"), "unsafe attic entry")
                 if exists(store.root / rel):
@@ -1563,6 +1565,8 @@ def rebind(root):
     with store.writer():
         chain = store.replay()
         prior = heads(store, chain, moved=True)
+        with store.visibility(True):
+            sweep_temp_dirs(store.root, require_rollback_recovery=True)
         descriptor = deepcopy(prior)
         descriptor["location"] = str(store.root)
         for name, record in descriptor["active_results"].items():

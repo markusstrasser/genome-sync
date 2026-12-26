@@ -48,6 +48,7 @@ from .storage import (
     fields,
     instant,
     integer,
+    is_legacy_temp_path,
     is_owned_temp_path,
     load,
     mkdir,
@@ -243,7 +244,11 @@ def validate_unselected(root, state, *, cleanup=False):
             },
             "detached store with unknown floor",
         )
-        if path.name in {BASE, HISTORY} or is_owned_temp_path(path):
+        if (
+            path.name in {BASE, HISTORY}
+            or is_owned_temp_path(path)
+            or is_legacy_temp_path(path)
+        ):
             continue
         if ATOMIC_TEMP.fullmatch(path.name):
             # Interrupted storage.atomic() writes leave 32-hex regular files in root.

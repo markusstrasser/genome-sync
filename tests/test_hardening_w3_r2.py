@@ -564,3 +564,212 @@ def test_hifi_guide_explains_callset_mismatch_and_missing_catalog(tmp_path):
     assert "## HiFi lab files unavailable" in guide_no_cat
     assert "donor.duckdb" in guide_no_cat
     assert "does not match" not in guide_no_cat
+
+
+def test_first_sync_upgrade_accepts_unmarked_legacy_mktemp_dir_and_rejects_foreign(
+    fake_genome_sync, delivery_bytes, tmp_path
+):
+    """Opus R2 BLOCK: killed a6b53287 first sync leaves unmarked 6-alnum mktemp dir; upgrade must resume without sweeping it."""
+    client, root = fake_genome_sync, fake_genome_sync.destination
+    package(client, delivery_bytes, 1)
+
+    # Simulate a killed a6b53287 first results sync: journal + candidate + partial results,
+    # no owned.json, no selector, and an unmarked 6-alnum .genome-download-tmp.EtwKiT dir.
+    sync(
+        client,
+        fail="Download failed",
+        environment={**client.environment, "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "stage_a/result.tsv"},
+    )
+    (root / BASE / ASSAY / "owned.json").unlink(missing_ok=True)
+    legacy_tmp = root / ".genome-download-tmp.EtwKiT"
+    legacy_tmp.mkdir()
+    legacy_file = legacy_tmp / "object.a1B2c3"
+    legacy_file.write_bytes(b"partial-a6b53287-download")
+
+    # Upgraded client resumes first results sync cleanly and leaves unmarked legacy dir untouched.
+    res = _run(client, "--dest", str(root), "--only", "results", "--yes", client.donor)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Sync complete." in res.stdout
+    assert verify(root, ASSAY)["generation"] == 1
+    assert legacy_file.read_bytes() == b"partial-a6b53287-download"
+
+    # On a fresh unselected folder, validate_unselected accepts real 6-alnum dirs
+    # (pre-journal / pre-marker crash window) but still rejects foreign names, files, and symlinks.
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    state = controls.origin(fresh, client.donor)
+
+    # Real 6-alnum dir without marker -> accepted and left intact even with cleanup=True.
+    ok_dir = fresh / ".genome-download-tmp.EtwKiT"
+    ok_dir.mkdir()
+    (ok_dir / "part.bin").write_bytes(b"keep")
+    controls.validate_unselected(fresh, state, cleanup=True)
+    assert (ok_dir / "part.bin").read_bytes() == b"keep"
+    shutil.rmtree(ok_dir)
+
+    # Non-6-alnum directory names without marker -> rejected as foreign.
+    for bad_name in (
+        ".genome-download-tmp.recovery-backup",
+        ".genome-download-tmp.ab123",
+        ".genome-download-tmp.ab12345",
+        ".genome-download-tmp.ab12_3",
+        ".genome-download-tmp.ab12-3",
+    ):
+        bad_dir = fresh / bad_name
+        bad_dir.mkdir()
+        (bad_dir / "keep.txt").write_bytes(b"precious")
+        with pytest.raises(Refused, match="was in this folder before genome-sync"):
+            controls.validate_unselected(fresh, state, cleanup=True)
+        assert (bad_dir / "keep.txt").read_bytes() == b"precious"
+        shutil.rmtree(bad_dir)
+
+    # Regular file with 6-alnum name -> rejected as foreign.
+    bad_file = fresh / ".genome-download-tmp.EtwKiT"
+    bad_file.write_bytes(b"not-a-dir")
+    with pytest.raises(Refused, match="was in this folder before genome-sync"):
+        controls.validate_unselected(fresh, state, cleanup=True)
+    assert bad_file.read_bytes() == b"not-a-dir"
+    bad_file.unlink()
+
+    # Symlink to a directory with 6-alnum name -> rejected as foreign without touching target.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_bytes(b"outside")
+    bad_link = fresh / ".genome-download-tmp.EtwKiT"
+    bad_link.symlink_to(outside)
+    with pytest.raises(Refused, match="was in this folder before genome-sync"):
+        controls.validate_unselected(fresh, state, cleanup=True)
+    assert (outside / "keep.txt").read_bytes() == b"outside"
+
+
+def test_rebind_recovers_pending_lab_rollback_before_rewriting_selector(
+    fake_genome_sync, delivery_bytes, monkeypatch
+):
+    """Opus R2 F1: local rebind recovers pending .genome-rollback-keep/.old swaps before changing selector digest."""
+    client, root = fake_genome_sync, fake_genome_sync.destination
+    res = _run(client, "setup", "--dest", str(root), "--only", "lab", "--yes", client.donor)
+    assert res.returncode == 0, res.stdout + res.stderr
+    package(client, delivery_bytes, 1)
+    sync(client)
+
+    lab_a, lab_b = sorted(client.payloads)[:2]
+    orig_a = (root / lab_a).read_bytes()
+    orig_b = (root / lab_b).read_bytes()
+    before_sha = sha((root / SELECTOR).read_bytes())
+
+    # Simulate SIGKILL mid-swap: lab_a was moved to .old and is missing on disk;
+    # lab_b was overwritten with uncommitted replacement bytes while its .old holds orig_b.
+    crashed = root / ".genome-download-tmp.rebnd1"
+    crashed.mkdir()
+    (crashed / ".genome-sync-temp").write_bytes(b"genome-sync-temp/v1\n")
+    (root / lab_a).unlink()
+    (crashed / "object.laba01.old").write_bytes(orig_a)
+    (root / lab_b).write_bytes(b"uncommitted-new-lab-b")
+    (crashed / "object.labb02.old").write_bytes(orig_b)
+    (crashed / ".genome-rollback-keep").write_bytes(
+        encode({
+            "schema": "genome-sync-rollback/v1",
+            "prior_selector_sha256": before_sha,
+            "entries": [
+                {"rel": lab_a, "backup": "object.laba01.old"},
+                {"rel": lab_b, "backup": "object.labb02.old"},
+            ],
+        })
+    )
+
+    activation.rebind(root)
+
+    after_sha = sha((root / SELECTOR).read_bytes())
+    assert after_sha != before_sha
+    assert (root / lab_a).read_bytes() == orig_a
+    assert (root / lab_b).read_bytes() == orig_b
+    assert not crashed.exists()
+
+    # Follow-up results-only sync (which runs sweep) succeeds with both lab files intact.
+    sync(client)
+    assert (root / lab_a).read_bytes() == orig_a
+    assert (root / lab_b).read_bytes() == orig_b
+
+    # Fail-closed: if restoring a pending rollback fails, rebind must refuse without mutating selector.
+    post_sync_sha = sha((root / SELECTOR).read_bytes())
+    lab_c = sorted(client.payloads)[2]
+    orig_c = (root / lab_c).read_bytes()
+    stuck = root / ".genome-download-tmp.rebnd2"
+    stuck.mkdir()
+    (stuck / ".genome-sync-temp").write_bytes(b"genome-sync-temp/v1\n")
+    (root / lab_c).unlink()
+    (stuck / "object.labc03.old").write_bytes(orig_c)
+    (stuck / ".genome-rollback-keep").write_bytes(
+        encode({
+            "schema": "genome-sync-rollback/v1",
+            "prior_selector_sha256": post_sync_sha,
+            "entries": [{"rel": lab_c, "backup": "object.labc03.old"}],
+        })
+    )
+
+    real_replace = os.replace
+
+    def fail_restore(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if src == "object.labc03.old":
+            raise OSError(errno.EACCES, "restore denied")
+        return real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "replace", fail_restore)
+    with pytest.raises(Refused, match="unresolved lab rollback"):
+        activation.rebind(root)
+    monkeypatch.undo()
+
+    # Selector digest stayed unchanged and backup survived; retrying rebind now recovers cleanly.
+    assert sha((root / SELECTOR).read_bytes()) == post_sync_sha
+    assert (stuck / "object.labc03.old").read_bytes() == orig_c
+    assert (stuck / ".genome-rollback-keep").is_file()
+
+    activation.rebind(root)
+    assert (root / lab_c).read_bytes() == orig_c
+    assert not stuck.exists()
+
+
+def test_collect_prune_recovers_pending_lab_rollback_before_rewriting_selector(
+    fake_genome_sync, delivery_bytes
+):
+    """Class-level check: local collect --prune also recovers pending lab rollbacks before rewriting selector."""
+    from conftest import _write_lab_snapshot
+
+    client, root = fake_genome_sync, fake_genome_sync.destination
+    res = _run(client, "setup", "--dest", str(root), "--only", "lab", "--yes", client.donor)
+    assert res.returncode == 0, res.stdout + res.stderr
+    package(client, delivery_bytes, 1)
+    sync(client)
+
+    # Drop one remote lab file so the next lab sync moves it into _retained/.
+    remaining = dict(sorted(client.payloads.items())[1:])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _write_lab_snapshot(remote_root, client.donor, remaining)
+    res_lab = _run(client, "--dest", str(root), "--only", "lab", "--yes", client.donor)
+    assert res_lab.returncode == 0, res_lab.stdout + res_lab.stderr
+    assert load(root / SELECTOR)["retained_files"]
+
+    lab_keep = min(remaining)
+    orig_keep = (root / lab_keep).read_bytes()
+    before_sha = sha((root / SELECTOR).read_bytes())
+
+    crashed = root / ".genome-download-tmp.prune1"
+    crashed.mkdir()
+    (crashed / ".genome-sync-temp").write_bytes(b"genome-sync-temp/v1\n")
+    (root / lab_keep).unlink()
+    (crashed / "object.keep01.old").write_bytes(orig_keep)
+    (crashed / ".genome-rollback-keep").write_bytes(
+        encode({
+            "schema": "genome-sync-rollback/v1",
+            "prior_selector_sha256": before_sha,
+            "entries": [{"rel": lab_keep, "backup": "object.keep01.old"}],
+        })
+    )
+
+    assert not collect(root, prune=True)
+    assert sha((root / SELECTOR).read_bytes()) != before_sha
+    assert (root / lab_keep).read_bytes() == orig_keep
+    assert not crashed.exists()
+
+    sync(client)
+    assert (root / lab_keep).read_bytes() == orig_keep

@@ -26,6 +26,7 @@ SCHEMA = 8
 REPORT = "results/donor_report.txt"
 COMBINED = "combined"  # One report from two assays. It travels in this folder of the long reads.
 TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
+LEGACY_TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9]{6}")
 TEMP_MARKER = ".genome-sync-temp"
 TEMP_MARKER_BYTES = b"genome-sync-temp/v1\n"
 PRIVATE = {
@@ -448,6 +449,18 @@ def is_owned_temp_path(path: Path) -> bool:
     try:
         with directory(path.parent) as parent_fd:
             return is_owned_temp_dir(parent_fd, path.name)
+    except (OSError, Refused):
+        return False
+
+
+def is_legacy_temp_path(path: Path) -> bool:
+    """True only for a non-symlink dir matching the legacy 6-alnum mktemp shape."""
+    if not LEGACY_TEMP_DIR_NAME.fullmatch(path.name):
+        return False
+    try:
+        with directory(path.parent) as parent_fd:
+            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+            return stat.S_ISDIR(info.st_mode)
     except (OSError, Refused):
         return False
 

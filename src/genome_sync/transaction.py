@@ -245,6 +245,37 @@ def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
     return True
 
 
+def sweep_temp_dirs(root: Path, *, require_rollback_recovery: bool = False) -> bool:
+    """Recover interrupted lab replacements and sweep safe client-owned temp dirs.
+
+    Caller must hold the writer lock (`.genome-state/.lock`). When
+    `require_rollback_recovery` is True (before rewriting the selector outside
+    normal sync), refuse if any owned temp dir still has an unresolved
+    `.genome-rollback-keep` marker so a selector digest change cannot cause a
+    later sweep to discard pending `.old` backups.
+    """
+    removed = False
+    with directory(root) as fd:
+        try:
+            for name in sorted(os.listdir(fd)):
+                if not is_owned_temp_dir(fd, name):
+                    continue
+                temp_dir = root / name
+                had_rollback_marker = exists(temp_dir / ROLLBACK_MARKER)
+                if not _recover_temp_rollback(root, temp_dir):
+                    if require_rollback_recovery and had_rollback_marker:
+                        raise Refused(
+                            f"unresolved lab rollback in {name}; resolve before updating manifest"
+                        )
+                    continue
+                shutil.rmtree(name, dir_fd=fd)
+                removed = True
+        finally:
+            if removed:
+                sync(fd)
+    return removed
+
+
 @contextmanager
 def replacing(root, work, prior):
     """Swap in the checked lab files. Put the old ones back unless the new selector was published."""
@@ -400,17 +431,7 @@ def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
     if action == "sweep":
         # Writer lock FD 7 is held; recover any interrupted lab replacements and
         # sweep only client-owned temp dirs with no unresolved rollback backups.
-        removed = False
-        with directory(root) as fd:
-            for name in sorted(os.listdir(fd)):
-                if not is_owned_temp_dir(fd, name):
-                    continue
-                if not _recover_temp_rollback(root, root / name):
-                    continue
-                shutil.rmtree(name, dir_fd=fd)
-                removed = True
-            if removed:
-                sync(fd)
+        sweep_temp_dirs(root)
         return
     prior = load(baseline)
     with store.visibility(exclusive=action == "unchanged"):
