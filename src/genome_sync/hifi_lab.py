@@ -162,7 +162,8 @@ def assess_lab(
         return LabAssessment("invalid", reason="wrong HiFi lab plan")
 
     calls = [p for k, p in pins.items() if k.endswith(".g.vcf.gz")]
-    if len(calls) == 1 and calls[0][1] == binding["calls_sha256"]:
+    calls_match = len(calls) == 1 and calls[0][1] == binding["calls_sha256"]
+    if calls_match:
         if verify_calls:
             try:
                 check(*calls[0])
@@ -183,7 +184,10 @@ def assess_lab(
         elif reads_rel is None and rel.endswith((".cram", ".bam")):
             reads_rel = rel
     if reads_rel is not None:
-        return LabAssessment("reads", reason="HiFi lab callset mismatch", reads_rel=reads_rel, has_ref=has_ref)
+        reason = "HiFi lab records require donor.duckdb" if calls_match else "HiFi lab callset mismatch"
+        return LabAssessment("reads", reason=reason, reads_rel=reads_rel, has_ref=has_ref)
+    if calls_match:
+        return LabAssessment("missing_catalog", reason="HiFi lab records require donor.duckdb")
     return LabAssessment("callset_mismatch", reason="HiFi lab callset mismatch")
 
 

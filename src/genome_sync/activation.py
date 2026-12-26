@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 import uuid
 from copy import deepcopy
 from pathlib import Path
@@ -428,6 +429,9 @@ def choose_install(root, prior, name, value, state, chain, dry):
     if exists(path):
         candidate = load(path)
         install = hexdigest(candidate["install_id"], 32)
+        if not dry:
+            # Record any legacy/existing candidate before overwriting candidate.json.
+            _record_owned(root / BASE, name, install)
         protected = {
             x["install_id"] for x in prior.get("prior_installs", {}).get(name, ())
         }
@@ -443,6 +447,7 @@ def choose_install(root, prior, name, value, state, chain, dry):
                 ),
                 "unfinished candidate still leased",
             )
+            _save_owned(root / BASE, name, _load_owned(root / BASE, name) - {install})
         if candidate["key"] == key and install not in protected:
             generation = path.parent / "generations" / install
             transfer = root / local(name, install)
@@ -453,13 +458,10 @@ def choose_install(root, prior, name, value, state, chain, dry):
                     if re.fullmatch(r"\.genome-temp-[0-9a-f]{32}", Path(rel).name):
                         remove(transfer / rel)
             if not exists(generation) or dry:
-                if not dry:
-                    _record_owned(root / BASE, name, install)
                 return install
             # Keep the verified transfer and rebuild the unpublished generation.
             with Journal(root, state["donor_id"]).visibility(True):
                 if discard(generation, None):
-                    _record_owned(root / BASE, name, install)
                     return install
     install = uuid.uuid4().hex
     require(not exists(root / local(name, install)), "install id collision")
@@ -703,9 +705,23 @@ def publish(store, chain, prior, descriptor, *, results=True, work=None):
             remove(store.root / REPORT)
         put(store.selector, encode(descriptor))
         if results:
-            for name, record in active.items():
-                prior_ids = [item["install_id"] for item in descriptor["prior_installs"].get(name, ())]
-                _record_owned(store.base, name, record["install_id"], *prior_ids)
+            for name in set(active) | set(prior.get("active_results", {})):
+                ids = []
+                if name in active:
+                    ids.append(active[name]["install_id"])
+                    ids.extend(
+                        item["install_id"]
+                        for item in descriptor["prior_installs"].get(name, ())
+                    )
+                old_active = prior.get("active_results", {}).get(name)
+                if old_active and "install_id" in old_active:
+                    ids.append(old_active["install_id"])
+                ids.extend(
+                    item["install_id"]
+                    for item in prior.get("prior_installs", {}).get(name, ())
+                )
+                if ids:
+                    _record_owned(store.base, name, *ids)
         if report is not None and not same:
             put(store.root / REPORT, report)
         guides(store.root, descriptor, waiting, state)
@@ -1037,7 +1053,13 @@ Stop if the reader withholds it.
             provider_candidates.append(name)
         elif assessment.status == "reads":
             reads_candidates.append((name, assessment.reads_rel, assessment.has_ref))
-        elif assessment.status in ("withdrawal_review", "incomplete", "invalid"):
+        elif assessment.status in (
+            "withdrawal_review",
+            "incomplete",
+            "invalid",
+            "callset_mismatch",
+            "missing_catalog",
+        ):
             blocked_hifi_labs.append((name, assessment.status))
     if provider_candidates:
         index.append(f"""
@@ -1125,6 +1147,18 @@ missing files and InsufficientData leave questions open. Files are unsigned.
                 blocked_lines.append(
                     f"Raw HiFi lab files for `{name}` require withdrawal review before use; "
                     f"do not inspect `labs/{name}/` directly."
+                )
+            elif status == "callset_mismatch":
+                blocked_lines.append(
+                    f"The HiFi lab folder `labs/{name}/` has a provider callset that does not match the "
+                    f"active `{name}` release, and no CRAM/BAM read alignment is delivered there. "
+                    "Provider lab queries will refuse it; run `genome-sync sync` to align the results and lab releases."
+                )
+            elif status == "missing_catalog":
+                blocked_lines.append(
+                    f"The HiFi lab folder `labs/{name}/` matches the active `{name}` callset, but the "
+                    "unsigned catalog `donor.duckdb` is missing from this release (and no CRAM/BAM read alignment "
+                    "is delivered). Provider lab queries require `donor.duckdb`."
                 )
             else:
                 blocked_lines.append(
@@ -1334,8 +1368,69 @@ def discard(folder, bundle_folder):
             held.close()
 
 
-def garbage(store, descriptor, state):
+def _valid_legacy_receipt(store, name: str, entry: Path, chain: dict) -> bool:
+    """Validate a legacy generation receipt bound to (donor, assay, install_id, journal)."""
+    if not re.fullmatch(r"[0-9a-f]{32}", entry.name) or not entry.is_dir():
+        return False
+    receipt_path = entry / RECEIPT
+    manifest_path = entry / MANIFEST
+    if not exists(receipt_path) or not exists(manifest_path):
+        return False
+    try:
+        raw = read(receipt_path)
+        receipt = decode(raw)
+        fields(
+            receipt,
+            "schema donor_id generation sequence binding root answers_sha256 manifest_sha256 withdrawals journal_sha256",
+        )
+        require(
+            receipt["schema"] == INSTALL
+            and raw == encode(receipt)
+            and receipt["donor_id"] == store.donor,
+            "invalid receipt",
+        )
+        integer(receipt["generation"], 1)
+        seq = integer(receipt["sequence"], 1)
+        counter = store.base / SEQUENCE
+        require(exists(counter) and seq <= integer(load(counter), 1), "invalid sequence")
+        journal_hash = hexdigest(receipt["journal_sha256"])
+        require(
+            journal_hash in chain and name in chain[journal_hash]["streams"],
+            "receipt journal mismatch",
+        )
+        uri = urlsplit(receipt["root"])
+        original = Path(unquote(uri.path))
+        require(
+            uri.scheme == "file"
+            and original.is_absolute()
+            and original.as_uri() == receipt["root"]
+            and original.parts[-4:] == (BASE, name, "generations", entry.name),
+            "receipt path mismatch",
+        )
+        manifest_sha = hexdigest(receipt["manifest_sha256"])
+        answers_sha = hexdigest(receipt["answers_sha256"])
+        data = read(manifest_path, manifest_sha)
+        manifest = decode(data)
+        require(
+            isinstance(manifest, dict)
+            and manifest.get("donor_id") == store.donor
+            and manifest.get("generation") == receipt["generation"]
+            and isinstance(manifest.get("answers"), dict)
+            and manifest["answers"].get("sha256") == answers_sha
+            and manifest.get("withdrawals") == receipt["withdrawals"]
+            and receipt["binding"]
+            == binding(original.parent.parent, receipt["withdrawals"], data),
+            "receipt manifest binding mismatch",
+        )
+        ledger(receipt["withdrawals"])
+    except (Refused, OSError, KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
+def garbage(store, descriptor, chain, *, warn_unowned=False):
     """Caller holds both locks. Leased generations and transport stay together."""
+    state = chain[next(reversed(chain))]
     busy = []
     unknown = []
     for name in state["streams"]:
@@ -1354,17 +1449,13 @@ def garbage(store, descriptor, state):
             else set()
         )
         tracked = _load_owned(store.base, name)
-        owned = tracked | keep
+        owned = set(tracked) | keep
         candidate = store.base / name / "candidate.json"
         if exists(candidate):
             owned.add(hexdigest(load(candidate)["install_id"], 32))
         if exists(generations):
             for entry in children(generations):
-                if (
-                    re.fullmatch(r"[0-9a-f]{32}", entry.name)
-                    and entry.is_dir()
-                    and (exists(entry / RECEIPT) or exists(entry / LEASE))
-                ):
+                if _valid_legacy_receipt(store, name, entry, chain):
                     owned.add(entry.name)
         entries = {
             p.name
@@ -1379,14 +1470,24 @@ def garbage(store, descriptor, state):
                     if exists(base / install):
                         unknown.append(f"{label}/{install}")
                 continue
+            if install not in tracked:
+                # Persist validated ownership before destructive discard so an
+                # interruption between generation and bundle removal stays recoverable.
+                _record_owned(store.base, name, install)
+                tracked.add(install)
             folder = generations / install
             if not discard(folder, bundles / install):
                 busy.append(folder)
             else:
                 removed_ids.add(install)
-        if removed_ids and tracked:
-            _save_owned(store.base, name, (tracked - removed_ids) | (keep & tracked))
-    require(not unknown, f"refusing to delete unowned directory: {', '.join(unknown)}")
+        if removed_ids:
+            _save_owned(store.base, name, (tracked - removed_ids) | keep)
+    if unknown:
+        message = f"refusing to delete unowned directory: {', '.join(unknown)}"
+        if warn_unowned:
+            print(f"genome-sync: warning: {message}", file=sys.stderr)
+        else:
+            raise Refused(message)
     return busy
 
 
@@ -1435,12 +1536,15 @@ def collect(root, *, prune=False):
                 candidate = store.base / name / "candidate.json"
                 if exists(candidate):
                     install = hexdigest(load(candidate)["install_id"], 32)
+                    _record_owned(store.base, name, install)
                     folder = candidate.parent / "generations" / install
                     if not discard(folder, store.root / local(name, install)):
                         busy.append(folder)
+                    else:
+                        _save_owned(store.base, name, _load_owned(store.base, name) - {install})
             return busy
         descriptor = heads(store, chain)
-        busy = garbage(store, descriptor, state)
+        busy = garbage(store, descriptor, chain)
         if prune:
             for rel in descriptor["retained_files"]:
                 require(rel.startswith("_retained/"), "unsafe attic entry")
@@ -1476,4 +1580,4 @@ def rebind(root):
             prepare(store.root, descriptor, name, chain)
         publish(store, chain, prior, descriptor)
         with store.visibility(True):
-            garbage(store, descriptor, chain[next(reversed(chain))])
+            garbage(store, descriptor, chain, warn_unowned=True)

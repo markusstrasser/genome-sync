@@ -25,6 +25,9 @@ GUIDE = "START_HERE.md"
 SCHEMA = 8
 REPORT = "results/donor_report.txt"
 COMBINED = "combined"  # One report from two assays. It travels in this folder of the long reads.
+TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
+TEMP_MARKER = ".genome-sync-temp"
+TEMP_MARKER_BYTES = b"genome-sync-temp/v1\n"
 PRIVATE = {
     BASE,
     HISTORY,
@@ -362,6 +365,91 @@ def atomic(path, mode=0o600):
 def put(path, data, mode=0o600):
     with atomic(path, mode) as output:
         output.write(data)
+
+
+@contextmanager
+def staged_put(path, data, mode=0o600):
+    """Write and fsync replacement bytes to a temp file, renaming only when committed."""
+    with directory(path.parent, True) as parent:
+        name = ".genome-temp-" + uuid.uuid4().hex
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent,
+        )
+        committed = False
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fchmod(fd, mode)
+                sync(fd)
+            if exists(path):
+                with regular(path):
+                    pass
+
+            def commit():
+                nonlocal committed
+                os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+                committed = True
+                sync(parent)
+
+            yield commit
+        finally:
+            if not committed:
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+
+
+def is_owned_temp_dir(parent_fd: int, name: str) -> bool:
+    """True only for a non-symlink dir matching TEMP_DIR_NAME with our regular ownership marker."""
+    if not TEMP_DIR_NAME.fullmatch(name):
+        return False
+    try:
+        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        dir_fd = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+    except OSError:
+        return False
+    try:
+        try:
+            marker_fd = os.open(
+                TEMP_MARKER,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
+        except OSError:
+            return False
+        try:
+            st = os.fstat(marker_fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_size != len(TEMP_MARKER_BYTES)
+            ):
+                return False
+            return os.read(marker_fd, len(TEMP_MARKER_BYTES) + 1) == TEMP_MARKER_BYTES
+        finally:
+            os.close(marker_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def is_owned_temp_path(path: Path) -> bool:
+    """Path wrapper for is_owned_temp_dir without following symlinks."""
+    if not TEMP_DIR_NAME.fullmatch(path.name):
+        return False
+    try:
+        with directory(path.parent) as parent_fd:
+            return is_owned_temp_dir(parent_fd, path.name)
+    except (OSError, Refused):
+        return False
 
 
 def copy(source, target, expected, mode=0o400, *, sha1=None):

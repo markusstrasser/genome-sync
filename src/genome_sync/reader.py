@@ -398,7 +398,7 @@ class _Snapshot:
             })
         return found
 
-    def _check(self, *, mode=None, deliver=None, verify_files=True):
+    def _check(self, *, mode=None, deliver=None, emit=None, verify_files=True):
         _each_assay(
             self._pins.values(),
             lambda pin: pin.check_files(self._store, self._chain, verify_files=verify_files),
@@ -434,7 +434,7 @@ class _Snapshot:
             require(lab_valid, "HiFi lab SHA-256 or size mismatch")
             if mode is not None:
                 result = updates.status(self._store, chain, mode, current, deliver=deliver,
-                                        answered=getattr(self, "_answered", None))
+                                        emit=emit, answered=getattr(self, "_answered", None))
                 if deliver is not None:
                     self._answered = next(reversed(chain))
                     return result
@@ -486,15 +486,15 @@ class _Reader(_Snapshot):
     def query(self, sql, parameters=None):
         return self._query(sql, parameters, Answer)
 
-    def _query(self, sql, parameters, deliver):
+    def _query(self, sql, parameters, deliver, *, emit=None):
         if not self._busy.acquire(blocking=False):
             raise QueryRefused("query already in progress")
         try:
-            return self._run(sql, parameters, deliver)
+            return self._run(sql, parameters, deliver, emit=emit)
         finally:
             self._busy.release()
 
-    def _run(self, sql, parameters, deliver):
+    def _run(self, sql, parameters, deliver, *, emit=None):
         require(all(not p.lease.closed for p in self._pins.values()), "lost lease")
         mode = updates.refresh(self._store, self._pins)
         with self._store.visibility():
@@ -528,7 +528,11 @@ class _Reader(_Snapshot):
                 if catalog is None:
                     raise Refused("combined catalog missing")
                 pins[COMBINED] = catalog[1]
-            return self._check(mode=mode, deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)))
+            return self._check(
+                mode=mode,
+                deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)),
+                emit=emit,
+            )
         self._check(mode=mode)
         raise QueryRefused(failure)
 

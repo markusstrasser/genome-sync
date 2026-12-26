@@ -1357,8 +1357,11 @@ def test_rule_only_update_and_gc_high_water(active, tmp_path):
     installed = target(root, ASSAY, old)
     orphan = installed.parent / ("a" * 32)
     orphan.mkdir()
+    shutil.copy2(installed / MANIFEST, orphan / MANIFEST)
     (orphan / ".reader.lock").touch()
-    (orphan / "install.json").write_bytes(encode(dict(load(installed / "install.json"), sequence=100)))
+    (orphan / "install.json").write_bytes(
+        encode(dict(load(installed / "install.json"), sequence=100, root=orphan.as_uri()))
+    )
     (root / BASE / "sequence.json").write_text("100")
     assert not collect(root) and not orphan.exists()
     sync(active, environment={**active.environment, "FAKE_B2_DOWNLOAD_LOG": str(log)})

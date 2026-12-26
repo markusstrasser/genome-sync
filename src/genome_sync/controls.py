@@ -48,6 +48,7 @@ from .storage import (
     fields,
     instant,
     integer,
+    is_owned_temp_path,
     load,
     mkdir,
     read,
@@ -228,6 +229,7 @@ def foreign(rel):
 
 def validate_unselected(root, state, *, cleanup=False):
     """Accept only known first-run files and interrupted private transfers."""
+    stale_temps = []
     for path in children(root):
         require(
             alias(path.name)
@@ -241,16 +243,14 @@ def validate_unselected(root, state, *, cleanup=False):
             },
             "detached store with unknown floor",
         )
-        if path.name in {BASE, HISTORY} or path.name.startswith(
-            ".genome-download-tmp."
-        ):
+        if path.name in {BASE, HISTORY} or is_owned_temp_path(path):
             continue
         if ATOMIC_TEMP.fullmatch(path.name):
             # Interrupted storage.atomic() writes leave 32-hex regular files in root.
             with regular(path):
                 pass
             if cleanup:
-                remove(path)
+                stale_temps.append(path)
             continue
         # Before the first selector this client writes a guide only for a withdrawal.
         if path.name == GUIDE and retirements(state):
@@ -269,6 +269,8 @@ def validate_unselected(root, state, *, cleanup=False):
                     and all(folder.name == load(candidate)["install_id"] for folder in children(child)),
                     "nonempty store with unknown floor",
                 )
+    for path in stale_temps:
+        remove(path)
 
 
 def remember_entries(current, incoming, errors):

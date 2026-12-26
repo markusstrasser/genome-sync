@@ -169,6 +169,7 @@ def _query(arguments: list[str]) -> NoReturn:
     from .journal import PlanWithdrawn
     from .reader import CATALOG, DB, NotCombined, PairedReader, Reader
     from .storage import COMBINED
+    from .updates import DeliveryError
 
     parser = argparse.ArgumentParser(prog="genome-sync query", description="Read one SELECT from stdin.")
     parser.add_argument("destination", type=Path)
@@ -183,7 +184,15 @@ def _query(arguments: list[str]) -> NoReturn:
         parser.error("combined takes neither --catalog nor --hifi")
     if args.hifi is not None and not args.hifi.strip():
         parser.error("--hifi requires a nonempty assay ID")
-    payload: str | None = None
+
+    # Serialize first, stage cursor bytes on disk, emit stdout while still holding the
+    # exclusive visibility lock, and commit the cursor rename only after stdout succeeds.
+    def serialize(rows, freshness):
+        return json.dumps({"freshness": freshness, "rows": rows}, default=str, allow_nan=False)
+
+    def emit(payload):
+        print(payload, flush=True)
+
     try:
         sql = sys.stdin.read()
         reader = (
@@ -191,25 +200,14 @@ def _query(arguments: list[str]) -> NoReturn:
             if args.hifi is not None
             else Reader(args.destination, args.assay, database=CATALOG if args.catalog else DB)
         )
-
-        # Serialize inside the locked query phase so JSON errors (e.g. NaN) do not advance
-        # the cursor, while deferring stdout output until after the cursor persists.
-        def capture(rows, freshness):
-            nonlocal payload
-            payload = json.dumps({"freshness": freshness, "rows": rows}, default=str, allow_nan=False)
-
         with reader:
-            reader._query(sql, None, capture)
+            reader._query(sql, None, serialize, emit=emit)
+    except DeliveryError as exc:
+        parser.exit(1, f"genome-sync: {exc}.\n")
     except (PlanWithdrawn, NotCombined) as exc:
         parser.exit(1, f"genome-sync: query withheld. {exc}\n")
     except Exception:  # noqa: BLE001 — never leak SQL result values or paths via CLI tracebacks.
         parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")
-    if payload is None:
-        parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")
-    try:
-        print(payload, flush=True)
-    except OSError:
-        parser.exit(1, "genome-sync: failed to write query output.\n")
     raise SystemExit(0)
 
 

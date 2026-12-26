@@ -253,37 +253,40 @@ def test_first_sync_recovers_orphaned_atomic_temp_and_rejects_foreign(fake_genom
 
 
 def test_stale_download_tmp_dirs_swept_on_next_sync(active):
-    """Opus #5: stale .genome-download-tmp.* dirs are swept once writer lock FD 7 is held."""
+    """Opus #5: stale client-owned .genome-download-tmp.* dirs are swept once writer lock FD 7 is held."""
     client, root = active, active.destination
-    stale1 = root / ".genome-download-tmp.dead1"
-    stale2 = root / ".genome-download-tmp.dead2"
+    stale1 = root / ".genome-download-tmp.dead01"
+    stale2 = root / ".genome-download-tmp.dead02"
     (stale1 / "nested").mkdir(parents=True)
+    (stale1 / ".genome-sync-temp").write_bytes(b"genome-sync-temp/v1\n")
     ro_file = stale1 / "nested" / "payload.bin"
     ro_file.write_bytes(b"leaked payload")
     ro_file.chmod(0o400)
     stale2.mkdir()
+    (stale2 / ".genome-sync-temp").write_bytes(b"genome-sync-temp/v1\n")
     (stale2 / "part").write_bytes(b"leaked 2")
 
     # Dry-run does not sweep.
     sync(client, "--dry-run")
     assert stale1.exists() and stale2.exists()
 
-    # Real sync sweeps both stale dirs under FD 7.
+    # Real sync sweeps both stale owned dirs under FD 7.
     sync(client)
     assert not stale1.exists() and not stale2.exists()
 
-    # Symlink named .genome-download-tmp.* is never followed or unlinked; tree check refuses it.
+    # Symlink named .genome-download-tmp.* is never followed or unlinked (even with marker in target); tree check refuses it.
     outside = root.parent / "keep_outside"
     outside.mkdir()
+    (outside / ".genome-sync-temp").write_bytes(b"genome-sync-temp/v1\n")
     sentinel = outside / "precious.txt"
     sentinel.write_bytes(b"keep")
-    (root / ".genome-download-tmp.evil").symlink_to(outside)
+    (root / ".genome-download-tmp.evil12").symlink_to(outside)
     sync(client, fail="symlink found inside destination")
     assert sentinel.read_bytes() == b"keep"
 
 
 def test_gc_refuses_to_delete_unowned_32hex_directory(active, delivery_bytes):
-    """Astra S1-04: GC must never recursively rmtree an unowned 32-hex directory."""
+    """Astra S1-04 / Opus F5: GC never deletes unowned 32-hex dirs; collect refuses, post-publish sync warns."""
     client, root = active, active.destination
     foreign_dir = root / "results" / ASSAY / "0123456789abcdef0123456789abcdef" / "independent-analysis"
     foreign_dir.mkdir(parents=True)
@@ -295,10 +298,13 @@ def test_gc_refuses_to_delete_unowned_32hex_directory(active, delivery_bytes):
     assert sentinel.read_bytes() == b"donor notes"
 
     package(client, delivery_bytes, 2)
-    sync(client, fail="unowned")
+    res = _run(client, "--dest", str(root), "--only", "results", "--yes", client.donor)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Sync complete." in res.stdout
+    assert "unowned" in res.stderr
     assert sentinel.read_bytes() == b"donor notes"
 
-    # Once moved away, collect and sync succeed cleanly.
+    # Once moved away, collect succeeds cleanly.
     sentinel.unlink()
     foreign_dir.rmdir()
     foreign_dir.parent.rmdir()
@@ -422,14 +428,14 @@ def test_cli_query_cursor_write_failure_emits_nothing_before_withheld(active, de
     package(client, delivery_bytes, 2)
     sync(client)
 
-    real_put = updates.put
+    real_staged_put = updates.staged_put
 
     def fail_queries(path, data, mode=0o600):
         if path.name == QUERIES:
             raise OSError(errno.ENOSPC, "No space left on device")
-        return real_put(path, data, mode)
+        return real_staged_put(path, data, mode)
 
-    monkeypatch.setattr(updates, "put", fail_queries)
+    monkeypatch.setattr(updates, "staged_put", fail_queries)
     monkeypatch.setattr(sys, "stdin", io.StringIO("SELECT 1 AS secret_val"))
     with pytest.raises(SystemExit) as exc:
         cli._query([str(root), ASSAY])
@@ -438,6 +444,26 @@ def test_cli_query_cursor_write_failure_emits_nothing_before_withheld(active, de
     assert captured.out == ""
     assert "secret_val" not in captured.out
     assert "query withheld" in captured.err
+
+    # Also test real OS permission failure (read-only .genome-state) with zero mocks.
+    monkeypatch.undo()
+    state_dir = root / BASE
+    state_dir.chmod(0o500)
+    try:
+        run = subprocess.run(
+            [client.command, "query", str(root), ASSAY],
+            env=client.environment,
+            input="SELECT 1 AS secret_val",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    finally:
+        state_dir.chmod(0o700)
+    assert run.returncode == 1
+    assert run.stdout == ""
+    assert "secret_val" not in run.stdout
+    assert "query withheld" in run.stderr
 
 
 def test_catalog_helpers_raise_on_corrupt_db_and_guide_warns(active, delivery_bytes, tmp_path):

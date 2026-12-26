@@ -32,7 +32,12 @@ from .storage import (
     regular,
     remove,
     require,
+    staged_put,
 )
+
+
+class DeliveryError(OSError):
+    """Query output delivery failed after snapshot validation."""
 
 WAITING = b"""# Update waiting
 
@@ -321,7 +326,7 @@ def notice(mode, checked_at):
             "Newer corrections may exist.")
 
 
-def status(store, chain, mode, descriptor, *, deliver=None, answered=None):
+def status(store, chain, mode, descriptor, *, deliver=None, emit=None, answered=None):
     """Read or advance the last successful query under the reader's visibility lock.
 
     An open reader also hears every change since its own last answer, even if
@@ -349,7 +354,26 @@ def status(store, chain, mode, descriptor, *, deliver=None, answered=None):
         "first_query": prior is None,
         "changes": changes,
     })
-    if prior != latest:
+    if emit is not None:
+        if prior != latest:
+            updated = encode({**state, "previous": latest})
+            with staged_put(store.base / QUERIES, updated) as commit_cursor:
+                try:
+                    emit(result)
+                except OSError as exc:
+                    raise DeliveryError("failed to write query output") from exc
+                try:
+                    commit_cursor()
+                except OSError as exc:
+                    raise DeliveryError(
+                        "query output written, but cursor update failed"
+                    ) from exc
+        else:
+            try:
+                emit(result)
+            except OSError as exc:
+                raise DeliveryError("failed to write query output") from exc
+    elif prior != latest:
         state["previous"] = latest
         put(store.base / QUERIES, encode(state))
     if warning is not None:

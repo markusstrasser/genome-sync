@@ -1072,9 +1072,14 @@ CONTROL_DIR="$(cd "$CONTROL_DIR" && pwd -P)" || exit 1
 TEMP_PARENT="$DEST_ABS"
 [ "$DRYRUN" -eq 1 ] && TEMP_PARENT="$CONTROL_DIR"
 TEMP_ROOT=""
-if [ "$DRYRUN" -eq 1 ]; then
+make_temp_root() {
   TEMP_ROOT="$(mktemp -d "${TEMP_PARENT}/.genome-download-tmp.XXXXXX")" || exit 1
-  chmod 700 "$TEMP_ROOT"
+  chmod 700 "$TEMP_ROOT" || exit 1
+  printf 'genome-sync-temp/v1\n' > "$TEMP_ROOT/.genome-sync-temp" || exit 1
+  chmod 600 "$TEMP_ROOT/.genome-sync-temp" || exit 1
+}
+if [ "$DRYRUN" -eq 1 ]; then
+  make_temp_root
 fi
 RAWJSON="$CONTROL_DIR/remote.json"
 VERIFIED="$CONTROL_DIR/verified.tsv"
@@ -1169,7 +1174,14 @@ cleanup() {
     log_event "finish status=failed exit_code=${exit_code}"
   fi
   persist_log >/dev/null 2>&1 || true
-  [ -n "$TEMP_ROOT" ] && rm -rf -- "$TEMP_ROOT" || true
+  if [ -n "$TEMP_ROOT" ] && [ -d "$TEMP_ROOT" ] && [ ! -L "$TEMP_ROOT" ]; then
+    if [ -e "$TEMP_ROOT/.genome-rollback-keep" ] \
+      || [ -n "$(find "$TEMP_ROOT" -name '*.old' -print -quit 2>/dev/null)" ]; then
+      say "  ${Y}Preserving unresolved rollback backups in ${TEMP_ROOT}.${X}"
+    else
+      rm -rf -- "$TEMP_ROOT" || true
+    fi
+  fi
   rm -rf -- "$CONTROL_DIR" || true
   if [ -n "$DRY_ROOT" ]; then rmdir "$DRY_ROOT"; fi
   return "$exit_code"
@@ -1962,8 +1974,7 @@ if [ -f "$CONTROL_DIR/anchor" ]; then
 fi
 fs_guard validate-tree || exit 1
 if [ -z "$TEMP_ROOT" ]; then
-  TEMP_ROOT="$(mktemp -d "${TEMP_PARENT}/.genome-download-tmp.XXXXXX")" || exit 1
-  chmod 700 "$TEMP_ROOT"
+  make_temp_root
 fi
 
 verified_file_count=$(wc -l < "$VERIFIED" | tr -d ' ')

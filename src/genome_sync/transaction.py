@@ -19,17 +19,25 @@ from .storage import (
     BASE,
     SELECTOR,
     Corrupt,
+    Refused,
+    canonical,
     copy,
     directory,
     encode,
     exists,
+    is_owned_temp_dir,
     load,
     put,
+    read,
     regular,
     remove,
     require,
+    sha,
     sync,
 )
+
+ROLLBACK_MARKER = ".genome-rollback-keep"
+ROLLBACK_SCHEMA = "genome-sync-rollback/v1"
 
 
 def reuse_bundles(root, work):
@@ -82,7 +90,11 @@ def _trap_termination():
     def _handle(signum, _frame):
         raise SystemExit(128 + signum)
 
-    previous = {sig: signal.signal(sig, _handle) for sig in _TERMINATION_SIGNALS}
+    previous = {}
+    for sig in _TERMINATION_SIGNALS:
+        if signal.getsignal(sig) == signal.SIG_IGN:
+            continue
+        previous[sig] = signal.signal(sig, _handle)
     try:
         yield
     finally:
@@ -105,21 +117,174 @@ def _defer_signals():
             signal.signal(sig, handler)
 
 
+def _has_old_backups(folder: Path) -> bool:
+    """Return True if folder (or any subdirectory, without following symlinks) holds *.old files."""
+
+    def walk(dir_fd: int) -> bool:
+        for entry in os.listdir(dir_fd):
+            st = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(st.st_mode):
+                child = os.open(
+                    entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd
+                )
+                try:
+                    if walk(child):
+                        return True
+                finally:
+                    os.close(child)
+            elif entry.endswith(".old"):
+                return True
+        return False
+
+    try:
+        with directory(folder) as fd:
+            return walk(fd)
+    except (OSError, Refused):
+        return True  # Fail safe: preserve directory if unreadable.
+
+
+def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
+    """Recover any interrupted lab replacement in temp_dir. Return True only if safe to sweep."""
+    marker = temp_dir / ROLLBACK_MARKER
+    has_marker = exists(marker)
+    has_old = _has_old_backups(temp_dir)
+    if not has_marker and not has_old:
+        return True
+    if not has_marker:
+        print(
+            f"genome-sync: warning: preserving {temp_dir.name} with unresolved .old backups",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        meta = load(marker)
+        require(
+            isinstance(meta, dict)
+            and meta.get("schema") == ROLLBACK_SCHEMA
+            and isinstance(meta.get("entries"), list),
+            "invalid rollback marker",
+        )
+        prior_sha = meta.get("prior_selector_sha256")
+        require(
+            prior_sha is None or isinstance(prior_sha, str),
+            "invalid prior selector digest",
+        )
+        current_sha = sha(read(root / SELECTOR)) if exists(root / SELECTOR) else None
+    except Exception as exc:  # noqa: BLE001 — fail safe: preserve unresolved rollback dir.
+        print(
+            f"genome-sync: warning: could not inspect rollback state in {temp_dir.name}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+    if current_sha == prior_sha:
+        all_ok = True
+        for item in reversed(meta["entries"]):
+            try:
+                require(isinstance(item, dict), "invalid rollback entry")
+                rel = canonical(item["rel"], bound=False)
+                backup_name = item["backup"]
+                require(
+                    rel.startswith("labs/")
+                    and isinstance(backup_name, str)
+                    and "/" not in backup_name
+                    and backup_name.endswith(".old")
+                    and backup_name not in (".", ".."),
+                    "invalid rollback entry path",
+                )
+                old = temp_dir / backup_name
+                if not exists(old):
+                    continue
+                target = root / rel
+                with directory(target.parent) as fd, directory(temp_dir) as backup_fd:
+                    os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
+                    sync(fd)
+                    sync(backup_fd)
+            except Exception as exc:  # noqa: BLE001 — preserve dir on any restore error.
+                all_ok = False
+                print(
+                    f"genome-sync: warning: rollback recovery failed in {temp_dir.name}: {exc}",
+                    file=sys.stderr,
+                )
+        if not all_ok or _has_old_backups(temp_dir):
+            return False
+    else:
+        tracked_backups = {
+            item["backup"]
+            for item in meta["entries"]
+            if isinstance(item, dict) and isinstance(item.get("backup"), str)
+        }
+        try:
+            with directory(temp_dir) as backup_fd:
+                for entry in os.listdir(backup_fd):
+                    if entry.endswith(".old") and entry not in tracked_backups:
+                        print(
+                            f"genome-sync: warning: preserving {temp_dir.name} with untracked .old backups",
+                            file=sys.stderr,
+                        )
+                        return False
+            for backup_name in tracked_backups:
+                if "/" in backup_name or not backup_name.endswith(".old"):
+                    continue
+                old = temp_dir / backup_name
+                if exists(old):
+                    remove(old)
+        except Exception as exc:  # noqa: BLE001 — fail safe.
+            print(
+                f"genome-sync: warning: preserving {temp_dir.name}: {exc}",
+                file=sys.stderr,
+            )
+            return False
+        if _has_old_backups(temp_dir):
+            return False
+
+    try:
+        remove(marker)
+    except Exception:  # noqa: BLE001 — leave temp dir if marker could not be removed.
+        return False
+    return True
+
+
 @contextmanager
 def replacing(root, work, prior):
     """Swap in the checked lab files. Put the old ones back unless the new selector was published."""
     queue, kept = work / "replacements.tsv", []
     rows = [line.split("\t") for line in queue.read_text().splitlines()] if queue.exists() else []
+    if not rows:
+        with _trap_termination():
+            yield
+        return
+
+    prior_selector_sha = sha(read(root / SELECTOR)) if exists(root / SELECTOR) else None
+    planned = []
+    backup_groups: dict[Path, list[dict[str, str]]] = {}
+    for rel, temporary_text in rows:
+        require(rel.startswith("labs/"), "only lab files are replaced")
+        canonical(rel, bound=False)
+        target, temporary = root / rel, Path(temporary_text)
+        old = temporary.with_name(temporary.name + ".old")
+        require(not exists(old), "backup path already exists")
+        planned.append((target, temporary, old))
+        backup_groups.setdefault(old.parent, []).append({"rel": rel, "backup": old.name})
+
+    # Record durable rollback metadata before moving any live lab file, so even
+    # SIGKILL prevents cleanup/sweep from destroying unresolved .old backups.
+    for backup_dir, entries in backup_groups.items():
+        put(
+            backup_dir / ROLLBACK_MARKER,
+            encode({
+                "schema": ROLLBACK_SCHEMA,
+                "prior_selector_sha256": prior_selector_sha,
+                "entries": entries,
+            }),
+        )
+
     with _trap_termination():
         try:
-            for rel, temporary in rows:
-                target, temporary = root / rel, Path(temporary)
-                require(rel.startswith("labs/"), "only lab files are replaced")
+            for target, temporary, old in planned:
                 for path in (target, temporary):
                     with regular(path) as source:
                         sync(source.fileno())
-                old = temporary.with_name(temporary.name + ".old")
-                require(not exists(old), "backup path already exists")
                 with directory(target.parent) as fd, directory(old.parent) as backup_fd:
                     kept.append((old, target))
                     os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
@@ -130,11 +295,14 @@ def replacing(root, work, prior):
             yield
         except BaseException:
             with _defer_signals():
+                selector_indeterminate = False
                 try:
                     unchanged = (load(root / SELECTOR) if exists(root / SELECTOR) else {}) == prior
                 except Exception as exc:  # noqa: BLE001 — fail-safe: attempt rollback if selector is unreadable.
                     print(f"genome-sync: could not read selector during rollback: {exc}", file=sys.stderr)
-                    unchanged = False
+                    unchanged = True
+                    selector_indeterminate = True
+                failed_dirs: set[Path] = set()
                 if unchanged:
                     for old, target in reversed(kept):
                         try:
@@ -145,8 +313,64 @@ def replacing(root, work, prior):
                                 sync(fd)
                                 sync(backup_fd)
                         except Exception as exc:  # noqa: BLE001 — continue restoring remaining lab files.
+                            failed_dirs.add(old.parent)
                             print(f"genome-sync: rollback failed for {target}: {exc}", file=sys.stderr)
+                else:
+                    for old, _ in kept:
+                        if exists(old):
+                            try:
+                                remove(old)
+                            except Exception as exc:  # noqa: BLE001 — shell cleanup can handle obsolete backups.
+                                print(
+                                    f"genome-sync: could not remove obsolete backup {old}: {exc}",
+                                    file=sys.stderr,
+                                )
+                for backup_dir in backup_groups:
+                    keep_dir = (
+                        unchanged
+                        and (
+                            selector_indeterminate
+                            or backup_dir in failed_dirs
+                            or _has_old_backups(backup_dir)
+                        )
+                    )
+                    if not keep_dir:
+                        marker = backup_dir / ROLLBACK_MARKER
+                        if exists(marker):
+                            try:
+                                remove(marker)
+                            except Exception as exc:  # noqa: BLE001
+                                print(
+                                    f"genome-sync: could not clear rollback marker {marker}: {exc}",
+                                    file=sys.stderr,
+                                )
+                    else:
+                        print(
+                            f"genome-sync: preserving rollback backups in {backup_dir}",
+                            file=sys.stderr,
+                        )
             raise
+        else:
+            with _defer_signals():
+                for old, _ in kept:
+                    if exists(old):
+                        try:
+                            remove(old)
+                        except Exception as exc:  # noqa: BLE001 — leave obsolete backup for sweep/cleanup.
+                            print(
+                                f"genome-sync: could not remove obsolete backup {old}: {exc}",
+                                file=sys.stderr,
+                            )
+                for backup_dir in backup_groups:
+                    marker = backup_dir / ROLLBACK_MARKER
+                    if exists(marker):
+                        try:
+                            remove(marker)
+                        except Exception as exc:  # noqa: BLE001 — leave marker if unlink fails.
+                            print(
+                                f"genome-sync: could not clear rollback marker {marker}: {exc}",
+                                file=sys.stderr,
+                            )
 
 
 def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
@@ -174,16 +398,17 @@ def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
         "writer lock changed",
     )
     if action == "sweep":
-        # Writer lock FD 7 is held; sweep stale download temp dirs left by killed syncs.
+        # Writer lock FD 7 is held; recover any interrupted lab replacements and
+        # sweep only client-owned temp dirs with no unresolved rollback backups.
         removed = False
         with directory(root) as fd:
-            for name in os.listdir(fd):
-                if not name.startswith(".genome-download-tmp."):
+            for name in sorted(os.listdir(fd)):
+                if not is_owned_temp_dir(fd, name):
                     continue
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISDIR(info.st_mode):
-                    shutil.rmtree(name, dir_fd=fd)
-                    removed = True
+                if not _recover_temp_rollback(root, root / name):
+                    continue
+                shutil.rmtree(name, dir_fd=fd)
+                removed = True
             if removed:
                 sync(fd)
         return
@@ -251,7 +476,7 @@ def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
             if exists(root / rel):
                 remove(root / rel, prune_to=root if rel.startswith("_retained/") else None)
         if results:
-            garbage(store, descriptor, chain[next(reversed(chain))])
+            garbage(store, descriptor, chain, warn_unowned=True)
 
 
 if __name__ == "__main__":
