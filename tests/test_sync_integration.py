@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pexpect
 import pytest
@@ -57,7 +58,7 @@ def _setup(
     return completed
 
 
-def _manifest(client: FakeGenomeSync) -> dict[str, object]:
+def _manifest(client: FakeGenomeSync) -> dict[str, Any]:
     return json.loads((client.destination / ".genome-manifest.json").read_text())
 
 
@@ -161,6 +162,7 @@ def test_interactive_setup_and_sync_ask_only_for_sections(
     setup.expect("Apply this verified update?.*\\[Y/n\\]")
     # The section question is the only selection question left: no payload list,
     # no numbered choices, no omit prompt between it and the confirmation.
+    assert setup.before is not None
     assert "optional payloads" not in setup.before
     assert "Numbers to omit" not in setup.before
     setup.sendline("y")
@@ -185,6 +187,7 @@ def test_interactive_setup_and_sync_ask_only_for_sections(
     sync.expect("What should be synced?.*\\[lab only\\]")
     sync.sendline("")
     sync.expect("Apply this verified update?.*\\[Y/n\\]")
+    assert sync.before is not None
     assert "optional payloads" not in sync.before
     assert "Numbers to omit" not in sync.before
     sync.sendline("n")
@@ -238,7 +241,7 @@ def test_one_off_honours_an_explicit_section_without_asking(
     one_off.expect(pexpect.EOF, timeout=TRANSFER_TIMEOUT)
     one_off.close()
     assert one_off.exitstatus == 0
-    assert "What should be synced?" not in one_off.before
+    assert one_off.before is not None and "What should be synced?" not in one_off.before
 
 
 def test_destination_command_rewrites_the_config_without_syncing(
@@ -756,10 +759,10 @@ def test_failed_lab_update_keeps_every_installed_file(fake_genome_sync: FakeGeno
     _write_lab_snapshot(remote, client.donor, changed)
     arguments = [client.command, "sync", "--yes", "--jobs", jobs]
     failing = {**client.environment, "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "payload-5.bin"}
-    run = subprocess.run(arguments, env=failing, text=True, capture_output=True)
+    run = subprocess.run(arguments, check=False, env=failing, text=True, capture_output=True)
     assert run.returncode and "Download failed on labs/shortread/payload-5.bin" in run.stdout, run.stdout + run.stderr
     assert {path: path.read_bytes() for path in client.destination.rglob("*") if path.is_file()} == before
-    run = subprocess.run(arguments, env=client.environment, text=True, capture_output=True)
+    run = subprocess.run(arguments, check=False, env=client.environment, text=True, capture_output=True)
     assert run.returncode == 0, run.stdout + run.stderr
     files = _manifest(client)["files"]
     for name, data in changed.items():
@@ -782,8 +785,13 @@ def test_a_list_that_cannot_be_written_stops_the_sync(fake_genome_sync: FakeGeno
     real.write_text(f'#!/bin/bash\ncase "$*" in *"{event}"*) for d in "$TMPDIR"/genome-download.*; do touch "$d/{name}"; chmod 400 "$d/{name}"; done ;; esac\n'
                     f'exec "{real}-real" "$@"\n')
     real.chmod(0o755)
-    run = subprocess.run([client.command, "sync", "--yes", "--jobs", "1"], env={**client.environment, "TMPDIR": str(tmp)},
-                         text=True, capture_output=True)
+    run = subprocess.run(
+        [client.command, "sync", "--yes", "--jobs", "1"],
+        check=False,
+        env={**client.environment, "TMPDIR": str(tmp)},
+        text=True,
+        capture_output=True,
+    )
     assert run.returncode and "Sync complete" not in run.stdout and "Check the free disk space" in run.stdout, run.stdout
     assert {path: path.read_bytes() for path in client.destination.rglob("*") if path.is_file()} == before
 
@@ -902,7 +910,7 @@ def _plain_text(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
-def _plain(path: str, content: bytes) -> tuple[dict[str, object], bytes]:
+def _plain(path: str, content: bytes) -> tuple[dict[str, Any], bytes]:
     return {"path": path, "bytes": len(content), "sha256": _sha256(content)}, content
 
 
@@ -912,12 +920,12 @@ def _encoded(
     *,
     stored: bytes | None = None,
     **overrides: object,
-) -> tuple[dict[str, object], bytes]:
+) -> tuple[dict[str, Any], bytes]:
     """One v5 encoded object: bytes/sha256 describe the STORED zstd object (built
     from `stored` when given, e.g. a damaged stream), logical_* the plain file.
     `overrides` replace entry fields to build contract violations."""
     stored_bytes = zstd.compress(content, level=1) if stored is None else stored
-    entry: dict[str, object] = {
+    entry: dict[str, Any] = {
         "path": logical + ".zst",
         "bytes": len(stored_bytes),
         "sha256": _sha256(stored_bytes),
@@ -930,7 +938,7 @@ def _encoded(
     return entry, stored_bytes
 
 
-def _v5_objects(*, big: tuple[dict[str, object], bytes] | None = None) -> list:
+def _v5_objects(*, big: tuple[dict[str, Any], bytes] | None = None) -> list:
     return [
         _encoded("stage_a/big.tsv", BIG_TSV) if big is None else big,
         _plain("stage_a/calls.vcf.gz", CALLS_VCF_GZ),
@@ -1057,7 +1065,7 @@ def _write_results_withdrawal(
     status: str = "withdrawn",
     replacement_plan_sha256: str = "",
     **overrides: object,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     remote = Path(client.environment["FAKE_B2_ROOT"]) / client.donor / "results" / ASSAY
     marker = json.loads((remote / "_COMPLETE.json").read_text())
     withdrawal = {
@@ -1408,7 +1416,7 @@ def test_results_validation_survives_without_an_accepted_results_update(
         cancelled.expect("Report closed. Run genome-sync sync --only results.")
         cancelled.expect(pexpect.EOF)
         cancelled.close()
-        assert cancelled.exitstatus == 0 and "Sync complete." not in cancelled.before
+        assert cancelled.exitstatus == 0 and cancelled.before is not None and "Sync complete." not in cancelled.before
     else:
         arguments = {
             "lab": ("--only", "lab"),

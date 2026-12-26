@@ -53,6 +53,7 @@ from .storage import (
     read,
     regular,
     remote_path,
+    remove,
     require,
     segment,
     sha,
@@ -61,6 +62,7 @@ from .storage import (
 )
 
 CONTROL = re.compile(r"results/([^/]+)/(_WITHDRAWN\.json|_currency\.json)")
+ATOMIC_TEMP = re.compile(r"\.genome-temp-[0-9a-f]{32}")
 ERRORS = (
     Refused,
     ValueError,
@@ -116,7 +118,7 @@ def initialize(root, donor, *, dry):
         if not exists(store.path) and not exists(store.pending):
             store.require_journal()
             state = origin(root, donor)
-            validate_unselected(root, state)  # Before the first write.
+            validate_unselected(root, state, cleanup=True)  # Before the first write.
             mkdir(store.base)
             empty_bootstrap(root)
             with store.visibility(True):
@@ -224,7 +226,7 @@ def foreign(rel):
             "Nothing was changed.")
 
 
-def validate_unselected(root, state):
+def validate_unselected(root, state, *, cleanup=False):
     """Accept only known first-run files and interrupted private transfers."""
     for path in children(root):
         require(
@@ -242,6 +244,13 @@ def validate_unselected(root, state):
         if path.name in {BASE, HISTORY} or path.name.startswith(
             ".genome-download-tmp."
         ):
+            continue
+        if ATOMIC_TEMP.fullmatch(path.name):
+            # Interrupted storage.atomic() writes leave 32-hex regular files in root.
+            with regular(path):
+                pass
+            if cleanup:
+                remove(path)
             continue
         # Before the first selector this client writes a guide only for a withdrawal.
         if path.name == GUIDE and retirements(state):
@@ -306,17 +315,20 @@ def merge_claims(current, incoming, errors):
 
 
 def apply_control(state, donor, name, kind, obj, errors):
-    enrolled = state["streams"].get(name)
-    expected = enrolled["sample_id"] if enrolled and sample_bound(state, name) else None
-
-    def remember(item, key=None):
+    def remember(target_state, item, key=None, target_errors=errors, expected_sample=None):
+        enrolled = target_state["streams"].get(name)
+        expected = (
+            expected_sample
+            if expected_sample is not None
+            else (enrolled["sample_id"] if enrolled and sample_bound(target_state, name) else None)
+        )
         plan = notice_plan(item, donor, name)
         try:
             actual = notice_key(item, donor, name, expected)
             message(item["reason"])
             require(key is None or actual == key, "withdrawal digest mismatch")
         except ERRORS as exc:
-            errors.append(str(exc))
+            target_errors.append(str(exc))
             # This evidence can veto a plan, never authorize a replacement
             # or retire a missing assay. The timestamp is a fixed sentinel.
             sample = expected or (enrolled and enrolled["sample_id"])
@@ -337,44 +349,70 @@ def apply_control(state, donor, name, kind, obj, errors):
                 "reason": SALVAGED_NOTICE + sha(encode(item, wire=True)),
             }
             actual = notice_key(item, donor, name, sample)
-        enroll(state, name, item["sample_id"])
-        state["history"]["withdrawals"][actual] = item
+        enroll(target_state, name, item["sample_id"])
+        target_state["history"]["withdrawals"][actual] = item
 
     if kind == "_WITHDRAWN.json":
-        remember(obj)
+        remember(state, obj)
         return
     require(
-        obj["donor_id"] == donor and obj["assay_id"] == name, "currency scope mismatch"
+        isinstance(obj, dict) and obj.get("donor_id") == donor and obj.get("assay_id") == name,
+        "currency scope mismatch",
     )
+    negative = deepcopy(state)
+    bulletin_errors: list[str] = []
+    enrolled = negative["streams"].get(name)
+    expected = enrolled["sample_id"] if enrolled and sample_bound(negative, name) else None
     sample = obj.get("sample_id")
     if not expected:
         try:
             expected = segment(sample)
         except Refused:
             pass  # Independently scoped notices still apply.
-    if isinstance(obj.get("notices"), dict):
-        for key, item in obj["notices"].items():
-            try:
-                remember(item, key)
-            except ERRORS as exc:
-                errors.append(str(exc))
-    else:
-        errors.append("invalid cumulative notices")
-    if expected and sample != expected:
-        # An inconsistent sample cannot authorize corrections or reassign
-        # an enrolled stream. It can still deny exact claims on that stream.
-        remember_entries(enroll(state, name, expected), obj.get("withdrawals"), errors)
-        raise Refused("currency sample mismatch")
-    sample = segment(sample)
-    current = enroll(state, name, sample)
     try:
-        minimum = integer(obj["minimum_generation"])
-        require(minimum >= current["minimum_generation"], "minimum generation rollback")
-        current["minimum_generation"] = minimum
-    except ERRORS as exc:
-        errors.append(str(exc))
-    merge_claims(current, obj["withdrawals"], errors)
-    fields(obj, "donor_id assay_id sample_id minimum_generation withdrawals notices")
+        if isinstance(obj.get("notices"), dict):
+            for key, item in obj["notices"].items():
+                try:
+                    remember(negative, item, key, bulletin_errors, expected_sample=expected)
+                except ERRORS as exc:
+                    bulletin_errors.append(str(exc))
+        else:
+            bulletin_errors.append("invalid cumulative notices")
+        if expected and sample != expected:
+            # An inconsistent sample cannot authorize corrections or reassign
+            # an enrolled stream. It can still deny exact claims on that stream.
+            remember_entries(enroll(negative, name, expected), obj.get("withdrawals"), bulletin_errors)
+            raise Refused("currency sample mismatch")
+        sample = segment(sample)
+        negative_current = enroll(negative, name, sample)
+        try:
+            minimum = integer(obj["minimum_generation"])
+            require(minimum >= negative_current["minimum_generation"], "minimum generation rollback")
+            negative_current["minimum_generation"] = minimum
+        except ERRORS as exc:
+            bulletin_errors.append(str(exc))
+        # Always salvage independently valid claim denials into negative evidence.
+        remember_entries(negative_current, obj.get("withdrawals"), bulletin_errors)
+        # Corrections and reason upgrades require a complete valid bulletin.
+        fields(obj, "donor_id assay_id sample_id minimum_generation withdrawals notices")
+        if bulletin_errors:
+            state.clear()
+            state.update(negative)
+            return
+        validated = deepcopy(negative)
+        merge_claims(validated["streams"][name], obj["withdrawals"], bulletin_errors)
+        if bulletin_errors:
+            state.clear()
+            state.update(negative)
+            return
+        state.clear()
+        state.update(validated)
+    except BaseException:
+        state.clear()
+        state.update(negative)
+        raise
+    finally:
+        errors.extend(bulletin_errors)
 
 
 def snapshot(store, *, capturing=False):
@@ -446,7 +484,11 @@ def observe(
         for record in prior["active_results"].values():
             eligible(record)
     elif not recapture:
-        validate_unselected(root, state)
+        if not dry and writer_fd is not None:
+            with store.visibility(True):
+                validate_unselected(root, state, cleanup=True)
+        else:
+            validate_unselected(root, state)
     return standalone, currencies, state, chain, prior
 
 
@@ -485,8 +527,6 @@ def preflight(state, chain, name, marker, marker_hash, expected, encoded, fetch,
         raw = b"".join(decode_frame(io.BytesIO(raw), size))
     require((len(raw), sha(raw)) == (size, h), "inner logical SHA-256")
     manifest, inventory = inner(raw, state["donor_id"], marker["sample_id"])
-    if signed:
-        signed(manifest["generation"])
     require(inventory == pins, "inner inventory differs from logical objects")
     value = {
         "sample_id": marker["sample_id"],
@@ -496,8 +536,20 @@ def preflight(state, chain, name, marker, marker_hash, expected, encoded, fetch,
         "generation": manifest["generation"],
         "manifest_sha256": h,
     }
-    admit(state, name, value, chain, binding_pin(manifest, name, value))
+    pin = binding_pin(manifest, name, value)
+    current = state["streams"].get(name)
+    if (
+        signed
+        and current is not None
+        and value != current["reserved"]
+        and manifest["generation"] <= current["generation_floor"]
+    ):
+        # Assay-bound manifest proves a stale/colliding generation, not a newer release.
+        signed(0)
+    admit(state, name, value, chain, pin)
     if claims_for(state, value["sample_id"]) != manifest["withdrawals"]:
         raise SnapshotStaleWithdrawn("withdrawals require a refreshed native delivery")
     require_epoch(state, manifest)
+    if signed:
+        signed(manifest["generation"], value)
     return value, manifest

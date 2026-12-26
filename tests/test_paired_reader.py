@@ -103,8 +103,8 @@ def test_joint_read_requires_matching_independent_samples(paired, monkeypatch):
             FROM sr.main.observations s, hifi.main.observations h,
                  sr_answers.main.claims a, hifi_answers.main.claims b, pair_identity p
             WHERE a.gene = ? AND a.gene = b.gene
-        """, ["GENE"]) == [dict(sr_depth=12, hifi_depth=21,
-                                sr_status="value", hifi_status="value", checked=True)]
+        """, ["GENE"]) == [{"sr_depth": 12, "hifi_depth": 21,
+                                "sr_status": "value", "hifi_status": "value", "checked": True}]
         for view in ("pair_screens", "pair_scope_intervals", "pair_site_calls"):
             assert pair.query(f"FROM {view}") == []
         assert fault_answers(pair.query, "sr.main.") == fault_answers(pair.query, "hifi.main.") == list(FAULTS.values())

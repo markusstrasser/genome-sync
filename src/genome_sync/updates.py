@@ -9,9 +9,29 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
-from .journal import QUERIES, UPDATES, WITHDRAWN, identity, require_current, retired
+from .journal import (
+    QUERIES,
+    UPDATES,
+    WITHDRAWN,
+    identity,
+    require_current,
+    retired,
+    withdrawal_guide,
+)
 from .storage import (
-    GUIDE, REPORT, SnapshotStaleWithdrawn, decode, encode, exists, instant, load, put, read, regular, remove, require,
+    GUIDE,
+    REPORT,
+    SnapshotStaleWithdrawn,
+    decode,
+    encode,
+    exists,
+    instant,
+    load,
+    put,
+    read,
+    regular,
+    remove,
+    require,
 )
 
 WAITING = b"""# Update waiting
@@ -38,16 +58,30 @@ def unsettled(store):
     return _read(store)["pending"] or exists(store.base / UPDATES)
 
 
+def blocked_guide(root, *, waiting=False, notices=None):
+    """Centralized blocked-guide precedence: withdrawal explanation > waiting > current."""
+    if notices:
+        return withdrawal_guide(notices)
+    if notices is None:
+        guide = root / GUIDE
+        if exists(guide):
+            existing = read(guide)
+            if existing.startswith(WITHDRAWN.encode()):
+                return existing
+    if waiting:
+        return WAITING
+    return None
+
+
 def _close(store):
     """Until the update is settled no page leads to the old report. Its source stays in the release."""
     if not exists(store.selector):
         return
     if exists(store.root / REPORT):
         remove(store.root / REPORT)
-    guide = store.root / GUIDE
-    # The page of a withdrawal names its reason. Keep it.
-    if not exists(guide) or not read(guide).startswith(WITHDRAWN.encode()):
-        put(guide, WAITING)
+    guide = blocked_guide(store.root, waiting=True)
+    if guide is not None:
+        put(store.root / GUIDE, guide)
 
 
 def _pending(path):
@@ -139,6 +173,14 @@ def remember(store, name, published_at):
         save(published_at, floor, known)
 
     def signed(generation, value=None):
+        # generation == 0 discards only this attempt's provisional published_at
+        # once an assay-bound manifest proves it is <= the journal's floor.
+        if generation == 0:
+            save(unseen, floor, known)
+            return
+        # Never pin a candidate older than an already-observed completion time.
+        if value is not None and unseen and instant(value["authorized_at"]) < instant(unseen):
+            return
         # A signed generation supersedes this attempt's provisional timestamp.
         # Keep earlier unresolved completions and pin only after full preflight.
         if generation < floor or (generation == floor and known):
@@ -188,6 +230,7 @@ def refresh(store, assays):
     command = Path(__file__).with_name("download-genome.sh")
     result = subprocess.run(
         ["bash", str(command), "sync", "--only", "results", "--yes"],
+        check=False,
         env={
             **os.environ,
             "GENOME_SYNC_PYTHON": sys.executable,
@@ -264,9 +307,12 @@ def _details(root, descriptor, changes):
                         lines.append(line.decode())
             require(digest.hexdigest() == descriptor["files"][key]["sha256"], "changes.tsv mismatch")
             for row in csv.DictReader(lines, delimiter="\t"):
-                change.setdefault("unsigned_confirmations", []).append(dict(
-                    question=row["question"], gene=row["gene"], before=decode(row["before"]), after=decode(row["after"]),
-                ))
+                change.setdefault("unsigned_confirmations", []).append({
+                    "question": row["question"],
+                    "gene": row["gene"],
+                    "before": decode(row["before"]),
+                    "after": decode(row["after"]),
+                })
 
 
 def notice(mode, checked_at):
@@ -295,13 +341,17 @@ def status(store, chain, mode, descriptor, *, deliver=None, answered=None):
     for before, after in pairwise(keys[start:]):
         changes.extend(_changes(chain[before], chain[after]))
     _details(store.root, descriptor, changes)
-    warning = None
-    if mode != "current":
-        warning = notice(mode, checked_at)
-        print(warning, file=sys.stderr)
-    result = deliver(dict(mode=mode, checked_at=checked_at, warning=warning,
-                          first_query=prior is None, changes=changes))
+    warning = notice(mode, checked_at) if mode != "current" else None
+    result = deliver({
+        "mode": mode,
+        "checked_at": checked_at,
+        "warning": warning,
+        "first_query": prior is None,
+        "changes": changes,
+    })
     if prior != latest:
         state["previous"] = latest
         put(store.base / QUERIES, encode(state))
+    if warning is not None:
+        print(warning, file=sys.stderr)
     return result

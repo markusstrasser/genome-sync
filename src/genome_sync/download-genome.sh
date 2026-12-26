@@ -1071,8 +1071,11 @@ chmod 700 "$CONTROL_DIR"
 CONTROL_DIR="$(cd "$CONTROL_DIR" && pwd -P)" || exit 1
 TEMP_PARENT="$DEST_ABS"
 [ "$DRYRUN" -eq 1 ] && TEMP_PARENT="$CONTROL_DIR"
-TEMP_ROOT="$(mktemp -d "${TEMP_PARENT}/.genome-download-tmp.XXXXXX")" || exit 1
-chmod 700 "$TEMP_ROOT"
+TEMP_ROOT=""
+if [ "$DRYRUN" -eq 1 ]; then
+  TEMP_ROOT="$(mktemp -d "${TEMP_PARENT}/.genome-download-tmp.XXXXXX")" || exit 1
+  chmod 700 "$TEMP_ROOT"
+fi
 RAWJSON="$CONTROL_DIR/remote.json"
 VERIFIED="$CONTROL_DIR/verified.tsv"
 TODO="$CONTROL_DIR/todo.tsv"
@@ -1166,7 +1169,8 @@ cleanup() {
     log_event "finish status=failed exit_code=${exit_code}"
   fi
   persist_log >/dev/null 2>&1 || true
-  rm -rf -- "$TEMP_ROOT" "$CONTROL_DIR"
+  [ -n "$TEMP_ROOT" ] && rm -rf -- "$TEMP_ROOT" || true
+  rm -rf -- "$CONTROL_DIR" || true
   if [ -n "$DRY_ROOT" ]; then rmdir "$DRY_ROOT"; fi
   return "$exit_code"
 }
@@ -1781,8 +1785,6 @@ def resolve_results_activation(*, assay, group):
         control_state, chain, assay, marker_payload, storage.sha(marker_bytes),
         expected, encoded, lambda key: capture_control(by_suffix[key], label="inner v6 manifest"), signed,
     )
-    if signed:
-        signed(identity["generation"], identity)
     return ResultsActivation(
         assay=assay,
         identity=identity,
@@ -1948,6 +1950,9 @@ recheck_remote_snapshot() {
 }
 
 verify_remote_snapshot || exit 1
+if [ "$DRYRUN" -eq 0 ]; then
+  transaction sweep || exit 1
+fi
 cp "$ACTIVE_RESULTS" "$CONTROL_DIR/initial-active-results.json" || exit 1
 cp "$VERIFIED" "$CONTROL_DIR/initial-verified.tsv" || exit 1
 if [ -f "$CONTROL_DIR/anchor" ]; then
@@ -1956,6 +1961,10 @@ if [ -f "$CONTROL_DIR/anchor" ]; then
   exit 0
 fi
 fs_guard validate-tree || exit 1
+if [ -z "$TEMP_ROOT" ]; then
+  TEMP_ROOT="$(mktemp -d "${TEMP_PARENT}/.genome-download-tmp.XXXXXX")" || exit 1
+  chmod 700 "$TEMP_ROOT"
+fi
 
 verified_file_count=$(wc -l < "$VERIFIED" | tr -d ' ')
 verified_bytes=$(awk -F '\t' '{total += $2} END {printf "%.0f", total}' "$VERIFIED")

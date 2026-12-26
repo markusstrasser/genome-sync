@@ -252,6 +252,23 @@ def retirements(state):
     ]
 
 
+def active_withdrawals(state, descriptor=None):
+    """Retirement notices that still apply to active results, or all when none are active."""
+    notices = retirements(state)
+    if not notices or descriptor is None:
+        return notices
+    active = descriptor.get("active_results", {})
+    if not active:
+        return notices
+    return [item for item in notices if item["assay_id"] in active]
+
+
+def withdrawal_guide(notices):
+    lines = [WITHDRAWN, "", "Do not use the withdrawn files. Run genome-sync before answering.", ""]
+    lines.extend("    " + str(PlanWithdrawn(item)) for item in notices)
+    return ("\n".join(lines) + "\n").encode()
+
+
 def retired(state):
     return {item["assay_id"] for item in retirements(state)}
 
@@ -484,9 +501,12 @@ class Journal:
         # A damaged local projection must never prevent recording a withdrawal.
         try:
             # The journal still witnesses a release if the selector was lost.
-            if previous and any(row["reserved"] for row in chain[previous]["streams"].values()):
-                if exists(self.root / REPORT):
-                    remove(self.root / REPORT)
+            if (
+                previous
+                and any(row["reserved"] for row in chain[previous]["streams"].values())
+                and exists(self.root / REPORT)
+            ):
+                remove(self.root / REPORT)
         finally:
             put(self.pending, payload)
         self._append(payload, create=not previous)
@@ -509,9 +529,7 @@ class Journal:
         for path, projection in projections(self.root, state).items():
             put(path, encode(projection))
         if notices := retirements(state):
-            lines = [WITHDRAWN, "", "Do not use the withdrawn files. Run genome-sync before answering.", ""]
-            lines.extend("    " + str(PlanWithdrawn(item)) for item in notices)
-            put(self.root / GUIDE, ("\n".join(lines) + "\n").encode())
+            put(self.root / GUIDE, withdrawal_guide(notices))
         if exists(self.pending):
             remove(self.pending)
 

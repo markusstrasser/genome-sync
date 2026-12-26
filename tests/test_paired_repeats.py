@@ -62,16 +62,16 @@ def test_interrupted_htt_keeps_native_allele_order_counts_filters_and_refusal(pa
 
 
 @pytest.mark.parametrize("changes,expected", [
-    (dict(info=INFO.replace("HD_HTT", "HD_HTT2")), "no_matching_id"),
-    (dict(info=INFO.replace("CAG,CCG", "CCG,CAG")), "motif_mismatch"),
-    (dict(info=INFO.replace("CAG,CCG", "CAG")), "motif_mismatch"),
-    (dict(info=INFO.replace("3074969", "3074970")), "span_mismatch"),
-    (dict(pos="3074877"), "span_mismatch"),
-    (dict(info=INFO.replace("END=3074969;", "")), "missing_definition"),
-    (dict(info=INFO.replace("MOTIFS=CAG,CCG;", "")), "missing_definition"),
-    (dict(info=INFO+";TRID=HD_HTT"), "ambiguous"),
-    (dict(info=INFO+";END=3074970"), "ambiguous"),
-    (dict(info=INFO+";MOTIFS=CCG,CAG"), "ambiguous"),
+    ({"info": INFO.replace("HD_HTT", "HD_HTT2")}, "no_matching_id"),
+    ({"info": INFO.replace("CAG,CCG", "CCG,CAG")}, "motif_mismatch"),
+    ({"info": INFO.replace("CAG,CCG", "CAG")}, "motif_mismatch"),
+    ({"info": INFO.replace("3074969", "3074970")}, "span_mismatch"),
+    ({"pos": "3074877"}, "span_mismatch"),
+    ({"info": INFO.replace("END=3074969;", "")}, "missing_definition"),
+    ({"info": INFO.replace("MOTIFS=CAG,CCG;", "")}, "missing_definition"),
+    ({"info": INFO+";TRID=HD_HTT"}, "ambiguous"),
+    ({"info": INFO+";END=3074970"}, "ambiguous"),
+    ({"info": INFO+";MOTIFS=CCG,CAG"}, "ambiguous"),
     (None, "ambiguous"),
 ])
 def test_overlaps_never_rescue_conflicting_locus_definitions(pair, changes, expected):

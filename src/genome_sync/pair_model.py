@@ -71,7 +71,11 @@ def _identity_scores(markers: list[Marker], selection: Selection) -> tuple[float
     for error in (0., *_SELF_ERRORS):
         emissions = {p: _emissions(p, error, union) for p in {row[2] for row in markers}}
 
-        def forward(model: str, mode: Literal["joint", "ascertainment", "conditional"]) -> float:
+        def forward(
+            model: str,
+            mode: Literal["joint", "ascertainment", "conditional"],
+            table=emissions,
+        ) -> float:
             linked = model in ("siblings", "second")
             alpha = _KAPPA[model]
             log_likelihood, last_contig, last_pos = 0., "", 0
@@ -81,7 +85,7 @@ def _identity_scores(markers: list[Marker], selection: Selection) -> tuple[float
                 elif linked:
                     alpha = _transition(alpha, pos - last_pos, model == "siblings")
                 last_contig, last_pos = contig, pos
-                agreement, mass = emissions[frequency]
+                agreement, mass = table[frequency]
                 weights = []
                 for prior, yes, total in zip(alpha, agreement, mass, strict=True):
                     likelihood = yes if same else total - yes

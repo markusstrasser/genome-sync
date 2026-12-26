@@ -24,6 +24,7 @@ from .journal import (
     PENDING,
     SEQUENCE,
     Journal,
+    active_withdrawals,
     admit,
     assay_id,
     eligible,
@@ -44,7 +45,6 @@ from .storage import (
     SELECTOR,
     Refused,
     SnapshotStaleWithdrawn,
-    canonical,
     check,
     children,
     copy,
@@ -75,7 +75,29 @@ from .storage import (
 MANIFEST = "manifest.json"
 RECEIPT = "install.json"
 MARKER = "_COMPLETE.json"
+OWNED = "owned.json"
 BUCKET = "computational-genomics"
+
+
+def _load_owned(base: Path, name: str) -> set[str]:
+    path = base / assay_id(name) / OWNED
+    if not exists(path):
+        return set()
+    raw = load(path)
+    require(isinstance(raw, list), "invalid owned install record")
+    return {hexdigest(item, 32) for item in raw}
+
+
+def _save_owned(base: Path, name: str, installs: set[str]) -> None:
+    path = base / assay_id(name) / OWNED
+    put(path, encode(sorted(hexdigest(item, 32) for item in installs)))
+
+
+def _record_owned(base: Path, name: str, *installs: str) -> None:
+    known = _load_owned(base, name)
+    additions = {hexdigest(item, 32) for item in installs}
+    if not additions <= known:
+        _save_owned(base, name, known | additions)
 
 
 def target(root, name, record):
@@ -197,17 +219,20 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
         MARKER: (len(marker_bytes), sha(marker_bytes)),
     }
     stored = [{"path": MANIFEST, "bytes": len(outer_bytes), "sha256": sha(outer_bytes)}]
+    total = len(outer_bytes)
     transports = {}
     for raw in outer["objects"]:
         fields(raw, "path bytes sha256" + (
             " encoding logical_path logical_bytes logical_sha256" if "encoding" in raw else ""
         ))
+        item_bytes = integer(raw["bytes"])
         item = {
             "path": remote_path(raw["path"], suffix=True),
-            "bytes": integer(raw["bytes"]),
+            "bytes": item_bytes,
             "sha256": hexdigest(raw["sha256"]),
         }
         stored.append(item)
+        total += item_bytes
         if "encoding" in raw:
             rel = remote_path(raw["logical_path"], suffix=True)
             require(
@@ -223,7 +248,6 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
         )
         pins[rel] = pin
     distinct(pins)
-    total = sum(item["bytes"] for item in stored)
     require(
         integer(outer["object_count"]) == len(stored) - 1
         and integer(outer["object_bytes"]) == total - len(outer_bytes)
@@ -429,14 +453,18 @@ def choose_install(root, prior, name, value, state, chain, dry):
                     if re.fullmatch(r"\.genome-temp-[0-9a-f]{32}", Path(rel).name):
                         remove(transfer / rel)
             if not exists(generation) or dry:
+                if not dry:
+                    _record_owned(root / BASE, name, install)
                 return install
             # Keep the verified transfer and rebuild the unpublished generation.
             with Journal(root, state["donor_id"]).visibility(True):
                 if discard(generation, None):
+                    _record_owned(root / BASE, name, install)
                     return install
     install = uuid.uuid4().hex
     require(not exists(root / local(name, install)), "install id collision")
     if not dry:
+        _record_owned(root / BASE, name, install)
         put(path, encode({"key": key, "install_id": install}))
     return install
 
@@ -453,6 +481,7 @@ def prepare(root, descriptor, name, chain):
         raise SnapshotStaleWithdrawn("withdrawals require a refreshed native delivery")
     folder = target(root, name, record)
     require(not exists(folder), "install id collision")
+    _record_owned(root / BASE, name, record["install_id"])
     source = root / record["local_path"] / "v6"
     put(folder / LEASE, b"", 0o400)
     data = read(source / MANIFEST, value["manifest_sha256"])
@@ -673,19 +702,26 @@ def publish(store, chain, prior, descriptor, *, results=True, work=None):
         if results and not same and exists(store.root / REPORT):
             remove(store.root / REPORT)
         put(store.selector, encode(descriptor))
+        if results:
+            for name, record in active.items():
+                prior_ids = [item["install_id"] for item in descriptor["prior_installs"].get(name, ())]
+                _record_owned(store.base, name, record["install_id"], *prior_ids)
         if report is not None and not same:
             put(store.root / REPORT, report)
-        guides(store.root, descriptor, waiting)
+        guides(store.root, descriptor, waiting, state)
         if results and work is not None:
             updates.checked(store, check)
 
 
 def reopen(store, chain, descriptor):
     """A question settled the check without a new release. Lead to the verified report again."""
-    if descriptor["journal_sha256"] == next(reversed(chain)):
-        if (report := current_report(store.root, descriptor)) is not None:
-            put(store.root / REPORT, report)
-    guides(store.root, descriptor)
+    state = chain[next(reversed(chain))]
+    if (
+        descriptor["journal_sha256"] == next(reversed(chain))
+        and (report := current_report(store.root, descriptor)) is not None
+    ):
+        put(store.root / REPORT, report)
+    guides(store.root, descriptor, False, state)
 
 
 OFFLINE = ("Without a connection you may still use this copy if `genome-sync local verify . ASSAY` passes "
@@ -699,33 +735,37 @@ _EVIDENCE_GUIDE = "docs/reader/EVIDENCE.md"
 
 
 def _catalog_tables(path):
-    import duckdb
+    from .reader import _connect_readonly
 
-    from .reader import _CONFIG
-
-    try:
-        with duckdb.connect(str(path), read_only=True, config=dict(_CONFIG, enable_external_access="false")) as db:
-            return {name for name, in db.execute(
-                "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
-            ).fetchall()}
-    except duckdb.Error:
+    if not exists(path):
         return set()
+    with regular(path):
+        pass
+    with _connect_readonly(path) as db:
+        return {
+            name
+            for name, in db.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema='main'"
+            ).fetchall()
+        }
 
 
 def _table_columns(path, table):
-    import duckdb
+    from .reader import _connect_readonly
 
-    from .reader import _CONFIG
-
-    try:
-        with duckdb.connect(str(path), read_only=True, config=dict(_CONFIG, enable_external_access="false")) as db:
-            return {name for name, in db.execute(
+    if not exists(path):
+        return set()
+    with regular(path):
+        pass
+    with _connect_readonly(path) as db:
+        return {
+            name
+            for name, in db.execute(
                 "SELECT column_name FROM information_schema.columns "
                 "WHERE table_schema = 'main' AND table_name = ?",
                 [table],
-            ).fetchall()}
-    except duckdb.Error:
-        return set()
+            ).fetchall()
+        }
 
 
 def _evidence_guide(root, files, base):
@@ -753,73 +793,28 @@ def _evidence_guide(root, files, base):
                 if not pin or pin.get("sha256") != row_sha:
                     continue
                 source_path(local_file, row_sha)
-                with regular(root / local_file):
-                    return local_file
+                size = pin.get("size")
+                check(root / local_file, row_sha, integer(size) if size is not None else None)
+                return local_file
     except (Refused, OSError, csv.Error, UnicodeError):
         return None
     return None
 
 
-def _safe_lab_rel(rel):
-    try:
-        return canonical(rel) == rel and bool(re.fullmatch(r"[A-Za-z0-9._/-]+", rel))
-    except Refused:
-        return False
-
-
-def _inspect_hifi_lab(root, descriptor, name, calls_sha256, has_catalog):
-    """Classify an installed HiFi lab folder as provider-call (.g.vcf.gz) or reads-only."""
-    files = descriptor["files"]
-    prefix = f"labs/{name}/"
-    manifest_key = prefix + "lab_manifest.json"
-    marker_key = prefix + MARKER
-    if not (manifest_key in files and marker_key in files
-            and exists(root / manifest_key) and exists(root / marker_key)):
-        return None, None, False
-    try:
-        plan = decode(read(root / manifest_key, files[manifest_key]["sha256"]))
-        objects = plan.get("objects")
-        if not isinstance(objects, list):
-            return "reads", None, False
-    except (Refused, OSError, KeyError, TypeError, ValueError):
-        return "reads", None, False
-
-    incomplete = any(
-        key.startswith(prefix)
-        for group in ("unavailable_files", "omitted_files")
-        for key in descriptor.get(group, ())
-    )
-    gvcfs = [
-        obj for obj in objects
-        if isinstance(obj, dict)
-        and isinstance(obj.get("relative_path"), str)
-        and obj["relative_path"].endswith(".g.vcf.gz")
-    ]
-    if has_catalog and not incomplete and len(gvcfs) == 1:
-        rel = gvcfs[0]["relative_path"]
-        gvcf_key = prefix + rel
-        pin = files.get(gvcf_key)
-        if (
-            _safe_lab_rel(rel)
-            and pin is not None
-            and exists(root / gvcf_key)
-            and gvcfs[0].get("sha256") == pin.get("sha256") == calls_sha256
-        ):
-            return "provider", None, False
-
-    reads_rel = None
-    has_ref = False
-    for obj in objects:
-        if not isinstance(obj, dict) or not isinstance(obj.get("relative_path"), str):
-            continue
-        rel = obj["relative_path"]
-        if not _safe_lab_rel(rel) or not (prefix + rel in files and exists(root / (prefix + rel))):
-            continue
-        if rel == "reference.txt":
-            has_ref = True
-        elif reads_rel is None and rel.endswith((".cram", ".bam")):
-            reads_rel = rel
-    return "reads", reads_rel, has_ref
+def _guide_claims(state, manifest):
+    """Merge manifest withdrawals with current journal withdrawals for guide eligibility."""
+    base = manifest["withdrawals"]
+    if state is None:
+        return base
+    sample = manifest["sample_id"]
+    if not any(item["sample_id"] == sample for item in state["streams"].values()):
+        return base
+    live = claims_for(state, sample)
+    return {
+        "as_of": max(base["as_of"], live["as_of"]),
+        "entries": {**base["entries"], **live["entries"]},
+        "corrections": {**base["corrections"], **live["corrections"]},
+    }
 
 
 def combined(root, descriptor):
@@ -834,8 +829,14 @@ def combined(root, descriptor):
         if key in files:
             why = "The short reads that the report of both assays names are no longer active."
             named = decode(read(root / key, files[key]["sha256"]))["sources"]["SR"]
-            found += [{"sr": other, "hifi": name} for other, held in active.items()
-                      if names_release(named, lambda path: files.get(f"{held['local_path']}/{path}", {}).get("sha256"))]
+            found += [
+                {"sr": other, "hifi": name}
+                for other, held in active.items()
+                if names_release(
+                    named,
+                    lambda path, base=held["local_path"]: files.get(f"{base}/{path}", {}).get("sha256"),
+                )
+            ]
     if len(found) == 1:
         return found[0], None
     return None, "Several reports of both assays are active, and none of them speaks for the whole folder." if found else why
@@ -915,9 +916,15 @@ def current_report(root, descriptor):
     return ("\n".join(header) + "\n\n").encode() + b"\n\n".join(sections.values())
 
 
-def guides(root, descriptor, waiting=False):
-    if waiting:
-        put(root / GUIDE, updates.WAITING)
+def guides(root, descriptor, waiting=False, state=None):
+    import duckdb
+
+    from .hifi_lab import assess_lab
+
+    notices = active_withdrawals(state, descriptor) if state is not None else None
+    blocked = updates.blocked_guide(root, waiting=waiting, notices=notices)
+    if blocked is not None:
+        put(root / GUIDE, blocked)
         return
     files = descriptor["files"]
     active = descriptor["active_results"]
@@ -946,12 +953,16 @@ Stop if the reader withholds it.
     if not active:
         index.append("No genome results are active in this store.")
     sv_tables = set()
+    catalog_inspection_failed = []
     for name, record in sorted(active.items()):
         base = record["local_path"]
         links = [f"- Active assay `{name}`"]
         has_catalog = available(f"{base}/donor.duckdb")
         if has_catalog:
-            sv_tables |= _catalog_tables(root / base / "donor.duckdb") & _SV_TABLES
+            try:
+                sv_tables |= _catalog_tables(root / base / "donor.duckdb") & _SV_TABLES
+            except (duckdb.Error, Refused, OSError):
+                catalog_inspection_failed.append(name)
         if available(f"{base}/v6/manifest.json"):
             manifest = decode(read(root / base / "v6/manifest.json", record["identity"]["manifest_sha256"]))
             mode = manifest["primary_assay"]
@@ -959,7 +970,7 @@ Stop if the reader withholds it.
                 if has_catalog:
                     modalities[mode].append(name)
                 if mode == "HIFI":
-                    hifi_assays[name] = (manifest["assay_bindings"][mode].get("calls_sha256"), has_catalog)
+                    hifi_assays[name] = (manifest, has_catalog)
         for label, suffix in (
             ("Changes", "CHANGES.md"),
             ("Change table", "changes.tsv"),
@@ -972,6 +983,13 @@ Stop if the reader withholds it.
             if available(f"{base}/{suffix}"):
                 links.append(f"[{label}]({base}/{suffix})")
         index.append(" · ".join(links))
+    if catalog_inspection_failed:
+        index.append(
+            f"Warning: could not inspect `donor.duckdb` for {', '.join(catalog_inspection_failed)} "
+            "(database unreadable or incompatible with this DuckDB version). "
+            "Table availability and structural-variant caveats could not be verified; "
+            "run `genome-sync local verify . ASSAY` before using the catalog."
+        )
     labs = (
         path for path in files
         if path.startswith("labs/") and path.endswith("/lab_manifest.json") and path.count("/") == 2
@@ -1005,12 +1023,22 @@ Stop if the reader withholds it.
         index.append(lab_note)
     provider_candidates = []
     reads_candidates = []
-    for name, (calls_sha256, has_catalog) in hifi_assays.items():
-        kind, reads_rel, has_ref = _inspect_hifi_lab(root, descriptor, name, calls_sha256, has_catalog)
-        if kind == "provider":
+    blocked_hifi_labs = []
+    for name, (manifest, has_catalog) in hifi_assays.items():
+        assessment = assess_lab(
+            root,
+            descriptor,
+            manifest,
+            _guide_claims(state, manifest),
+            has_catalog=has_catalog,
+            verify_calls=False,
+        )
+        if assessment.status == "provider":
             provider_candidates.append(name)
-        elif kind == "reads":
-            reads_candidates.append((name, reads_rel, has_ref))
+        elif assessment.status == "reads":
+            reads_candidates.append((name, assessment.reads_rel, assessment.has_ref))
+        elif assessment.status in ("withdrawal_review", "incomplete", "invalid"):
+            blocked_hifi_labs.append((name, assessment.status))
     if provider_candidates:
         index.append(f"""
 ## Inspect HiFi lab records
@@ -1090,15 +1118,37 @@ missing files and InsufficientData leave questions open. Files are unsigned.
             "Files under `labs/` are unsigned. Run `genome-sync sync --only lab` to check or restore them.\n"
         )
         index.append("\n".join(reads_lines))
+    if blocked_hifi_labs:
+        blocked_lines = ["\n## HiFi lab files unavailable\n"]
+        for name, status in blocked_hifi_labs:
+            if status == "withdrawal_review":
+                blocked_lines.append(
+                    f"Raw HiFi lab files for `{name}` require withdrawal review before use; "
+                    f"do not inspect `labs/{name}/` directly."
+                )
+            else:
+                blocked_lines.append(
+                    f"The HiFi lab folder `labs/{name}/` is incomplete or could not be verified. "
+                    "Run `genome-sync sync --only lab` before inspecting it."
+                )
+        index.append("\n".join(blocked_lines) + "\n")
     if both:
         combined_db = f"{active[both['hifi']]['local_path']}/{COMBINED}/answers.duckdb"
-        sv_comparison_cols = (
-            _table_columns(root / combined_db, "sv_comparison")
-            if available(combined_db)
-            else set()
-        )
+        combined_inspection_failed = False
+        sv_comparison_cols = set()
+        if available(combined_db):
+            try:
+                sv_comparison_cols = _table_columns(root / combined_db, "sv_comparison")
+            except (duckdb.Error, Refused, OSError):
+                combined_inspection_failed = True
         sv_comparison_note = ""
-        if sv_comparison_cols:
+        if combined_inspection_failed:
+            sv_comparison_note = (
+                "\nWarning: could not inspect `combined/answers.duckdb` "
+                "(database unreadable or incompatible with this DuckDB version). "
+                "Verify the release before querying `sv_comparison` or other combined tables.\n"
+            )
+        elif sv_comparison_cols:
             trap_lead = (
                 "Always read its `trap` column before using any row, especially "
                 if "trap" in sv_comparison_cols
@@ -1274,6 +1324,8 @@ def discard(folder, bundle_folder):
                 sync(fd)
         if bundle_folder is not None and exists(bundle_folder):
             with directory(bundle_folder.parent) as fd:
+                info = os.stat(bundle_folder.name, dir_fd=fd, follow_symlinks=False)
+                require(stat.S_ISDIR(info.st_mode), "unsafe bundle directory")
                 shutil.rmtree(bundle_folder.name, dir_fd=fd)
                 sync(fd)
         return True
@@ -1285,6 +1337,7 @@ def discard(folder, bundle_folder):
 def garbage(store, descriptor, state):
     """Caller holds both locks. Leased generations and transport stay together."""
     busy = []
+    unknown = []
     for name in state["streams"]:
         current = descriptor.get("active_results", {}).get(name)
         generations = store.base / name / "generations"
@@ -1300,16 +1353,40 @@ def garbage(store, descriptor, state):
             if current and "install_id" in current
             else set()
         )
-        for install in {
+        tracked = _load_owned(store.base, name)
+        owned = tracked | keep
+        candidate = store.base / name / "candidate.json"
+        if exists(candidate):
+            owned.add(hexdigest(load(candidate)["install_id"], 32))
+        if exists(generations):
+            for entry in children(generations):
+                if (
+                    re.fullmatch(r"[0-9a-f]{32}", entry.name)
+                    and entry.is_dir()
+                    and (exists(entry / RECEIPT) or exists(entry / LEASE))
+                ):
+                    owned.add(entry.name)
+        entries = {
             p.name
             for base in (generations, bundles)
             if exists(base)
             for p in children(base)
-        } - keep:
-            hexdigest(install, 32)
+        } - keep
+        removed_ids = set()
+        for install in sorted(entries):
+            if not re.fullmatch(r"[0-9a-f]{32}", install) or install not in owned:
+                for label, base in ((f"results/{name}", bundles), (f"{BASE}/{name}/generations", generations)):
+                    if exists(base / install):
+                        unknown.append(f"{label}/{install}")
+                continue
             folder = generations / install
             if not discard(folder, bundles / install):
                 busy.append(folder)
+            else:
+                removed_ids.add(install)
+        if removed_ids and tracked:
+            _save_owned(store.base, name, (tracked - removed_ids) | (keep & tracked))
+    require(not unknown, f"refusing to delete unowned directory: {', '.join(unknown)}")
     return busy
 
 
@@ -1390,6 +1467,7 @@ def rebind(root):
             old = record["local_path"]
             record["install_id"] = uuid.uuid4().hex
             record["local_path"] = local(name, record["install_id"])
+            _record_owned(store.base, name, record["install_id"])
             for key, row in prior["files"].items():
                 if key.startswith(old + "/"):
                     new = record["local_path"] + key[len(old) :]

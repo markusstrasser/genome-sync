@@ -78,9 +78,22 @@ def _refresh_from_source() -> None:
         if key not in {"B2_APPLICATION_KEY", "B2_APPLICATION_KEY_ID"}
     }
 
-    def install(source: str, *options: str, place: dict[str, str] | None = None, **run: int) -> None:
+    def install(
+        source: str,
+        *options: str,
+        place: dict[str, str] | None = None,
+        timeout: int | None = None,
+        start_new_session: bool = False,
+    ) -> None:
         command = [uv_executable, "tool", "install", "--force", "--quiet", *options, source]
-        subprocess.run(command, env={**clean_env, **(place or {})}, capture_output=True, check=True, **run)
+        subprocess.run(
+            command,
+            env={**clean_env, **(place or {})},
+            capture_output=True,
+            check=True,
+            timeout=timeout,
+            start_new_session=start_new_session,
+        )
 
     def commit(record: str | None) -> str | None:
         return json.loads(record)["vcs_info"]["commit_id"] if record else None
@@ -88,7 +101,13 @@ def _refresh_from_source() -> None:
     def starts(command: str) -> bool:
         try:
             environment = {**clean_env, DISABLE_VARIABLE: "1"}
-            return not subprocess.run([command, "--help"], env=environment, timeout=START_LIMIT_SECONDS, capture_output=True).returncode
+            return not subprocess.run(
+                [command, "--help"],
+                check=False,
+                env=environment,
+                timeout=START_LIMIT_SECONDS,
+                capture_output=True,
+            ).returncode
         except (OSError, subprocess.SubprocessError):
             return False
 
@@ -158,24 +177,39 @@ def _query(arguments: list[str]) -> NoReturn:
     mode.add_argument("--catalog", action="store_true", help="use the unsigned evidence catalog")
     mode.add_argument("--hifi", help="join the matching HiFi assay")
     args = parser.parse_args(arguments)
-    if args.assay == COMBINED and (args.catalog or args.hifi):
+    if not args.assay or not args.assay.strip():
+        parser.error("assay requires a nonempty assay ID")
+    if args.assay == COMBINED and (args.catalog or args.hifi is not None):
         parser.error("combined takes neither --catalog nor --hifi")
+    if args.hifi is not None and not args.hifi.strip():
+        parser.error("--hifi requires a nonempty assay ID")
+    payload: str | None = None
     try:
         sql = sys.stdin.read()
         reader = (
             PairedReader(args.destination, sr=args.assay, hifi=args.hifi)
-            if args.hifi else Reader(args.destination, args.assay, database=CATALOG if args.catalog else DB)
+            if args.hifi is not None
+            else Reader(args.destination, args.assay, database=CATALOG if args.catalog else DB)
         )
 
-        def deliver(rows, freshness):
-            print(json.dumps({"freshness": freshness, "rows": rows}, default=str, allow_nan=False), flush=True)
+        # Serialize inside the locked query phase so JSON errors (e.g. NaN) do not advance
+        # the cursor, while deferring stdout output until after the cursor persists.
+        def capture(rows, freshness):
+            nonlocal payload
+            payload = json.dumps({"freshness": freshness, "rows": rows}, default=str, allow_nan=False)
 
         with reader:
-            reader._query(sql, None, deliver)
+            reader._query(sql, None, capture)
     except (PlanWithdrawn, NotCombined) as exc:
         parser.exit(1, f"genome-sync: query withheld. {exc}\n")
-    except Exception:
+    except Exception:  # noqa: BLE001 — never leak SQL result values or paths via CLI tracebacks.
         parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")
+    if payload is None:
+        parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")
+    try:
+        print(payload, flush=True)
+    except OSError:
+        parser.exit(1, "genome-sync: failed to write query output.\n")
     raise SystemExit(0)
 
 

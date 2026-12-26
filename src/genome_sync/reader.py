@@ -8,7 +8,7 @@ import re
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Lock
 
@@ -28,11 +28,25 @@ from .activation import (
     target,
 )
 from .journal import require_current
-from .storage import COMBINED, Refused, SnapshotStaleWithdrawn, check, decode, hexdigest, load, lock, private_copy, read, require
+from .storage import (
+    COMBINED,
+    Refused,
+    SnapshotStaleWithdrawn,
+    check,
+    decode,
+    hexdigest,
+    load,
+    lock,
+    private_copy,
+    read,
+    require,
+)
 
 CATALOG = "donor.duckdb"
 MAX_ROWS = 100_000
 MAX_RESULT_BYTES = 64 * 1024 * 1024
+MAX_TEMP_DIRECTORY_SIZE = "2GB"
+type _DuckDBConfig = dict[str, str | bool | int | float | list[str]]
 
 
 class QueryRefused(Refused):
@@ -149,7 +163,7 @@ class _Pin:
         if not (alias or corrected):
             return
         install = self.manifest["e_kernel"]["install"]
-        pins = dict(k_ref_sha256=install["k_ref_digest"], journal_sha256=install["journal_sha256"])
+        pins = {"k_ref_sha256": install["k_ref_digest"], "journal_sha256": install["journal_sha256"]}
         if alias:
             pins["manifest_sha256"] = self.ingest
         if corrected:
@@ -163,7 +177,7 @@ class _Pin:
         if "source_sha256" not in sample or actual != [tuple(pins.values())]:
             raise SnapshotStaleWithdrawn("stale catalog rebuild")
 
-    def check_files(self, store, chain):
+    def check_files(self, store, chain, *, verify_files=True):
         require(
             not self.lease.closed
             and os.path.samestat(
@@ -171,12 +185,13 @@ class _Pin:
             ),
             "lost lease",
         )
-        integrity(self.folder, self.record, store.donor, chain)
-        if self.catalog:
-            check(*self.catalog)
+        if verify_files:
+            integrity(self.folder, self.record, store.donor, chain)
+            if self.catalog:
+                check(*self.catalog)
 
 
-_CONFIG = {
+_CONFIG: dict[str, str] = {
     # DuckDB 2.0.1 can take sum(x) >= 1 behind a LEFT JOIN for false (duckdb#29456) and return one half of a UNION twice
     # (duckdb#30706), both without an error. Switching off these two steps avoids it.
     "disabled_optimizers": "statistics_propagation,common_subplan",
@@ -188,6 +203,29 @@ _CONFIG = {
     "allow_unsigned_extensions": "false",
     "allow_community_extensions": "false",
 }
+
+
+def _duckdb_config(temp_root: Path) -> _DuckDBConfig:
+    """Bind DuckDB spill storage to a private 0700 directory with a fixed cap."""
+    spill = temp_root / "spill"
+    spill.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(spill, 0o700)
+    return {
+        **_CONFIG,
+        "temp_directory": str(spill),
+        "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE,
+    }
+
+
+@contextmanager
+def _connect_readonly(path: Path):
+    """Open one read-only DuckDB file with isolated spill storage and locked config."""
+    with tempfile.TemporaryDirectory() as tmp:
+        private = Path(tmp).resolve()
+        with duckdb.connect(str(path), read_only=True, config=_duckdb_config(private)) as db:
+            db.execute("SET enable_external_access=false")
+            db.execute("SET lock_configuration=true")
+            yield db
 
 
 def _each_assay(items, operation):
@@ -217,7 +255,9 @@ class _Snapshot:
                 if len(assays) == 2 and hifi_windows is not None:
                     from .paired_repeats import install as install_repeats
                     install_repeats(self._db)
-            self._check()
+            # Files were just verified into private copies during _open / hifi_lab.install;
+            # still verify leases, journal/withdrawal currency, report, and selector before returning.
+            self._check(verify_files=False)
             self._settings = (self._store.root, assays, databases, hifi_windows, hifi_genes, hifi_tables)
         except BaseException:
             self.close()
@@ -259,9 +299,10 @@ class _Snapshot:
                 duckdb.connect(
                     str(private / "single" / databases[0]),
                     read_only=True,
-                    config=dict(_CONFIG, enable_external_access="false"),
+                    config=_duckdb_config(private),
                 )
             )
+            self._db.execute("SET enable_external_access=false")
             self._db.execute("SET lock_configuration=true")
             if CATALOG in databases:
                 self._pins[assays["single"]].validate_catalog(self._db, None)
@@ -274,7 +315,7 @@ class _Snapshot:
         """The table gives each question its case. Its claim IDs lead to both signed answers, so these are open beside it."""
         table = private / "combined.duckdb"
         self._pins[assays["hifi"]].copy(self._store, self._descriptor, f"{COMBINED}/{DB}", table)
-        self._db = db = self._resources.enter_context(duckdb.connect(config=_CONFIG))
+        self._db = db = self._resources.enter_context(duckdb.connect(config=_duckdb_config(private)))
         for alias, path in ((COMBINED, table), *((f"{alias}_answers", private / alias / DB) for alias in assays)):
             db.execute(f"ATTACH ? AS {alias} (TYPE DUCKDB, READ_ONLY)", [str(path)])
         db.execute("SET enable_external_access=false")
@@ -297,7 +338,7 @@ class _Snapshot:
                 "wrong primary assay",
             )
 
-        self._db = db = self._resources.enter_context(duckdb.connect(config=_CONFIG))
+        self._db = db = self._resources.enter_context(duckdb.connect(config=_duckdb_config(private)))
         # Only fixed aliases and private, authenticated paths reach ATTACH.
         # Lock the connection before resolving any views or accepting SQL.
         for alias in assays:
@@ -324,7 +365,7 @@ class _Snapshot:
         except duckdb.Error:
             raise Refused("missing signed caveats") from None
         for claim_id, caveat in rows:
-            self._marked.setdefault(claim_id, []).append(dict(assay=assay, claim_id=claim_id, caveat=caveat))
+            self._marked.setdefault(claim_id, []).append({"assay": assay, "claim_id": claim_id, "caveat": caveat})
 
     def _caveats(self, sql, parameters, rows):
         """The signed caveat of every marked claim that the query or its rows name."""
@@ -340,24 +381,37 @@ class _Snapshot:
         columns = {name.casefold() for name in rows[0]} if rows else set()
         complete = ({"sr_caveat", "hifi_caveat"} <= columns if len(self._pins) > 1
                     else {"claim_id", "caveat"} <= columns)
-        possible = re.search(r"\b(claims|_internal_claims|_joined|clinical_findings|assessed_scope|"
-                             r"pair_site_calls|hifi_zygosity|payload_json|query_table|query)\b", sql, re.I)
+        possible = re.search(
+            r"\b(claims|_internal_claims|_joined|clinical_findings|assessed_scope|"
+            r"pair_site_calls|hifi_zygosity|payload_json|query_table|query)\b",
+            sql,
+            re.IGNORECASE,
+        )
         if rows and (named or possible) and not complete:
-            found.append(dict(assay=None, claim_id=None, caveat=(
-                "This query did not select the standard caveat columns. "
-                "Check claim_id and caveat for each assay before quoting a dose.")))
+            found.append({
+                "assay": None,
+                "claim_id": None,
+                "caveat": (
+                    "This query did not select the standard caveat columns. "
+                    "Check claim_id and caveat for each assay before quoting a dose."
+                ),
+            })
         return found
 
-    def _check(self, *, mode=None, deliver=None):
-        _each_assay(self._pins.values(), lambda pin: pin.check_files(self._store, self._chain))
+    def _check(self, *, mode=None, deliver=None, verify_files=True):
+        _each_assay(
+            self._pins.values(),
+            lambda pin: pin.check_files(self._store, self._chain, verify_files=verify_files),
+        )
         # A lab refresh may replace its files before the new selector appears.
         # Give a concurrent withdrawal priority over a damaged-file error.
         lab_valid = True
-        try:
-            for lab_file in self._lab_files:
-                check(*lab_file)
-        except (Refused, OSError):
-            lab_valid = False
+        if verify_files:
+            try:
+                for lab_file in self._lab_files:
+                    check(*lab_file)
+            except (Refused, OSError):
+                lab_valid = False
         with self._store.visibility(exclusive=deliver is not None):
             chain = self._store.replay()
             require(self._descriptor["journal_sha256"] in chain, "lost pin anchor")
@@ -446,21 +500,23 @@ class _Reader(_Snapshot):
         with self._store.visibility():
             latest = load(self._store.selector)
             moved = self._combined and combined(self._store.root, latest)[0] != self._assays
-        if moved or (self._lab_files and latest != self._descriptor) or any(
-            latest["active_results"].get(k) != p.record for k, p in self._pins.items()
-        ):
+        reloaded = (
+            moved
+            or (self._lab_files and latest != self._descriptor)
+            or any(latest["active_results"].get(k) != p.record for k, p in self._pins.items())
+        )
+        if reloaded:
             # Recompute paired identity, attached views and any lab bindings together.
             updated = _Snapshot(*self._settings)
             self.close()
             self.__dict__.update(vars(updated))
-        self._check(mode=mode)
+        self._check(mode=mode, verify_files=not reloaded)
         failure = None
         try:
             rows = self._select(sql, parameters)
         except Refused as exc:
             failure = str(exc)
-        except Exception:
-            # DuckDB can include result values and paths in SQL errors.
+        except Exception:  # noqa: BLE001 — DuckDB can include result values and paths in SQL errors.
             failure = "SELECT failed"
         # Leave the exception handler before checking currency. A withdrawal
         # must take priority without chaining any SQL exception to its traceback.
@@ -468,7 +524,10 @@ class _Reader(_Snapshot):
             caveats = self._caveats(sql, parameters, rows)
             pins = {name: pin.manifest["answers"]["sha256"] for name, pin in self._pins.items()}
             if self._combined:
-                pins[COMBINED] = self._pins[self._assays["hifi"]].catalog[1]
+                catalog = self._pins[self._assays["hifi"]].catalog
+                if catalog is None:
+                    raise Refused("combined catalog missing")
+                pins[COMBINED] = catalog[1]
             return self._check(mode=mode, deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)))
         self._check(mode=mode)
         raise QueryRefused(failure)

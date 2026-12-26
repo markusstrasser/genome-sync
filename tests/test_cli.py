@@ -12,10 +12,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_native_activation import delivery_bytes, package, sync
+import test_native_activation as _native
+from test_native_activation import package, sync
 from test_sync_integration import _write_results_withdrawal
 
 from genome_sync import cli
+
+delivery_bytes = _native.delivery_bytes
 
 
 def _fake_uv(directory: Path, body: str) -> Path:
@@ -108,8 +111,14 @@ new="$UV_TOOL_DIR/genome-sync/lib/python3/site-packages/genome_sync-1.dist-info"
 mkdir -p "$new"; echo '{{"vcs_info": {{"commit_id": "new"}}}}' > "$new/direct_url.json"
 mkdir "$UV_TOOL_BIN_DIR"; printf '#!/bin/sh\\n[ "$*" = --help ]\\n' > "$UV_TOOL_BIN_DIR/genome-sync"; chmod 700 "$UV_TOOL_BIN_DIR/genome-sync\"""")
     (bin / "uvx").write_text(f"#!/bin/bash\necho uvx >> {record}\nexit 1\n")
-    run = subprocess.run([sys.executable, "-c", "from genome_sync.cli import main; main()", "sync", "--yes"], text=True, capture_output=True,
-                         env={**client.environment, "PYTHONPATH": str(site)}, cwd=tmp_path)
+    run = subprocess.run(
+        [sys.executable, "-c", "from genome_sync.cli import main; main()", "sync", "--yes"],
+        check=False,
+        text=True,
+        capture_output=True,
+        env={**client.environment, "PYTHONPATH": str(site)},
+        cwd=tmp_path,
+    )
     assert run.stdout == "next version runs: sync --yes\n", run.stdout + run.stderr
     [download, switch] = record.read_text().splitlines()
     assert download.endswith("genome-sync@released") and switch.endswith("--offline git+https://github.com/markusstrasser/genome-sync@new")
@@ -142,7 +151,7 @@ def test_ctrl_c_goes_on_with_the_installed_version(tmp_path: Path) -> None:
     environment.pop(cli.DISABLE_VARIABLE, None)
     run = subprocess.Popen([sys.executable, "-c", "from genome_sync.cli import main; main()", "sync"], text=True, env=environment,
                            cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    assert run.stderr.readline().endswith("Ctrl-C goes on with the installed one.\n")
+    assert run.stderr is not None and run.stderr.readline().endswith("Ctrl-C goes on with the installed one.\n")
     time.sleep(0.5)
     os.killpg(run.pid, signal.SIGINT)
     out, err = run.communicate(timeout=20)

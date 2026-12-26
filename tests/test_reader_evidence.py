@@ -1,16 +1,25 @@
 """Exercise the unsigned catalog using an independently assembled report."""
 
 import os
+from typing import Any
 
 import duckdb
 import pytest
-from test_native_activation import ASSAY, EMPTY, SAMPLE, held, make_delivery, package, recalls, sync
+from test_native_activation import (
+    ASSAY,
+    EMPTY,
+    SAMPLE,
+    held,
+    make_delivery,
+    package,
+    recalls,
+    sync,
+)
 from test_sync_integration import _encoded, _manifest, _plain
 
 from genome_sync.assets import validate_assets
 from genome_sync.reader import Reader, verify
 from genome_sync.storage import SELECTOR, Refused, SnapshotStaleWithdrawn, encode, sha
-
 
 # Two questions that DuckDB 2.0.1 answers with 0 and with 20, 20 unless two of its steps are off. They need stored tables.
 FAULTS = {
@@ -25,11 +34,14 @@ def fault_answers(ask, prefix=""):
     return [sorted(row["answer"] for row in ask(sql.format(prefix))) for sql in FAULTS]
 
 
-def report(tmp_path, *, defect="", withdrawals=EMPTY, mode="SR", calls=None):
+def report(tmp_path, *, defect="", withdrawals: dict[str, Any] = EMPTY, mode="SR", calls=None):
     path = tmp_path / "donor.duckdb"
-    ledger = dict(as_of=withdrawals["as_of"], withdrawal_epoch=7, corrections=[], entries=[
-        dict(target=k, reason=v) for k, v in sorted(withdrawals["entries"].items())
-    ])
+    ledger = {
+        "as_of": withdrawals["as_of"],
+        "withdrawal_epoch": 7,
+        "corrections": [],
+        "entries": [{"target": k, "reason": v} for k, v in sorted(withdrawals["entries"].items())],
+    }
     journal = sha(encode(ledger, wire=True))
     with duckdb.connect(str(path)) as db:
         db.execute(
@@ -56,18 +68,18 @@ def report(tmp_path, *, defect="", withdrawals=EMPTY, mode="SR", calls=None):
                 db.execute("INSERT INTO catalog_provenance FROM catalog_provenance")
     files = {"donor.duckdb": path.read_bytes(), "living_summary.json": b"{}"}
     index = encode(
-        dict(
-            schema="genome-engine/agent-index/2" if defect == "old" else "genome-engine/agent-index/3",
-            assay=mode,
-            context=dict(manifest_sha256=sha(b"ingest")),
-            can_escalate_current_run=False,
-            store_sha256=sha(b"other" if defect == "store" else b"store"),
-            k_ref_sha256=sha(b"reference"),
-            journal_sha256=journal,
-            as_of=ledger["as_of"],
-            files={name: sha(data) for name, data in files.items()},
-            tables={},
-        )
+        {
+            "schema": "genome-engine/agent-index/2" if defect == "old" else "genome-engine/agent-index/3",
+            "assay": mode,
+            "context": {"manifest_sha256": sha(b"ingest")},
+            "can_escalate_current_run": False,
+            "store_sha256": sha(b"other" if defect == "store" else b"store"),
+            "k_ref_sha256": sha(b"reference"),
+            "journal_sha256": journal,
+            "as_of": ledger["as_of"],
+            "files": {name: sha(data) for name, data in files.items()},
+            "tables": {},
+        }
     )
     files["agent_index.json"] = index
     digest = sha(b"another") if defect == "index" else sha(index)
@@ -104,7 +116,7 @@ def test_free_questions_avoid_the_two_faults_of_duckdb(fake_genome_sync, tmp_pat
         assert fault_answers(reader.query) == list(FAULTS.values())
     # If this fails after an update of DuckDB, a fault is repaired and its step can go back on.
     with duckdb.connect(str(tmp_path / "donor.duckdb"), read_only=True) as db:
-        assert fault_answers(lambda sql: [dict(answer=value) for value, in db.execute(sql).fetchall()]) == [[0], [20, 20]]
+        assert fault_answers(lambda sql: [{"answer": value} for value, in db.execute(sql).fetchall()]) == [[0], [20, 20]]
 
 
 def test_catalog_change_during_select_delivers_no_buffered_rows(fake_genome_sync, tmp_path):

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
+import signal
+import stat
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -63,32 +67,86 @@ def reuse_bundles(root, work):
     queue.write_text("".join(line + "\n" for line in remaining))
 
 
+_TERMINATION_SIGNALS = tuple(
+    sig for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if sig is not None
+)
+
+
+@contextmanager
+def _trap_termination():
+    """Map SIGTERM and SIGHUP to SystemExit so Python rollback handlers execute."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _handle(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    previous = {sig: signal.signal(sig, _handle) for sig in _TERMINATION_SIGNALS}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+@contextmanager
+def _defer_signals():
+    """Keep rollback restoration running to completion if another signal arrives."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    signals = (*_TERMINATION_SIGNALS, signal.SIGINT)
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 @contextmanager
 def replacing(root, work, prior):
     """Swap in the checked lab files. Put the old ones back unless the new selector was published."""
     queue, kept = work / "replacements.tsv", []
     rows = [line.split("\t") for line in queue.read_text().splitlines()] if queue.exists() else []
-    try:
-        for rel, temporary in rows:
-            target, temporary = root / rel, Path(temporary)
-            require(rel.startswith("labs/"), "only lab files are replaced")
-            for path in (target, temporary):
-                with regular(path) as source:
-                    sync(source.fileno())
-            old = temporary.with_name(temporary.name + ".old")
-            with directory(target.parent) as fd:
-                os.replace(target.name, old, src_dir_fd=fd)
-                kept.append((old, target))
-                os.replace(temporary, target.name, dst_dir_fd=fd)
-                sync(fd)
-        yield
-    except BaseException:
-        if (load(root / SELECTOR) if exists(root / SELECTOR) else {}) == prior:
-            for old, target in kept:
-                with directory(target.parent) as fd:
-                    os.replace(old, target.name, dst_dir_fd=fd)
+    with _trap_termination():
+        try:
+            for rel, temporary in rows:
+                target, temporary = root / rel, Path(temporary)
+                require(rel.startswith("labs/"), "only lab files are replaced")
+                for path in (target, temporary):
+                    with regular(path) as source:
+                        sync(source.fileno())
+                old = temporary.with_name(temporary.name + ".old")
+                require(not exists(old), "backup path already exists")
+                with directory(target.parent) as fd, directory(old.parent) as backup_fd:
+                    kept.append((old, target))
+                    os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
+                    sync(backup_fd)
+                    os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                     sync(fd)
-        raise
+                    sync(backup_fd)
+            yield
+        except BaseException:
+            with _defer_signals():
+                try:
+                    unchanged = (load(root / SELECTOR) if exists(root / SELECTOR) else {}) == prior
+                except Exception as exc:  # noqa: BLE001 — fail-safe: attempt rollback if selector is unreadable.
+                    print(f"genome-sync: could not read selector during rollback: {exc}", file=sys.stderr)
+                    unchanged = False
+                if unchanged:
+                    for old, target in reversed(kept):
+                        try:
+                            if not exists(old):
+                                continue
+                            with directory(target.parent) as fd, directory(old.parent) as backup_fd:
+                                os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
+                                sync(fd)
+                                sync(backup_fd)
+                        except Exception as exc:  # noqa: BLE001 — continue restoring remaining lab files.
+                            print(f"genome-sync: rollback failed for {target}: {exc}", file=sys.stderr)
+            raise
 
 
 def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
@@ -115,6 +173,20 @@ def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
         os.path.samestat(os.fstat(7), (store.base / ".lock").lstat()),
         "writer lock changed",
     )
+    if action == "sweep":
+        # Writer lock FD 7 is held; sweep stale download temp dirs left by killed syncs.
+        removed = False
+        with directory(root) as fd:
+            for name in os.listdir(fd):
+                if not name.startswith(".genome-download-tmp."):
+                    continue
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    shutil.rmtree(name, dir_fd=fd)
+                    removed = True
+            if removed:
+                sync(fd)
+        return
     prior = load(baseline)
     with store.visibility(exclusive=action == "unchanged"):
         chain = store.replay()
@@ -183,7 +255,8 @@ def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
 
 
 if __name__ == "__main__":
-    try:
-        run(*sys.argv[1:])
-    except Exception as exc:
-        raise SystemExit(f"genome-sync: {exc}") from exc
+    with _trap_termination():
+        try:
+            run(*sys.argv[1:])
+        except Exception as exc:
+            raise SystemExit(f"genome-sync: {exc}") from exc

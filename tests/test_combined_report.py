@@ -14,7 +14,12 @@ from conftest import make_fake_genome_sync
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_native_activation import ASSAY, remote, sync
 from test_paired_reader import LR, publish
-from test_sync_integration import _manifest, _plain, _write_results_snapshot, _write_results_withdrawal
+from test_sync_integration import (
+    _manifest,
+    _plain,
+    _write_results_snapshot,
+    _write_results_withdrawal,
+)
 
 from genome_sync.activation import MARKER, rebind
 from genome_sync.journal import assay_id
@@ -28,7 +33,7 @@ CAVEAT = "Copy count not settled."
 OUTDATED = "The short reads that the report of both assays names are no longer active."
 SEVERAL = "Several reports of both assays are active, and none of them speaks for the whole folder."
 SECOND = "longread2"
-FILES = dict(manifest_sha256="v6/manifest.json", catalog_sha256="donor.duckdb", report_sha256="donor_report.txt")
+FILES = {"manifest_sha256": "v6/manifest.json", "catalog_sha256": "donor.duckdb", "report_sha256": "donor_report.txt"}
 
 
 ANSWERS = """CREATE TABLE answers AS FROM (VALUES
@@ -51,17 +56,17 @@ def combine(client, tmp_path, change=lambda files, document: None, *, key=KEY, h
     entries = [_plain(name, (folder.parents[1] if name.startswith("sources/") else folder).joinpath(name).read_bytes())
                for name in (entry["path"] for entry in inventory["objects"])]
     files = {"answers.duckdb": table(tmp_path / "answers.duckdb"), "donor_report.txt": TEXT}
-    document = dict(
-        schema="genome-engine/v6-combined/2",
-        sources={mode: {field: sha((remote(client, name) / path).read_bytes()) for field, path in FILES.items()}
+    document = {
+        "schema": "genome-engine/v6-combined/2",
+        "sources": {mode: {field: sha((remote(client, name) / path).read_bytes()) for field, path in FILES.items()}
                  for mode, name in (("SR", ASSAY), ("HIFI", hifi))},
-        files={name: sha(data) for name, data in files.items()},
-        basis={},
-    )
+        "files": {name: sha(data) for name, data in files.items()},
+        "basis": {},
+    }
     change(files, document)
     raw = encode(document)
     files.setdefault("manifest.json", raw)
-    files.setdefault("manifest.sig.json", encode(dict(key_id="test", signature_hex=key.sign(DOMAIN + raw).hex())))
+    files.setdefault("manifest.sig.json", encode({"key_id": "test", "signature_hex": key.sign(DOMAIN + raw).hex()}))
     entries += [_plain("combined/" + name, data) for name, data in files.items() if data is not None]
     _write_results_snapshot(client, entries, assay=carrier, published_at=marker["published_at"], include_guides=False)
     written = remote(client, carrier) / MARKER
@@ -181,15 +186,15 @@ def ask(client, sql, *args):
 def test_the_query_of_the_guide_gives_both_signed_answers(client):
     guide = text(client, "START_HERE.md")
     assert "genome-sync query . combined" in guide and "## Compare short reads and HiFi" not in guide
-    sql, = re.findall(r"^    SELECT a\.question.*?\n(?=\n)", guide, re.M | re.S)
+    sql, = re.findall(r"^    SELECT a\.question.*?\n(?=\n)", guide, re.MULTILINE | re.DOTALL)
     done = ask(client, sql, "combined")
     assert done.returncode == 0, done.stderr
     answer = json.loads(done.stdout)
     row, = answer["rows"]
-    assert row == dict(question="copies/CYP2D6", case_number=7, because=[],
-                       sr_claim="gene/GENE", sr_status="value", sr_reason=None, sr_withdrawn=False, sr_answer="7", sr_caveat=None,
-                       hifi_claim="gene/GENE", hifi_status="value", hifi_reason=None, hifi_withdrawn=False, hifi_answer="7",
-                       hifi_caveat=CAVEAT)
+    assert row == {"question": "copies/CYP2D6", "case_number": 7, "because": [],
+                       "sr_claim": "gene/GENE", "sr_status": "value", "sr_reason": None, "sr_withdrawn": False, "sr_answer": "7", "sr_caveat": None,
+                       "hifi_claim": "gene/GENE", "hifi_status": "value", "hifi_reason": None, "hifi_withdrawn": False, "hifi_answer": "7",
+                       "hifi_caveat": CAVEAT}
     active = _manifest(client)["active_results"]
     files = {ASSAY: (ASSAY, "v6"), LR: (LR, "v6"), "combined": (LR, "combined")}
     assert answer["freshness"]["answers_sha256"] == {
@@ -199,7 +204,7 @@ def test_the_query_of_the_guide_gives_both_signed_answers(client):
 
 def test_the_last_example_of_the_guide_asks_a_single_assay(client):
     guide = text(client, "START_HERE.md")
-    sql, = re.findall(r"^    SELECT ARRAY.*?AS counts\n", guide, re.M | re.S)
+    sql, = re.findall(r"^    SELECT ARRAY.*?AS counts\n", guide, re.MULTILINE | re.DOTALL)
     assert guide.partition(sql)[2].startswith("\nThis example asks one assay by its ID.")
     assert ask(client, sql, ASSAY).returncode == 0
     assert ask(client, sql, "combined").returncode == 1
@@ -209,7 +214,7 @@ def test_a_caveat_that_the_query_leaves_out_comes_with_the_answer(client):
     with Reader(client.destination, "combined") as reader:
         rows = reader.query("SELECT a.hifi_claim, h.payload_json AS copies FROM answers a JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim")
         assert rows == [{"hifi_claim": "gene/GENE", "copies": "7"}]
-        assert dict(assay=LR, claim_id="gene/GENE", caveat=CAVEAT) in rows.freshness["caveats"]
+        assert {"assay": LR, "claim_id": "gene/GENE", "caveat": CAVEAT} in rows.freshness["caveats"]
 
 
 def test_newer_short_reads_leave_the_single_assays_to_ask(client, tmp_path):
@@ -258,8 +263,8 @@ def test_a_second_report_of_both_assays_withholds_every_answer(client, tmp_path,
     for name in ("HOME", "PATH", "FAKE_B2_ROOT", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
         monkeypatch.setenv(name, client.environment[name])
     client.config_file.parent.mkdir(parents=True)
-    client.config_file.write_bytes(encode(dict(schema_version="genome-sync-config/v4", donor=client.donor,
-                                               destination=str(client.destination), only="results", exclude="")))
+    client.config_file.write_bytes(encode({"schema_version": "genome-sync-config/v4", "donor": client.donor,
+                                               "destination": str(client.destination), "only": "results", "exclude": ""}))
     client.config_file.chmod(0o600)
     with Reader(client.destination, "combined") as reader:
         assert len(reader.query("FROM answers")) == 2
@@ -347,7 +352,7 @@ def test_start_page_documents_sv_comparison_and_traps(client, tmp_path):
     done = ask(client, "SELECT status, svtype, size_bp, trap FROM sv_comparison", "combined")
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout)["rows"] == [
-        dict(status="both", svtype="INV", size_bp=99_500_000, trap=trap_text)
+        {"status": "both", "svtype": "INV", "size_bp": 99_500_000, "trap": trap_text}
     ]
 
     # Legacy sv_comparison without a trap column still warns on >10 Mb and duplicated sequence without naming `trap`.

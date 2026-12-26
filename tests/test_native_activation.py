@@ -13,9 +13,9 @@ from copy import deepcopy
 from pathlib import Path
 
 import duckdb
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import pytest
 from conftest import SETUP_KEYS, _write_lab_snapshot, make_fake_genome_sync
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_sync_integration import (
     ASSAY,
     _encoded,
@@ -70,18 +70,18 @@ def make_delivery(root, assay=ASSAY, *, paired=False, rule="pilot-3", caveat=Non
             "plan_sha256": plan(1),
             "calls_sha256": sha(b"other"),
         }
-    manifest = dict(
-        schema="genome-engine/v6-delivery/1",
-        contract="m2-pillar1/1",
-        delivery_mode="v6_native",
-        sample_id=SAMPLE,
-        donor_id="tester",
-        assays=list(bindings),
-        primary_assay="SR",
-        assay_bindings=bindings,
-        withdrawals=EMPTY,
-        rule=rule,
-    )
+    manifest = {
+        "schema": "genome-engine/v6-delivery/1",
+        "contract": "m2-pillar1/1",
+        "delivery_mode": "v6_native",
+        "sample_id": SAMPLE,
+        "donor_id": "tester",
+        "assays": list(bindings),
+        "primary_assay": "SR",
+        "assay_bindings": bindings,
+        "withdrawals": EMPTY,
+        "rule": rule,
+    }
     with duckdb.connect(str(root / DB), config={"threads": "1"}) as db:
         db.execute("CREATE TABLE claims AS SELECT 'GENE' AS gene, 'value' AS status, 7 AS val, "
                    "'gene/GENE' AS claim_id, ?::VARCHAR AS caveat", [caveat])
@@ -111,50 +111,50 @@ def signed(objects, manifest):
                 db.execute("COPY claims TO ? (FORMAT PARQUET)", [str(Path(tmp) / "claims.parquet")])
             objects["v6/" + DB] = db_file.read_bytes()
             objects["v6/shards/claims.parquet"] = (Path(tmp) / "claims.parquet").read_bytes()
-    applied = dict(
-        as_of=withdrawals["as_of"],
-        withdrawal_epoch=epoch,
-        entries=[dict(target=k, reason=v) for k, v in sorted(withdrawals["entries"].items())],
-        corrections=[
-            dict(new_target=k, replaced_target=old, validation_note=note)
+    applied = {
+        "as_of": withdrawals["as_of"],
+        "withdrawal_epoch": epoch,
+        "entries": [{"target": k, "reason": v} for k, v in sorted(withdrawals["entries"].items())],
+        "corrections": [
+            {"new_target": k, "replaced_target": old, "validation_note": note}
             for k, values in sorted(withdrawals["corrections"].items())
             for old, note in sorted(values.items())
         ],
-    )
+    }
     journal_hash = sha(encode(applied, wire=True))
-    objects["v6/" + JOURNAL] = encode(dict(journal=applied, journal_sha256=journal_hash), wire=True) + b"\n"
+    objects["v6/" + JOURNAL] = encode({"journal": applied, "journal_sha256": journal_hash}, wire=True) + b"\n"
     files = {k[3:]: sha(v) for k, v in objects.items()}
     files[".reader.lock"] = sha(b"")
-    document = dict(schema="v6/manifest/1", files=files)
+    document = {"schema": "v6/manifest/1", "files": files}
     origin = Path("/compiler/β")
-    record = dict(
-        schema="v6/install/4",
-        install_root_sha256=sha(str(origin).encode()),
-        donor_id=manifest["donor_id"],
-        generation=manifest["generation"],
-        withdrawal_epoch=epoch,
-        as_of=applied["as_of"],
-        journal_relative_path="ledger.json",
-        journal_sha256=journal_hash,
-        applied_ledger=journal_hash,
-        store_digest=sha(b"store"),
-        manifest_sha256=sha(encode(document, wire=True)),
-        answers_sha256=files[DB],
-        k_ref_digest=sha(b"reference"),
-        rule_release_digest=sha(manifest.pop("rule").encode()),
-    )
+    record = {
+        "schema": "v6/install/4",
+        "install_root_sha256": sha(str(origin).encode()),
+        "donor_id": manifest["donor_id"],
+        "generation": manifest["generation"],
+        "withdrawal_epoch": epoch,
+        "as_of": applied["as_of"],
+        "journal_relative_path": "ledger.json",
+        "journal_sha256": journal_hash,
+        "applied_ledger": journal_hash,
+        "store_digest": sha(b"store"),
+        "manifest_sha256": sha(encode(document, wire=True)),
+        "answers_sha256": files[DB],
+        "k_ref_digest": sha(b"reference"),
+        "rule_release_digest": sha(manifest.pop("rule").encode()),
+    }
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
     digest = sha(encode(record, wire=True))
     message = b"genome-engine/v6/ekernel-install/4\x00" + encode(["test", digest], wire=True)
-    proof = dict(key_id="test", sha256=digest, signature_hex=key.sign(message).hex())
-    manifest["e_kernel"] = dict(
-        manifest=document,
-        install=record,
-        proof=proof,
-        install_public_key=key.public_key().public_bytes_raw().hex(),
-        asset_bytes={k[3:]: len(v) for k, v in objects.items() if k != "v6/" + DB},
-    )
-    manifest["answers"] = dict(bytes=len(objects["v6/" + DB]), sha256=files[DB])
+    proof = {"key_id": "test", "sha256": digest, "signature_hex": key.sign(message).hex()}
+    manifest["e_kernel"] = {
+        "manifest": document,
+        "install": record,
+        "proof": proof,
+        "install_public_key": key.public_key().public_bytes_raw().hex(),
+        "asset_bytes": {k[3:]: len(v) for k, v in objects.items() if k != "v6/" + DB},
+    }
+    manifest["answers"] = {"bytes": len(objects["v6/" + DB]), "sha256": files[DB]}
     return objects, manifest
 
 
@@ -758,8 +758,9 @@ def test_interrupted_reservation_retry(active, delivery_bytes, monkeypatch):
 
 
 def test_unchanged_sync_keeps_the_report_on_a_full_disk(fake_genome_sync, delivery_bytes, tmp_path, monkeypatch):
-    from genome_sync import activation
     from test_reader_evidence import report
+
+    from genome_sync import activation
 
     client, root = fake_genome_sync, fake_genome_sync.destination
     package(client, delivery_bytes, 1, extra=report(tmp_path))
@@ -867,7 +868,7 @@ def test_report_names_the_command_that_sees_a_withdrawal(fake_genome_sync, deliv
     sync(client)
     path = root / "results/donor_report.txt"
     current = path.read_bytes()
-    advice = re.search(r"^Run genome-sync (.+) before citing\.$", current.decode(), re.M)
+    advice = re.search(r"^Run genome-sync (.+) before citing\.$", current.decode(), re.MULTILINE)
     assert advice, current.decode()
     assert "Check that Destination names this store." in current.decode()
     assert "Reopen results/donor_report.txt here only after “Sync complete.”" in current.decode()
@@ -1681,7 +1682,7 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
         copy["e_kernel"]["install"] = mutated_install
         digest = sha(encode(mutated_install, wire=True))
         sig = key.sign(domain + encode(["test", digest], wire=True)).hex()
-        copy["e_kernel"]["proof"] = dict(key_id="test", sha256=digest, signature_hex=sig)
+        copy["e_kernel"]["proof"] = {"key_id": "test", "sha256": digest, "signature_hex": sig}
         return encode(copy)
 
     # Old v3 shape (with raw install_root/root) and old signature domain are both refused.

@@ -4,7 +4,16 @@ import csv
 import io
 
 from .native import authentic
-from .storage import COMBINED, Refused, decode, fields, hexdigest, read, require, source_path
+from .storage import (
+    COMBINED,
+    Refused,
+    decode,
+    fields,
+    hexdigest,
+    read,
+    require,
+    source_path,
+)
 
 _REPORT = {"agent_index.json", "donor_report.txt"}
 _SOURCES = {
@@ -62,10 +71,10 @@ def validate_combined(source, pins, manifest):
 def _has_question(path):
     import duckdb
 
-    from .reader import _CONFIG  # The reader imports this file.
+    from .reader import _connect_readonly  # The reader imports this file.
 
     try:
-        with duckdb.connect(str(path), read_only=True, config=dict(_CONFIG, enable_external_access="false")) as db:
+        with _connect_readonly(path) as db:
             return db.execute("SELECT question FROM answers LIMIT 1").fetchone() is not None
     except duckdb.Error:
         return False

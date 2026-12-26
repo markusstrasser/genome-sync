@@ -74,11 +74,21 @@ def test_real_panel_keeps_every_missing_marker_and_counts_both_kinds_of_disagree
     ("UPDATE hifi.record_alleles SET called=false", "insufficient"),
     ("UPDATE hifi.record_alleles SET sample_ft='LowQual'", "insufficient"),
     ("DELETE FROM hifi.callable_spans; DELETE FROM sr.callable_spans", "insufficient"),
-    ("UPDATE hifi.record_alleles SET original_gt='1|0',alt_count=1;"
-     "UPDATE sr.record_alleles SET original_gt='1|0',alt_count=1", "insufficient"),
-    ("DELETE FROM hifi.callable_spans WHERE start0%10!=1;"
-     "DELETE FROM sr.record_alleles WHERE record_ordinal%4=0;"
-     "DELETE FROM hifi.record_alleles WHERE record_ordinal%4=1", "insufficient"),
+    (
+        (
+            "UPDATE hifi.record_alleles SET original_gt='1|0',alt_count=1;"
+            "UPDATE sr.record_alleles SET original_gt='1|0',alt_count=1"
+        ),
+        "insufficient",
+    ),
+    (
+        (
+            "DELETE FROM hifi.callable_spans WHERE start0%10!=1;"
+            "DELETE FROM sr.record_alleles WHERE record_ordinal%4=0;"
+            "DELETE FROM hifi.record_alleles WHERE record_ordinal%4=1"
+        ),
+        "insufficient",
+    ),
     ("DROP TABLE sr.record_alleles", "incomplete"),
 ])
 def test_incompatible_and_underpowered_pairs_never_open(arms, defect, reason):

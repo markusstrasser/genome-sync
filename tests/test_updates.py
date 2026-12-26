@@ -8,14 +8,34 @@ from pathlib import Path
 import duckdb
 import pexpect
 import pytest
+import test_native_activation as _native
+from test_native_activation import (
+    ASSAY,
+    DB,
+    held,
+    make_delivery,
+    package,
+    plan,
+    remote,
+    sync,
+)
+from test_sync_integration import _write_results_withdrawal
 
 from genome_sync.journal import QUERIES
 from genome_sync.reader import QueryRefused, Reader, verify
-from genome_sync.storage import BASE, HISTORY, SELECTOR, Refused, SnapshotStaleWithdrawn, encode, load
-from test_native_activation import (
-    ASSAY, DB, active, delivery_bytes, first_store, held, make_delivery, package, plan, remote, sync,
+from genome_sync.storage import (
+    BASE,
+    HISTORY,
+    SELECTOR,
+    Refused,
+    SnapshotStaleWithdrawn,
+    encode,
+    load,
 )
-from test_sync_integration import _write_results_withdrawal
+
+active = _native.active
+delivery_bytes = _native.delivery_bytes
+first_store = _native.first_store
 
 
 @pytest.fixture
@@ -24,10 +44,13 @@ def configured(active, monkeypatch):
     for key in ("HOME", "PATH", "FAKE_B2_ROOT", "XDG_CONFIG_HOME", "XDG_STATE_HOME"):
         monkeypatch.setenv(key, client.environment[key])
     client.config_file.parent.mkdir(parents=True)
-    client.config_file.write_bytes(encode(dict(
-        schema_version="genome-sync-config/v4", donor=client.donor,
-        destination=str(client.destination), only="results", exclude="",
-    )))
+    client.config_file.write_bytes(encode({
+        "schema_version": "genome-sync-config/v4",
+        "donor": client.donor,
+        "destination": str(client.destination),
+        "only": "results",
+        "exclude": "",
+    }))
     client.config_file.chmod(0o600)
     return client
 
@@ -134,7 +157,7 @@ def test_report_and_guide_state_the_offline_rule_of_the_reader(configured, deliv
     declined.expect("Apply this verified update?.*\\[Y/n\\]")
     declined.sendline("n")
     declined.expect("Report closed. Run genome-sync sync --only results.")
-    assert "No files changed" not in declined.before
+    assert declined.before is not None and "No files changed" not in declined.before
     declined.expect(pexpect.EOF)
     with pytest.raises(SnapshotStaleWithdrawn, match="update not verified"):
         verify(root, ASSAY)
@@ -148,7 +171,13 @@ def test_an_open_update_closes_every_door_until_it_is_settled(configured, delive
     from test_reader_evidence import report
 
     def local(*arguments):
-        return subprocess.run([client.command, "local", *map(str, arguments)], env=client.environment, text=True, capture_output=True)
+        return subprocess.run(
+            [client.command, "local", *map(str, arguments)],
+            check=False,
+            env=client.environment,
+            text=True,
+            capture_output=True,
+        )
 
     client, root, files = configured, configured.destination, report(tmp_path)
     package(client, delivery_bytes, 2, extra=files)
@@ -227,8 +256,14 @@ def test_reader_preserves_remote_withdrawal_after_deletion(configured):
                 reader.query("SELECT 1")
             with pytest.raises(SnapshotStaleWithdrawn, match=notice["withdrawn_at"]):
                 verify(client.destination, ASSAY)
-            run = subprocess.run([client.command, "query", str(client.destination), ASSAY],
-                                 env=client.environment, input="SELECT 1", text=True, capture_output=True)
+            run = subprocess.run(
+                [client.command, "query", str(client.destination), ASSAY],
+                check=False,
+                env=client.environment,
+                input="SELECT 1",
+                text=True,
+                capture_output=True,
+            )
             assert run.returncode and not run.stdout and notice["reason"] in run.stderr
             guide = (client.destination / "START_HERE.md").read_text()
             assert notice["reason"] in guide and "results/donor_report.txt" not in guide
@@ -306,8 +341,14 @@ def test_only_the_step_from_the_last_answer_gets_a_change_list(active, delivery_
 def test_offline_query_cli_with_unknown_check_time(active):
     root = active.destination
     (root / BASE / QUERIES).unlink()
-    run = subprocess.run([active.command, "query", str(root), ASSAY], env=active.environment,
-                         input="SELECT 1 WHERE false", text=True, capture_output=True)
+    run = subprocess.run(
+        [active.command, "query", str(root), ASSAY],
+        check=False,
+        env=active.environment,
+        input="SELECT 1 WHERE false",
+        text=True,
+        capture_output=True,
+    )
     assert run.returncode == 0, run.stderr
     answer = json.loads(run.stdout)
     assert answer["rows"] == [] and answer["freshness"]["checked_at"] is None
@@ -318,7 +359,13 @@ def test_local_verify_gives_the_date_of_the_last_check(active):
     root = active.destination
     checked = load(root / BASE / QUERIES)["checked_at"]
     for date in (checked, "unknown"):
-        run = subprocess.run([active.command, "local", "verify", str(root), ASSAY], env=active.environment, text=True, capture_output=True)
+        run = subprocess.run(
+            [active.command, "local", "verify", str(root), ASSAY],
+            check=False,
+            env=active.environment,
+            text=True,
+            capture_output=True,
+        )
         assert run.returncode == 0 and json.loads(run.stdout)["generation"] == 1
         assert run.stderr == f"offline. Last successful results check {date}. Newer corrections may exist.\n"
         (root / BASE / QUERIES).unlink(missing_ok=True)
@@ -455,8 +502,14 @@ def test_unchanged_validates_shared_inventory(configured, delivery_bytes, tmp_pa
 
 
 def cli_query(client, sql, *, success=True):
-    run = subprocess.run([client.command, "query", str(client.destination), ASSAY],
-                         env=client.environment, input=sql, text=True, capture_output=True)
+    run = subprocess.run(
+        [client.command, "query", str(client.destination), ASSAY],
+        check=False,
+        env=client.environment,
+        input=sql,
+        text=True,
+        capture_output=True,
+    )
     assert (run.returncode == 0) is success, run.stderr
     if success:
         return json.loads(run.stdout)
@@ -523,19 +576,19 @@ def test_damaged_cursor_preserves_new_negative_controls(active):
     assert notice in load(active.destination / HISTORY)["withdrawals"].values()
 
 
-@pytest.mark.parametrize("failure", ["inventory", "manifest"])
+@pytest.mark.parametrize("failure", ["transfer", "manifest"])
 def test_unverified_newest_completion_blocks_intermediate_release(active, delivery_bytes, failure):
     if failure == "manifest":
         failed_transfer(active, delivery_bytes)
-    package(active, delivery_bytes, 3, corrupt=True)
-    if failure == "inventory":
-        sync(active, fail="inner inventory")
-    else:
+        package(active, delivery_bytes, 3, corrupt=True)
         sync(active, fail="could not capture", environment={
             **active.environment, "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "v6/manifest.json",
         })
-    # A later timestamp cannot override a higher signed generation.
-    package(active, delivery_bytes, 2, day=4 if failure == "inventory" else 2)
+    else:
+        # Generation 3 passes full assay/inventory/binding preflight, then fails during transfer.
+        failed_transfer(active, delivery_bytes, generation=3)
+    # A later timestamp cannot override a higher validated signed generation.
+    package(active, delivery_bytes, 2, day=4 if failure == "transfer" else 2)
     sync(active, fail="unverified newer release")
     package(active, delivery_bytes, 3)
     sync(active)
@@ -710,7 +763,7 @@ def test_stalled_listing_after_clock_repeats(active, tmp_path):
         work.mkdir()
         updates.start(store, work)
         (work / "remote.json").write_bytes(encode([
-            dict(fileName=k, contentSha1=v) for k, v in state["controls"].items()
+            {"fileName": k, "contentSha1": v} for k, v in state["controls"].items()
         ]))
     updates.begin(store, fast)
     with store.visibility(True):

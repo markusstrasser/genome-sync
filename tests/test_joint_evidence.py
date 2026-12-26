@@ -18,7 +18,7 @@ def claim(db, arm, key, kind, payload, *, reason=None, inputs=(), blockers=(), w
 
 def scope(db, arm, parts, counts, *, gene="A", assay=None, **kwargs):
     key = f"scope_coverage/{gene}|cds_splice|{arm.upper()}"
-    payload = dict(assay=assay or arm.upper(), intervals=parts, counts=counts)
+    payload = {"assay": assay or arm.upper(), "intervals": parts, "counts": counts}
     claim(db, arm, key, "scope_coverage", payload, **kwargs)
     return key
 
@@ -48,7 +48,7 @@ def test_joint_coverage_preserves_independent_screen_limits_and_sources(pair):
     sr = scope(pair, "sr", [["chr1", 0, 3, "callable"], ["chr1", 3, 5, "uncovered"]], [5, 3, 0, 2])
     hf = scope(pair, "hifi", [["chr1", 0, 1, "blind"], ["chr1", 1, 5, "callable"]], [5, 4, 1, 0])
     claim(pair, "sr", "scope_coverage/A|cds_splice|ANY", "scope_coverage",
-          dict(assay="SR", intervals=[["chr1", 0, 5, "blind"]], counts=[5, 0, 5, 0]))
+          {"assay": "SR", "intervals": [["chr1", 0, 5, "blind"]], "counts": [5, 0, 5, 0]})
     screen = "acmg/sf.all_plp/A"
     call = "site_call/chr1:2:T:C"
     missing = "annotation_missing/chr1:3:T:C"

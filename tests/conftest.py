@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-
 SETUP_KEYS = {
     "B2_APPLICATION_KEY_ID": "setup-key-id",
     "B2_APPLICATION_KEY": "setup-application-key",
