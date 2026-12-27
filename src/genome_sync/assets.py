@@ -21,6 +21,7 @@ _SOURCES = {
     "donor.duckdb",
     "qualification_research.json",
     "stage6.json",
+    "survey_ranker_profile.json",
     "unsealed/manifest.json",
 }
 

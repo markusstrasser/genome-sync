@@ -350,3 +350,43 @@ def test_sources_require_exact_copy_inventory(tmp_path):
         changed = {**pins, "sources.tsv": (len(table), sha(table))}
         with pytest.raises(Refused, match=message):
             validate_assets(tmp_path, changed, {})
+
+
+def test_survey_ranker_profile_accepted_and_pinned(fake_genome_sync, tmp_path):
+    client = fake_genome_sync
+    fixture = make_delivery(tmp_path / "kernel")
+    base_files = report(tmp_path)
+    profile = b'{"schema": "genome-engine/survey-ranker-profile/1", "terms": []}\n'
+    file_map = {entry["path"]: data for entry, data in base_files}
+    index_obj = __import__("json").loads(file_map["agent_index.json"])
+    index_obj["files"]["survey_ranker_profile.json"] = sha(profile)
+    file_map["survey_ranker_profile.json"] = profile
+    file_map["agent_index.json"] = encode(index_obj)
+    file_map["donor_report.txt"] = (
+        f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(file_map['agent_index.json'])}\n".encode()
+    )
+    extra = [_plain(name, data) for name, data in file_map.items()]
+    package(client, fixture, 1, extra=extra)
+    sync(client)
+    root = client.destination
+    bundle = root / _manifest(client)["active_results"][ASSAY]["local_path"]
+    assert (bundle / "survey_ranker_profile.json").read_bytes() == profile
+    assert verify(root, ASSAY)["generation"] == 1
+
+    # Tampered digest fails validation.
+    bad_map = dict(file_map)
+    bad_map["survey_ranker_profile.json"] = b'{"tampered": true}\n'
+    package(client, fixture, 2, extra=[_plain(name, data) for name, data in bad_map.items()])
+    sync(client, fail="report file mismatch")
+
+    # Unlisted non-inventory file still fails validation.
+    unlisted = dict(file_map)
+    unlisted_idx = __import__("json").loads(file_map["agent_index.json"])
+    unlisted_idx["files"]["unexpected.json"] = sha(b"{}")
+    unlisted["unexpected.json"] = b"{}"
+    unlisted["agent_index.json"] = encode(unlisted_idx)
+    unlisted["donor_report.txt"] = (
+        f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(unlisted['agent_index.json'])}\n".encode()
+    )
+    package(client, fixture, 3, extra=[_plain(name, data) for name, data in unlisted.items()])
+    sync(client, fail="invalid evidence inventory")
