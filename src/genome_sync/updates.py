@@ -248,6 +248,12 @@ def refresh(store, assays):
     )
     if result.returncode == 79:
         return "offline"
+    if result.returncode == 81:
+        return "unlock_credential_store"
+    if result.returncode == 82:
+        return "access_denied_contact_operator"
+    if result.returncode == 83:
+        return "access_check_failed_retry"
     if result.returncode == 80:
         return "hosted_copy_unavailable"
     if result.returncode:

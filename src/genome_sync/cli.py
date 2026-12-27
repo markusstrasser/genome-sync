@@ -1,12 +1,4 @@
-"""Console entry point for the bundled genome-sync Bash client.
-
-Donors run this once every few months and never upgrade anything by hand, so the
-client refreshes itself from the published source before each sync and before any
-step on the data. The refresh is deliberately best-effort: uv resolves the tracked
-branch on every call, but the already-installed client runs with no resolution at
-all, so an unreachable GitHub costs the donor a newer client — never the ability
-to synchronize data that lives in B2.
-"""
+"""The macOS package is self-contained. Source installs follow the released ref."""
 
 from __future__ import annotations
 
@@ -214,6 +206,17 @@ def _query(arguments: list[str]) -> NoReturn:
 def main() -> NoReturn:
     """Refresh the client, then replace this process with Bash running it."""
 
+    if sys.argv[1:2] == ["invite"]:
+        from .invites import operator
+
+        operator(sys.argv[2:])
+        raise SystemExit(0)
+    if sys.argv[1:2] == ["--version"]:
+        version = metadata.version("genome-sync")
+        revision = Path(__file__).with_name("revision")
+        print("genome-sync", version, revision.read_text().strip() if revision.is_file() else "source installation")
+        print("Releases https://github.com/markusstrasser/genome-sync/releases")
+        raise SystemExit(0)
     if sys.argv[1:2] == ["local"]:
         _local(sys.argv[2:])
     if sys.argv[1:2] == ["query"]:
@@ -225,7 +228,9 @@ def main() -> NoReturn:
 
     # `--help` stays instant, and the refresh cannot mask a usage error.
     arguments = sys.argv[1:]
-    if not any(argument in {"-h", "--help", "-n", "--dry-run"} for argument in arguments):
+    # Signed installations never replace their code with a floating git checkout.
+    packaged = Path(__file__).with_name("activation-host").is_file()
+    if not packaged and not os.environ.get("GENOME_SYNC_ACTIVATION_HOST") and not any(argument in {"-h", "--help", "-n", "--dry-run", "activate", "resume-results"} for argument in arguments):
         _refresh_from_source()
 
     # Resolved after the refresh so the exec picks up replaced bytes. A refresh

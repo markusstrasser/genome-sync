@@ -60,12 +60,8 @@ def reuse_bundles(root, work):
                     digest,
                     sha1=None if remote == "unverified" else remote,
                 )
-            except (FileNotFoundError, Corrupt):
-                # Fall back to authenticated transport on failed local verification.
-                remaining.append(
-                    "new\t" + line.split("\t", 1)[1].rsplit("\t", 1)[0] + "\t"
-                )
-                continue
+            except (FileNotFoundError, Corrupt) as error:
+                raise Corrupt("Local copy changed. Run genome-sync again for a new estimate.") from error
             proof = (
                 "activated_plan_logical_sha256_verified"
                 if codec == "zstd"

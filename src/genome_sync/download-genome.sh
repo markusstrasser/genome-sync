@@ -23,8 +23,13 @@ usage() {
 Explicitly synchronize your genome data.
 
 USAGE:
-  B2_APPLICATION_KEY_ID=<keyID> B2_APPLICATION_KEY=<appKey> \
-    genome-sync setup [options] <donor>
+  genome-sync             first download or update
+  genome-sync activate    enter a fresh one-time code (interactive only)
+  genome-sync --version
+
+  First run: paste your code into the hidden prompt. All available data
+  is selected. Choose a fresh private folder and review sizes before download.
+  Never put the code in a command, email reply, chat or support log.
 
   genome-sync [sync] [options]
   genome-sync status
@@ -72,7 +77,8 @@ donor-root-export-manifest/v5. Use genome_sync.reader.Reader for live answers.
 The journal records withdrawals and generation floors before activation.
 
 SETUP AND UPDATES:
-  setup asks for results, lab, or both (default: results), validates the scoped
+  Operator setup with environment credentials: genome-sync setup [options] <donor>
+  setup asks for results, lab, or both (default: both), validates the scoped
   B2 key, stores it in the operating system's secure credential service, and
   remembers the selection, donor, and destination. Later interactive runs show
   the saved choice and allow a one-run section override; a one-off run asks the
@@ -93,8 +99,18 @@ SETUP AND UPDATES:
 EOF
 }
 
+ENROLL=""
+if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ] && [ -t 2 ]; then ENROLL=auto; fi
 COMMAND=""
 case "${1:-}" in
+  activate)
+    if [ "$#" -ne 1 ]; then echo "Run genome-sync activate without arguments. Paste the code only at the hidden prompt." >&2; exit 1; fi
+    ENROLL=replace; shift ;;
+  resume-results)
+    # Replan the same destination after the interactive results-only choice.
+    [ "$#" -eq 2 ] || exit 1
+    ENROLL=resume
+    set -- --only results --dest "$2" ;;
   setup|sync|status|destination) COMMAND="$1"; shift ;;
 esac
 DEST=""; DEST_EXPLICIT=0; ONLY=""; EXCLUDE=""; FILTER_EXPLICIT=0
@@ -146,11 +162,18 @@ if [ "$JOBS" -lt 1 ] || [ "$JOBS" -gt 16 ]; then
   exit 1
 fi
 
-if [ "$COMMAND" != "destination" ] && ! command -v uvx >/dev/null 2>&1; then
+CLIENT_SRC="$(cd "$(dirname "$0")/.." && pwd -P)" || exit 1
+HELPERS="$CLIENT_SRC/genome_sync"
+PACKAGED=0
+if [ -f "$HELPERS/activation-host" ]; then
+  PACKAGED=1
+  B2_RUN=("${GENOME_SYNC_PYTHON%/*}/b2")
+fi
+if [ "$PACKAGED" -eq 0 ] && [ "$COMMAND" != "destination" ] && ! command -v uvx >/dev/null 2>&1; then
   echo "error: uvx is required; install uv from https://docs.astral.sh/uv/" >&2
   unreachable
 fi
-if [ "$COMMAND" != "one-off" ] && [ "$COMMAND" != "destination" ] \
+if [ "$PACKAGED" -eq 0 ] && [ "$COMMAND" != "one-off" ] && [ "$COMMAND" != "destination" ] \
   && ! command -v uv >/dev/null 2>&1; then
   echo "error: uv is required for secure credential storage; reinstall uv from https://docs.astral.sh/uv/" >&2
   unreachable
@@ -278,79 +301,11 @@ PYEOF
 }
 
 credential_store() {
-  local operation="$1"
-  local donor="$2"
-  uv run --no-project --with "keyring==${KEYRING_VERSION}" python3 -c '
-import json
-import os
-import sys
-
-import keyring
-from keyring.errors import KeyringError, PasswordDeleteError
-
-operation, service, donor = sys.argv[1:]
-backend = keyring.get_keyring()
-
-def secure(candidate):
-    module = type(candidate).__module__
-    if module in {
-        "keyring.backends.macOS",
-        "keyring.backends.Windows",
-        "keyring.backends.SecretService",
-        "keyring.backends.kwallet",
-    }:
-        return True
-    children = getattr(candidate, "backends", ())
-    return bool(children) and all(secure(child) for child in children)
-
-backend_name = f"{type(backend).__module__}.{type(backend).__qualname__}"
-if not secure(backend):
-    raise SystemExit(
-        "no supported secure OS credential store is available "
-        f"(detected {backend_name}); unlock/install Keychain, Credential Locker, "
-        "Secret Service, or KWallet, then rerun setup"
-    )
-
-try:
-    if operation == "set":
-        key_id = os.environ.get("GENOME_SYNC_KEY_ID", "")
-        application_key = os.environ.get("GENOME_SYNC_APPLICATION_KEY", "")
-        if not key_id or not application_key:
-            raise SystemExit("missing credentials for secure storage")
-        keyring.set_password(
-            service,
-            donor,
-            json.dumps(
-                {"key_id": key_id, "application_key": application_key},
-                sort_keys=True,
-                separators=(",", ":"),
-            ),
-        )
-    elif operation == "get":
-        encoded = keyring.get_password(service, donor)
-        if encoded is None:
-            raise SystemExit(f"no stored credential for {donor}; rerun `genome-sync setup {donor}`")
-        payload = json.loads(encoded)
-        key_id = payload.get("key_id")
-        application_key = payload.get("application_key")
-        if not isinstance(key_id, str) or not key_id or not isinstance(application_key, str) or not application_key:
-            raise SystemExit("stored genome-sync credential is malformed")
-        print(key_id)
-        print(application_key, end="")
-    elif operation == "status":
-        present = keyring.get_password(service, donor) is not None
-        print(f"credential_backend={backend_name}")
-        print(f"credential_present={str(present).lower()}")
-    elif operation == "delete":
-        try:
-            keyring.delete_password(service, donor)
-        except PasswordDeleteError:
-            pass
-    else:
-        raise SystemExit(f"unsupported credential operation: {operation}")
-except (KeyringError, ValueError, TypeError) as error:
-    raise SystemExit(f"OS credential store failed: {error}") from error
-' "$operation" "$KEYRING_SERVICE" "$donor"
+  if [ "$PACKAGED" -eq 1 ]; then
+    "${PY[@]}" -I "$HELPERS/credentials.py" "$1" "$KEYRING_SERVICE" "$2"
+  else
+    uv run --no-project --with "keyring==${KEYRING_VERSION}" python3 "$HELPERS/credentials.py" "$1" "$KEYRING_SERVICE" "$2"
+  fi
 }
 
 config_field() {
@@ -362,6 +317,33 @@ configured_destination=""
 configured_only=""
 configured_exclude=""
 SETUP_REPEATED=0
+if [ "$ENROLL" = auto ] && { [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; }; then
+  ENROLL=""
+fi
+if [ -n "$ENROLL" ]; then
+  if [ -n "$KEY_ID$APP_KEY$DONOR" ] || [ -n "${GENOME_SYNC_QUERY_ROOT:-}" ] ||
+     [ "$ASSUME_YES$DRYRUN$PRUNE$JOBS_EXPLICIT" != "0000" ] ||
+     { [ "$ENROLL" = replace ] && [ "$DEST_EXPLICIT$FILTER_EXPLICIT" != 00 ]; } ||
+     [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ]; then
+    echo "Activation requires a private interactive terminal, no arguments and no environment credentials." >&2
+    exit 1
+  fi
+  expected=""
+  if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+    config_payload="$(config_read)" || exit 1
+    expected="$(config_field 1)"
+    [ -n "$expected" ] || exit 1
+  fi
+  echo "Genome Sync · Keep your activation code private. Press Ctrl-C to cancel." >&2
+  credential_payload="$("${PY[@]}" -I -m genome_sync.enrollment "$ENROLL" "$CONFIG_ROOT" "$expected")" || exit 1
+  DONOR="${credential_payload%%$'\n'*}"
+  credential_payload="${credential_payload#*$'\n'}"
+  KEY_ID="${credential_payload%%$'\n'*}"
+  APP_KEY="${credential_payload#*$'\n'}"
+  unset credential_payload
+  COMMAND=setup
+  echo "Access confirmed. Your local files are sensitive. Choose a private folder." >&2
+fi
 case "$COMMAND" in
   setup)
     if [ -z "$DONOR" ] || [ -z "$KEY_ID" ] || [ -z "$APP_KEY" ]; then
@@ -419,7 +401,10 @@ case "$COMMAND" in
       [ "$DEST" = "$GENOME_SYNC_QUERY_ROOT" ] || unreachable
       [ "$DONOR" = "${GENOME_SYNC_QUERY_DONOR:-}" ] || exit 1
     fi
-    credential_payload="$(credential_store get "$DONOR")" || unreachable
+    credential_payload="$(credential_store get "$DONOR")" || {
+      echo "Unlock your credential store or contact the operator for a new invitation." >&2
+      exit 81
+    }
     KEY_ID="${credential_payload%%$'\n'*}"
     APP_KEY="${credential_payload#*$'\n'}"
     unset credential_payload
@@ -498,7 +483,7 @@ else
 fi
 hr() { printf "%s────────────────────────────────────────────────────────%s\n" "$D" "$X"; }
 say() { printf "%b\n" "$*"; }
-human() { awk "BEGIN{ bytes=$1; if(bytes>=1073741824) printf \"%.1f GB\", bytes/1073741824; else if(bytes>=1048576) printf \"%.1f MB\", bytes/1048576; else printf \"%.0f KB\", bytes/1024 }"; }
+human() { awk -v bytes="$1" 'BEGIN{ if(bytes>=1000000000) printf "%.2f GB", bytes/1000000000; else if(bytes>=1000000) printf "%.2f MB", bytes/1000000; else if(bytes>=1000) printf "%.0f KB", bytes/1000; else printf "%.0f B", bytes }'; }
 selection_label() {
   if [ -n "$ONLY" ]; then
     printf '%s only' "$ONLY"
@@ -625,7 +610,7 @@ downloads_folder() {
   printf '%s\n' "$home"
 }
 
-CLIENT_SRC="$(cd "$(dirname "$0")/.." && pwd -P)" || exit 1
+
 # Shell transfers use this no-follow dirfd guard. The root is
 # lexical (never realpath-resolved through a symlink), and every existing path
 # component must be a real directory or regular file as appropriate.
@@ -952,9 +937,9 @@ print(value if isinstance(value, str) else "")
 PYEOF
 }
 
-say "\n${B}${BL}  Your genome data — ${DONOR}${X}"
+say "\n${B}${BL}  Your genome data${X}"
 hr
-if { [ "$COMMAND" = "sync" ] || [ "$COMMAND" = "one-off" ]; } && [ "$FILTER_EXPLICIT" -eq 0 ] \
+if { { [ "$COMMAND" = "sync" ] && [ -n "$ONLY$EXCLUDE" ]; } || [ "$COMMAND" = "one-off" ]; } && [ "$FILTER_EXPLICIT" -eq 0 ] \
   && [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
   # A one-off run has no saved configuration, so "results and lab" would be a
   # fallback presented as a decision. Ask, defaulting to the same both.
@@ -977,13 +962,13 @@ if { [ "$COMMAND" = "sync" ] || [ "$COMMAND" = "one-off" ]; } && [ "$FILTER_EXPL
 fi
 if [ "$COMMAND" = "setup" ] && [ "$FILTER_EXPLICIT" -eq 0 ]; then
   if [ "$SETUP_REPEATED" -eq 0 ]; then
-    ONLY="results"
+    ONLY=""
     EXCLUDE=""
-    saved_selection="results"
+    saved_selection="both"
   else
     saved_selection="$(selection_label)"
   fi
-  if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+  if [ -z "$ENROLL" ] && [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     while :; do
       printf "%b" "  Sync results, lab, or both? ${D}[${saved_selection}]${X} "
       read -r selected_section || selected_section=""
@@ -1002,7 +987,8 @@ if [ "$DEST_EXPLICIT" -eq 0 ]; then
     if [ "$SETUP_REPEATED" -eq 1 ]; then
       suggested_destination="$configured_destination"
     else
-      suggested_destination="$(downloads_folder)/${DONOR}-genome"
+      if [ -n "$ENROLL" ]; then suggested_destination="$(downloads_folder)/Genome"
+      else suggested_destination="$(downloads_folder)/${DONOR}-genome"; fi
     fi
     DEST="$suggested_destination"
     if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
@@ -1041,7 +1027,8 @@ if [ "$COMMAND" = "destination" ]; then
 fi
 say "  ${B}Selection:${X}   $(selection_label)"
 say "  ${B}Destination:${X} ${DEST_ABS}"
-say "  ${B}Source:${X}      b2://${BUCKET}/${DONOR}/"
+SPACE_ROOT="$DEST_ABS"
+while [ ! -d "$SPACE_ROOT" ] && [ "$SPACE_ROOT" != "/" ]; do SPACE_ROOT="$(dirname "$SPACE_ROOT")"; done
 say "  ${D}Safety: files must belong to a completed snapshot and match its manifest hashes.${X}"
 # Dry runs use private scratch even when the requested folder does not exist.
 DRY_ROOT=""
@@ -1057,7 +1044,12 @@ if [ -n "$existing_donor" ] && [ "$existing_donor" != "$DONOR" ]; then
   say "\n${R}  Refusing to sync.${X} ${B}${DEST_ABS}${X} belongs to ${B}${existing_donor}${X}, not ${DONOR}."
   exit 1
 fi
-if [ -z "$existing_donor" ]; then
+if [ -n "$ENROLL" ] && [ "$SETUP_REPEATED" -eq 0 ] && [ ! -f "$DEST_ABS/.genome-state/withdrawals.journal.jsonl" ] && { [ -n "$existing_donor" ] ||
+    [ -n "$(find "$DEST_ABS" -mindepth 1 -maxdepth 1 ! -name '.genome-state' ! -name '.DS_Store' -print -quit)" ]; }; then
+  echo "Choose a fresh empty folder. Your previous download is unchanged." >&2
+  exit 1
+fi
+if [ -z "$existing_donor" ] && [ -z "$ENROLL" ]; then
   if [ -n "$(find "$DEST_ABS" -type f ! -name '.*' -print -quit 2>/dev/null)" ]; then
     say "  ${Y}${DEST_ABS} has files but no valid genome manifest.${X}"
     confirm "  Sync into it anyway?" || exit 1
@@ -1205,9 +1197,14 @@ log_event "start donor=${DONOR} selection=$(selection_label) destination=${DEST_
 export PYTHONWARNINGS=ignore
 export B2_ACCOUNT_INFO="$CONTROL_DIR/b2-account-info"
 B2_APPLICATION_KEY_ID="$KEY_ID" B2_APPLICATION_KEY="$APP_KEY" \
-  "${B2_RUN[@]}" account authorize >/dev/null \
-  || { say "\n${R}  Authorization failed.${X}"; unreachable; }
-say "  ${D}Connected with verified B2 client ${B2_VERSION}.${X}"
+  "${B2_RUN[@]}" account authorize >/dev/null 2>"$CONTROL_DIR/auth.error" || {
+    if grep -Eqi 'unauthorized|bad_auth_token|invalid.application.key|invalid_auth_token|no listBuckets|invalid_auth|401|403' "$CONTROL_DIR/auth.error"; then
+      say "\n${R}  Access denied. Contact the operator for a new invitation.${X}"
+      exit 82
+    fi
+    say "\n${R}  Unable to confirm access. Check your connection and retry.${X}"
+    exit 83
+  }
 if [ "$DRYRUN" -eq 0 ] && [ "$ONLY" != "lab" ] && [ "$EXCLUDE" != "results" ]; then
   transaction start || exit 1
 fi
@@ -1340,11 +1337,12 @@ def read_regular(source, *, label):
 def capture_control(remote, *, label):
     name = hashlib.sha256(remote.key.encode()).hexdigest()
     destination = control_dir / f"activation-{name}.json"
+    bundled = Path(client_src) / "genome_sync" / "activation-host"
+    tool = [str(Path(sys.executable).with_name("b2"))] if bundled.is_file() else [
+        "uvx", "--from", f"b2=={b2_version}", "b2",
+    ]
     command = [
-        "uvx",
-        "--from",
-        f"b2=={b2_version}",
-        "b2",
+        *tool,
         "file",
         "download",
         f"b2://{bucket}/{remote.key}",
@@ -2089,7 +2087,7 @@ fi
 new=0; changed=0; unchanged=0; reused=0; total_xfer=0; local_reuse_bytes=0
 # Disk need: bytes that end up installed, plus the stored zstd temps that can sit
 # beside their decoded output (at most JOBS of them in flight at once).
-install_bytes=0; encoded_downloads=0; max_encoded_stored=0
+verified_local=0; install_bytes=0; encoded_downloads=0; max_encoded_stored=0
 scan_index=0; scan_count=$(wc -l < "$VERIFIED" | tr -d ' ')
 # TODO columns: state, remote SHA-1, stored bytes, stored SHA-256, B2 key, local
 # path, encoding, local bytes, local SHA-256, reuse source. The reuse source stays
@@ -2110,6 +2108,10 @@ while IFS=$'\t' read -r remote_sha1 size expected_sha256 key relative encoding l
     new=$((new + 1))
     reuse_source="$(awk -F '\t' -v wanted_size="$local_size" -v wanted_sha256="$local_sha256" '$1 == wanted_size && $3 == wanted_sha256 {print $4; exit}' "$LOCAL_INDEX")"
     if [ -n "$reuse_source" ]; then
+      reuse_check="$(fs_guard hash "$reuse_source" 2>/dev/null)" || reuse_check=""
+      [ "${reuse_check##*$'\t'}" = "$local_sha256" ] || reuse_source=""
+    fi
+    if [ -n "$reuse_source" ]; then
       reused=$((reused + 1)); local_reuse_bytes=$((local_reuse_bytes + local_size))
       append "$TODO" 'reused-local\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$remote_sha1" "$size" "$expected_sha256" "$key" "$relative" "$encoding" "$logical_size" "$logical_sha256" "$reuse_source"
     else
@@ -2128,7 +2130,7 @@ while IFS=$'\t' read -r remote_sha1 size expected_sha256 key relative encoding l
 $observed
 EOF
     if [ "$observed_size" = "$local_size" ] && [ "$observed_sha256" = "$local_sha256" ]; then
-      unchanged=$((unchanged + 1))
+      unchanged=$((unchanged + 1)); verified_local=$((verified_local + local_size))
       if [ "$encoding" = "zstd" ]; then
         # The local file is the decoded form: no B2 object ever held these exact
         # bytes, so there is no remote SHA-1 to record for them.
@@ -2185,6 +2187,37 @@ if [ "$prune_n" -gt 0 ]; then
 fi
 
 say "  ${B}Changes:${X} ${G}${new} new${X} · ${BL}${changed} updated${X} · ${D}${unchanged} unchanged${X}$( [ "$reused" -gt 0 ] && printf " · ${G}%s reused locally%s" "$reused" "$X" )${absent_summary}"
+# Installed bytes are what the tree keeps (decoded size for zstd rows); each
+# in-flight zstd transport temp coexists with its decoded output until install.
+transport_peak_bytes=$(awk -F '\t' '$1!="reused-local" && $7=="zstd" { print $3 }' "$TODO" |
+  sort -rn | awk -v jobs="$JOBS" 'NR<=jobs {s+=$1} END {printf "%.0f",s}')
+# Binding needs a separate logical copy. Default retention may also copy
+# retired bytes before publication to avoid moving a leased bundle.
+extra_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {old[$4]=1; next} !($5 in old) && $5 ~ /^results\/[^\/]+\/[^\/]+\/v6\// {s += $7} END {printf "%.0f", s}' "$LOCAL_INDEX" "$VERIFIED")
+if [ "$PRUNE" -eq 0 ]; then
+  retired_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {retire[$1]=1; next} $4 !~ /^_retained\// && ($4 in retire) {s += $1} END {printf "%.0f", s}' "$PRUNES" "$LOCAL_INDEX")
+  extra_bytes=$((extra_bytes + retired_bytes))
+fi
+NEED_KB=$(awk "BEGIN{printf \"%.0f\", (${install_bytes}+${local_reuse_bytes}+${transport_peak_bytes}+${extra_bytes})/1024*1.1}")
+FREE_KB=$(df -Pk "$SPACE_ROOT" | awk 'NR==2{print $4}')
+lab_bytes=$(awk -F '\t' '$1!="reused-local" && $6 ~ /^labs\// {s+=$3} END {printf "%.0f",s}' "$TODO")
+if [ "$ONLY" != lab ] && [ "$EXCLUDE" != results ]; then
+  say "  Report, evidence and sources: $(human "$((total_xfer - lab_bytes))") to download"
+fi
+if [ "$ONLY" != results ] && [ "$EXCLUDE" != lab ]; then
+  assays=$(awk -F '\t' 'split($5,a,"/")==3 && a[1]=="labs" && a[3]=="lab_manifest.json" {
+    printf "%s%s", sep, a[2]; sep=", "
+  }' "$VERIFIED") || exit 1
+  if [ -n "$assays" ]; then
+    say "  Original reads ($assays): $(human "$lab_bytes") to download"
+  else
+    say "  Original reads: unavailable. No lab files listed."
+  fi
+else
+  say "  Original reads: skipped"
+fi
+say "  Already verified here: $(human "$((verified_local + local_reuse_bytes))")"
+say "  Estimated additional space: $(human "$((NEED_KB * 1024))") · Available: $(human "$((FREE_KB * 1024))")"
 say "  ${B}Transfer:${X} $(human "$total_xfer") ${B}→${X} ${DEST_ABS}"
 log_event "preview new=${new} updated=${changed} unchanged=${unchanged} reused=${reused} absent_remotely=${prune_n} prune=${PRUNE} transfer_bytes=${total_xfer} zstd_transport_files=${encoded_downloads}"
 if [ "$DRYRUN" -eq 1 ]; then
@@ -2226,10 +2259,35 @@ fi
 confirmation_required=0
 if [ -s "$TODO" ] || [ "$move_n" -gt 0 ] || { [ "$PRUNE" -eq 1 ] && [ "$prune_n" -gt 0 ]; }; then
   confirmation_required=1
-elif { [ "$COMMAND" = "setup" ] || [ "$COMMAND" = "sync" ]; } \
+elif { [ "$COMMAND" = "setup" ] || { [ "$COMMAND" = "sync" ] && [ -n "$ONLY$EXCLUDE" ]; }; } \
   && [ "$ASSUME_YES" -eq 0 ] && [ "$FILTER_EXPLICIT" -eq 0 ] \
   && [ -t 0 ] && [ -t 1 ]; then
   confirmation_required=1
+fi
+if [ -n "$ENROLL" ] && [ "$SETUP_REPEATED" -eq 0 ] && [ -z "$ONLY$EXCLUDE" ] && [ -n "${assays:-}" ]; then
+  if [ "${FREE_KB:-0}" -lt "$NEED_KB" ]; then
+    echo "  Not enough free disk space. Restart to choose another folder."
+    printf "  [R] Results only  [Enter] Cancel  "
+    read -r answer || answer=""
+    [ "$answer" = r ] || [ "$answer" = R ] || exit 1
+  else
+    printf "  [Enter] Download everything  [R] Results only  [N] Cancel  "
+    read -r answer || answer=n
+  fi
+  case "$answer" in
+    r|R)
+      trap - EXIT
+      cleanup
+      exec 7>&-
+      exec "$BASH" "$0" resume-results "$DEST_ABS" ;;
+    ""|y|Y) confirmation_required=0 ;;
+    *) say "  Cancelled. Access saved. Run genome-sync to resume."; exit 0 ;;
+  esac
+fi
+if [ "${FREE_KB:-0}" -lt "$NEED_KB" ]; then
+  less=""; [ "$transport_peak_bytes" -gt "$max_encoded_stored" ] && less=" With --jobs 1 it needs less."
+  say "\n${R}  Not enough free disk space. This sync needs $(human "$((NEED_KB * 1024))") and $(human "$((FREE_KB * 1024))") is free.${less}${X}"
+  exit 1
 fi
 if [ "$confirmation_required" -eq 1 ] && ! confirm "  Apply this verified update?"; then
   report_closed || say "\n  No files changed."
@@ -2237,21 +2295,9 @@ if [ "$confirmation_required" -eq 1 ] && ! confirm "  Apply this verified update
   exit 0
 fi
 
-# Installed bytes are what the tree keeps (decoded size for zstd rows); each
-# in-flight zstd transport temp coexists with its decoded output until install.
-transport_peak_bytes=$((max_encoded_stored * JOBS))
-# Binding needs a separate logical copy. Default retention may also copy
-# retired bytes before publication to avoid moving a leased bundle.
-extra_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {old[$4]=1; next} !($5 in old) && $5 ~ /^results\/[^\/]+\/[^\/]+\/v6\// {s += $7} END {printf "%.0f", s}' "$LOCAL_INDEX" "$VERIFIED")
-if [ "$PRUNE" -eq 0 ]; then
-  retired_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {retire[$1]=1; next} $4 !~ /^_retained\// && ($4 in retire) {s += $1} END {printf "%.0f", s}' "$PRUNES" "$LOCAL_INDEX")
-  extra_bytes=$((extra_bytes + retired_bytes))
-fi
-NEED_KB=$(awk "BEGIN{printf \"%.0f\", (${install_bytes}+${local_reuse_bytes}+${transport_peak_bytes}+${extra_bytes})/1024*1.1}")
-FREE_KB=$(df -Pk "$DEST_ABS" | awk 'NR==2{print $4}')
-if [ "${FREE_KB:-0}" -lt "${NEED_KB:-0}" ]; then
-  less=""; [ "$JOBS" -gt 1 ] && [ "$max_encoded_stored" -gt 0 ] && less=" With --jobs 1 it needs less."
-  say "\n${R}  Not enough free disk space. This sync needs $(human "$((NEED_KB * 1024))") and $(human "$((FREE_KB * 1024))") is free.${less}${X}"
+FREE_KB=$(df -Pk "$SPACE_ROOT" | awk 'NR==2{print $4}')
+if [ "${FREE_KB:-0}" -lt "$NEED_KB" ]; then
+  say "  Not enough free disk space. Run genome-sync again to refresh the estimate."
   exit 1
 fi
 
@@ -2417,16 +2463,16 @@ EOF
           fi
           if [ "$reuse_matches" -eq 0 ]; then
             progress_newline
-            say "  ${Y}Local reuse candidate changed; downloading ${relative}.${X}"
-            observed=""
+            say "  ${Y}A local copy changed. Run genome-sync again for a new estimate.${X}"
+            exit 1
           else
             item_reused=1
             [ ! -t 1 ] && say "    ${D}reused verified local content from ${reuse_source}${X}"
           fi
         else
           progress_newline
-          say "  ${Y}Local reuse candidate became unavailable; downloading ${relative}.${X}"
-          observed=""
+          say "  ${Y}A local copy is unavailable. Run genome-sync again for a new estimate.${X}"
+          exit 1
         fi
       fi
       if [ -z "$observed" ]; then
@@ -2962,6 +3008,10 @@ if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ "$COMMAND" = "setup" ] || [ "$COM
     say "${Y}  Data synchronized, but the saved configuration could not be updated.${X}"
     exit 1
   fi
+  if [ -n "$ENROLL" ]; then
+    "${PY[@]}" -I -m genome_sync.enrollment finish "$CONFIG_ROOT" "$KEY_ID" >/dev/null ||
+      say "  Access saved. Could not remove the temporary setup entry."
+  fi
   if [ "$COMMAND" = "setup" ]; then
     say "  ${G}securely configured future syncs for ${DEST_ABS}${X}"
   fi
@@ -2971,7 +3021,9 @@ unset KEY_ID APP_KEY B2_APPLICATION_KEY_ID B2_APPLICATION_KEY
 log_event "finish status=success manifest=${DEST_ABS}/${MANIFEST}"
 persist_log || { say "${Y}  Sync succeeded, but the local log could not be saved.${X}"; }
 say "\n${G}${B}  ✓ Sync complete.${X}"
-say "  ${B}Data:${X}     ${DEST_ABS}"
-say "  ${B}Manifest:${X} ${DEST_ABS}/${MANIFEST}"
-say "  ${B}Log:${X}      ${LOG_FILE}"
-say "  ${D}Source files were accepted only after their B2 activation records and manifest hashes matched.${X}\n"
+say "  ${B}Folder:${X}   ${DEST_ABS}"
+if [ "$ONLY" = lab ] || [ "$EXCLUDE" = results ]; then
+  say "  Only original reads checked. Run genome-sync sync --only results to check for corrections."
+elif [ -t 1 ] && [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ]; then
+  "${PY[@]}" -I -m genome_sync.summary "$DEST_ABS" "$DONOR" || exit 1
+fi

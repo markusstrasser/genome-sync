@@ -157,7 +157,7 @@ def test_interactive_setup_and_sync_ask_only_for_sections(
         encoding="utf-8",
         timeout=15,
     )
-    setup.expect("Sync results, lab, or both?.*\\[results\\]")
+    setup.expect("Sync results, lab, or both?.*\\[both\\]")
     setup.sendline("lab")
     setup.expect("Apply this verified update?.*\\[Y/n\\]")
     # The section question is the only selection question left: no payload list,

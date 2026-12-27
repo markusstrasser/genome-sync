@@ -401,7 +401,8 @@ def test_small_disk_stops_before_the_download_and_names_the_need(active, deliver
     package(active, delivery_bytes, 2, compress=True)
     output = sync(active, "--jobs", jobs, fail="Not enough free disk space. This sync needs ",
                   environment={**active.environment, "FAKE_B2_DOWNLOAD_LOG": str(log)})
-    assert "and 7 KB is free." in output and ("With --jobs 1 it needs less." in output) == (jobs == "4")
+    # Only the changed manifest needs encoded space. The database is reused.
+    assert "and 7 KB is free." in output and "With --jobs 1 it needs less." not in output
     assert "result.tsv" not in log.read_text() and held(active.destination) == 1
     df.unlink()
     sync(active)
@@ -773,3 +774,20 @@ def test_stalled_listing_after_clock_repeats(active, tmp_path):
     updates.begin(store, slow)
     with pytest.raises(Refused, match="overlapping"):
         updates.resolved(store, slow, {}, {})
+
+
+@pytest.mark.parametrize("failure, mode", [
+    ("store", "unlock_credential_store"), ("denied", "access_denied_contact_operator"),
+    ("connection", "access_check_failed_retry"),
+])
+def test_unattended_refresh_preserves_access_failure(configured, failure, mode):
+    root = configured.destination
+    with Reader(root, ASSAY) as reader:
+        checked = reader.query("SELECT 1").freshness["checked_at"]
+        tools = Path(configured.environment["PATH"].split(":")[0])
+        stub = tools / ("uv" if failure == "store" else "uvx")
+        reason = "unauthorized" if failure == "denied" else "connection failed"
+        stub.write_text(f"#!/bin/sh\necho '{reason}' >&2\nexit 1\n")
+        info = reader.query("SELECT 1").freshness
+        assert info["mode"] == mode and info["checked_at"] == checked
+        assert mode.replace("_", " ") in info["warning"]

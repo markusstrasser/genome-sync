@@ -43,6 +43,7 @@ JOURNAL = "withdrawals.journal.jsonl"
 PENDING = "withdrawals.pending.json"
 SEQUENCE = "sequence.json"
 QUERIES = ".queries.json"
+INTERACTIVE = ".last-interactive.json"
 UPDATES = ".updates.pending.json"
 WITHDRAWN = "# Withdrawn results"
 SALVAGED_NOTICE = "Plan denied from malformed notice "
@@ -60,7 +61,7 @@ COUNTERS = (
 def assay_id(value):
     remote_path(segment(value))
     require(
-        value.casefold() not in {REPORT.split("/")[1], SEQUENCE, QUERIES, UPDATES, COMBINED},
+        value.casefold() not in {REPORT.split("/")[1], SEQUENCE, QUERIES, INTERACTIVE, UPDATES, COMBINED},
         "reserved assay",
     )
     return value
@@ -621,6 +622,7 @@ class Journal:
                 PENDING,
                 SEQUENCE,
                 QUERIES,
+                INTERACTIVE,
                 UPDATES,
             ) or path.name.startswith(".genome-temp-"):
                 continue

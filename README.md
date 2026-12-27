@@ -1,28 +1,27 @@
 # genome-sync
 
-Download verified lab data and native v6 results. Use a local POSIX filesystem with advisory locks, atomic rename and directory fsync. Python 3.12 or newer is required.
+Get your report, supporting files and original reads. Run **`genome-sync`** whenever you want to check for updates.
 
 ## First download
 
-Use a fresh destination for each donor. Include both short and long reads and all results. The client verifies each lab file against the current inventory. Matching files already present at their expected paths can be reused. A file with other contents stops the first sync before any file is replaced, and so does an existing `START_HERE.md`. Move it away or choose an empty folder.
+The invitation flow is a Mac pilot. It needs a signed release and an activation host set up by the operator. A checkout or an unsigned rehearsal package cannot replace the installer in your email.
 
-The following commands use this checkout. The public `released` ref moves separately.
+1. Follow the link in your invitation to the [official GitHub releases](https://github.com/markusstrasser/genome-sync/releases). Check the installer name and publisher against the invitation before installing it. If anything differs, contact the sender.
+2. Open Terminal and run `genome-sync`. Paste the code at **Activation code (hidden)** and press Return. Nothing appears while you paste. Keep the code out of commands, chats and agent prompts.
+3. Choose a new, private local folder with enough space. The preview shows what is available, how much to download and the estimated free space needed. Press Return for everything, **R** for results only or **N** to cancel. With little space, Return cancels. You can run the same command again to resume.
+4. Open the report shown at the end. Use `START_HERE.md` to find evidence and original files. Only give an agent access if you want it to read your data.
 
-```bash
-uv sync --locked
-uv run genome-sync setup donor-id
-uv run genome-sync --dry-run
-uv run genome-sync
-uv run genome-sync status
-```
+Whoever uses the code first gets access. It expires after 24 hours and works once. Your Mac saves access in Keychain. Synthoria and the storage provider can access the hosted copy. The files on your computer are sensitive. Avoid shared or cloud-synced folders unless you intend to share them.
 
-Choose **both** at setup to include lab data. Setup saves the donor, destination and selection and uses the operating system credential service for the scoped B2 key. To preview a one-off download with credentials already set in the environment, run the following command.
+## Later visits
 
-```bash
-uv run genome-sync --dest ~/Downloads/donor-id-genome --dry-run donor-id
-```
+Run `genome-sync` again. The first download sets the baseline. Updates reuse matching verified files and fetch missing or changed files. A changed file can require a full download. Review the current report even when an agent has already downloaded an update. The change list can cover only the previous release. After a gap, review earlier answers against the current report.
 
-A dry run writes no withdrawal records. For later updates, `--only results` or `--only lab` selects a whole section. A lab-only update cannot refresh results. Use `--jobs N` to request 1 to 16 concurrent downloads. The default is 4. The client checks the exact stored object set, bounds zstd expansion and verifies the size and SHA-256 of each logical file.
+If a transfer stops, rerun the command and choose the same folder. If your code was already used unexpectedly, your email may be compromised or you've lost a device, contact the sender directly so they can revoke access. With a replacement invitation, run `genome-sync activate` and use the hidden prompt. You can keep verified local files. The old email cannot reset your access.
+
+For a preview use `genome-sync --dry-run`. This writes no withdrawal records. For a one-time section choice use `genome-sync sync --only results` or `genome-sync sync --only lab`. A lab-only check cannot refresh your report. The client uses four concurrent downloads by default. `--jobs N` supports 1 to 16.
+
+See [operator instructions and email template](docs/INVITATIONS.md) for building, issuing and testing invitations. Source users need Python 3.12 or newer and uv. Use a local POSIX filesystem with advisory locks, atomic rename and directory fsync.
 
 ## Read the report
 
@@ -345,7 +344,7 @@ A results download requires the v5 root export manifest, v5 completion marker, c
 
 The client installs the signed database byte for byte. The original release files live under `results/<assay>/<install_id>/`. The local receipt uses `genome-engine/v6-install/1`. One schema-8 selector publishes all active assays together. Never choose a directory by its name or modification time.
 
-Use a new release for results. Earlier result formats, selectors and configurations cannot activate. Keep any existing withdrawal records intact. The internal directory `.genome-state` owns the journal and locks. A folder of an older client is refused. Keep it with its history and run `genome-sync setup --dest NEW DONOR` with an empty folder. Setup also replaces a saved selection that this client no longer knows. The publisher must carry forward withdrawal history and minimum generations even on a first download.
+Use a new release for results. Earlier result formats, selectors and configurations cannot activate. Keep any existing withdrawal records intact. The internal directory `.genome-state` owns the journal and locks. A folder of an older client is refused. Keep it with its history. Ask the operator for a fresh setup in an empty folder if you have an older configuration. The publisher must carry forward withdrawal history and minimum generations even on a first download.
 
 ## Withdrawal and recovery
 
@@ -354,13 +353,13 @@ A results sync records currency and withdrawal notices before downloading and ch
 Local commands require no credentials.
 
 ```bash
-uv run genome-sync local verify /absolute/path/to/donor shortread
-uv run genome-sync local recover /absolute/path/to/donor
-uv run genome-sync local rebind /absolute/path/to/donor
-uv run genome-sync local collect /absolute/path/to/donor --prune
+genome-sync local verify /absolute/path/to/donor shortread
+genome-sync local recover /absolute/path/to/donor
+genome-sync local rebind /absolute/path/to/donor
+genome-sync local collect /absolute/path/to/donor --prune
 ```
 
-Verification compares the current report with the active releases and their digests. It covers the results. `genome-sync sync --only lab` checks the lab files and restores missing ones. It works offline and prints the date of the last results check, so run `genome-sync sync --only results` first to learn of a new withdrawal. Check that Destination names the store you are reading. Reopen its `results/donor_report.txt` only after “Sync complete.” Declining an update also returns exit code zero. From then on the store has no current report, and local verification and every query stop until the update is installed. Without a connection you may still use this copy if local verification passes. Give the date of the last check and say that newer corrections may exist. Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed. Recovery rebuilds withdrawal records from the journal and can finish an interrupted append. Sync results again to rebuild a missing current report. Preserve the files for reconciliation if a chain link, digest or projection disagrees. After moving a store, use rebind to verify it at the new path. Rebind cannot restore a revoked plan. The destination command only changes the saved path.
+Verification compares the current report with the active releases and their digests. It covers the results. `genome-sync sync --only lab` checks the lab files and restores missing ones. Local verification works offline and prints the date of the last results check, so run `genome-sync sync --only results` first to learn of a new withdrawal. Check that Destination names the store you are reading. Reopen its `results/donor_report.txt` only after “Sync complete.” Declining an update also returns exit code zero. From then on the store has no current report, and local verification and every query stop until the update is installed. Without a connection you may still use this copy if local verification passes. Give the date of the last check and say that newer corrections may exist. Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed. Recovery rebuilds withdrawal records from the journal and can finish an interrupted append. Sync results again to rebuild a missing current report. Preserve the files for reconciliation if a chain link, digest or projection disagrees. After moving a store, use rebind to verify it at the new path. Rebind cannot restore a revoked plan. The destination command only changes the saved path.
 
 Collection protects active and leased generations and two preceding distinct committed manifests. Files removed from the publication are normally retained under `_retained/`. A later release can reuse verified files. Use `--prune` only to opt into deletion of retained copies.
 
