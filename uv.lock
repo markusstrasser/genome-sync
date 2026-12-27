@@ -462,6 +462,7 @@ dependencies = [
     { name = "duckdb" },
     { name = "keyring" },
     { name = "pysam", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
+    { name = "secretstorage", marker = "sys_platform == 'linux'" },
 ]
 
 [package.dev-dependencies]
@@ -480,6 +481,7 @@ requires-dist = [
     { name = "duckdb", specifier = "==2.0.1" },
     { name = "keyring", specifier = "==25.7.0" },
     { name = "pysam", marker = "sys_platform == 'darwin' or sys_platform == 'linux'", specifier = "==0.24.1" },
+    { name = "secretstorage", marker = "sys_platform == 'linux'", specifier = "==3.5.0" },
 ]
 
 [package.metadata.requires-dev]

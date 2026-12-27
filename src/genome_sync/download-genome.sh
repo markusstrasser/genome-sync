@@ -4,6 +4,18 @@
 # after a private-temp capture, size/hash validation, and atomic replacement.
 set -uo pipefail
 
+WSL=0
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    echo "Use the Linux package inside Ubuntu on WSL2. Native Windows is unsupported." >&2
+    exit 1 ;;
+  Linux)
+    case "$(uname -r)" in
+      *[Ww][Ss][Ll]2*) WSL=1 ;;
+      *[Mm]icrosoft*) echo "Use Ubuntu on WSL2. WSL1 is unsupported." >&2; exit 1 ;;
+    esac ;;
+esac
+
 BUCKET="computational-genomics"
 MANIFEST=".genome-manifest.json"
 B2_VERSION="4.7.1"
@@ -25,6 +37,8 @@ Explicitly synchronize your genome data.
 USAGE:
   genome-sync             first download or update
   genome-sync activate    enter a time-limited code (interactive only)
+  genome-sync doctor      check secure storage offline
+  genome-sync --unlock [command]   unlock GNOME Keyring for one Linux/WSL2 run
   genome-sync --version
 
   First run: paste your code into the hidden prompt. All available data
@@ -94,9 +108,9 @@ SETUP AND UPDATES:
   them removed. A later snapshot that re-adds a retained file restores it from `_retained/` without
   re-downloading.
   `genome-sync destination <directory>` changes only the saved destination. It
-  uses the existing Keychain/Credential Locker entry and never moves or syncs
+  uses the existing secure credential store entry and never moves or syncs
   files; the directory must already exist.
-  Windows currently requires Git Bash or WSL because this client is Bash.
+  On Windows use Ubuntu on WSL2 and a folder in your Linux home.
 EOF
 }
 
@@ -556,26 +570,13 @@ confirm() {
 # next one, and the answer is always an existing absolute directory, with $HOME
 # as the last resort (a headless box has no Downloads folder).
 downloads_folder() {
-  local home="${HOME:-}" system="" known="" candidate="" user_dirs="" line=""
+  local home="${HOME:-}" system="" candidate="" user_dirs="" line=""
   [ -n "$home" ] || { printf '.\n'; return 0; }
+  if [ "$WSL" -eq 1 ]; then printf '%s\n' "$home"; return; fi
   system="$(uname -s 2>/dev/null)" || system=""
   case "$system" in
     Darwin)
       candidate="${home}/Downloads"
-      ;;
-    MINGW*|MSYS*|CYGWIN*)
-      # Windows keeps the Downloads known folder in the registry; donors may have
-      # moved it to another drive or into OneDrive.
-      known="$(powershell.exe -NoProfile -Command \
-        "(New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path" \
-        < /dev/null 2> /dev/null)" || known=""
-      known="${known//$'\r'/}"
-      if [ -n "$known" ]; then
-        candidate="$(cygpath -u "$known" 2> /dev/null)" || candidate=""
-      fi
-      if [ -z "$candidate" ] && [ -n "${USERPROFILE:-}" ]; then
-        candidate="$(cygpath -u "${USERPROFILE}\\Downloads" 2> /dev/null)" || candidate=""
-      fi
       ;;
     *)
       # XDG desktops: xdg-user-dir answers $HOME itself when no folder is set.
@@ -1006,6 +1007,15 @@ import os, sys
 print(os.path.abspath(os.path.expanduser(sys.argv[1])))
 PYEOF
 )"
+if [ "$WSL" -eq 1 ]; then
+  parent="$DEST_ABS"
+  while [ ! -e "$parent" ] && [ "$parent" != "/" ]; do parent="$(dirname "$parent")"; done
+  case "$(stat -f -c %T -- "$parent" 2>/dev/null)" in
+    9p|drvfs|v9fs|"")
+      echo "Choose a private folder in your Linux home on WSL2, such as ~/Genome." >&2
+      exit 1 ;;
+  esac
+fi
 if [ "$COMMAND" = "destination" ]; then
   if [ ! -d "$DEST_ABS" ]; then
     echo "error: destination must already exist: $DEST_ABS" >&2

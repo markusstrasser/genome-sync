@@ -1,4 +1,4 @@
-"""The macOS package is self-contained. Source installs follow the released ref."""
+"""Release packages are self-contained. Source installs follow the released ref."""
 
 from __future__ import annotations
 
@@ -206,6 +206,27 @@ def _query(arguments: list[str]) -> NoReturn:
 def main() -> NoReturn:
     """Refresh the client, then replace this process with Bash running it."""
 
+    if sys.platform in {"win32", "cygwin", "msys"}:
+        sys.exit("Use the Linux package inside Ubuntu on WSL2. Native Windows is unsupported.")
+    if sys.platform == "linux":
+        kernel = os.uname().release.lower()
+        if "microsoft" in kernel and "wsl2" not in kernel:
+            sys.exit("Use Ubuntu on WSL2. WSL1 is unsupported.")
+    if sys.argv[1:2] == ["--unlock"]:
+        if sys.platform != "linux":
+            sys.exit("--unlock is for Linux and WSL2.")
+        if not shutil.which("dbus-run-session") or not shutil.which("gnome-keyring-daemon"):
+            sys.exit("Install dbus-daemon and gnome-keyring in Linux to use --unlock.")
+        os.execvp("dbus-run-session", [
+            "dbus-run-session", "--", sys.executable, "-I", "-m", "genome_sync.keyring_session", *sys.argv[2:]
+        ])
+    if sys.argv[1:2] == ["doctor"]:
+        if len(sys.argv) != 2:
+            sys.exit("Usage: genome-sync doctor")
+        from .enrollment import doctor
+
+        doctor()
+        raise SystemExit(0)
     if sys.argv[1:2] == ["invite"]:
         from .invites import operator
 
@@ -228,7 +249,7 @@ def main() -> NoReturn:
 
     # `--help` stays instant, and the refresh cannot mask a usage error.
     arguments = sys.argv[1:]
-    # Signed installations never replace their code with a floating git checkout.
+    # Packaged installations never replace their code with a floating git checkout.
     packaged = Path(__file__).with_name("revision").is_file()
     if not packaged and not any(argument in {"-h", "--help", "-n", "--dry-run", "activate", "resume-results"} for argument in arguments):
         _refresh_from_source()

@@ -4,18 +4,20 @@ Get your report, supporting files and original reads. Run **`genome-sync`** when
 
 ## First download
 
-The invitation flow is a Mac pilot. It needs a signed release and a private B2 invitation bucket set up by the operator. A checkout or an unsigned rehearsal package cannot replace the installer in your email.
+**Using an agent?** Copy only the setup paragraph from your invitation. The [agent setup guide](AGENT_SETUP.md) covers verification and installation. Keep the code for your own terminal.
 
-1. Follow the link in your invitation to the [official GitHub releases](https://github.com/markusstrasser/genome-sync/releases). Check the installer name and publisher against the invitation before installing it. If anything differs, contact the sender.
-2. Open Terminal and run `genome-sync`. Paste the full code from `GS1.` through `.END` on one line at **Activation code (hidden)** and press Return. Nothing appears while you paste. Keep the code out of commands, chats and agent prompts.
+The pilot targets Apple silicon Macs, Ubuntu 24.04 and Ubuntu on Windows via WSL2. It requires a published release for your platform and a private B2 invitation bucket. The packages include Python and B2. You don’t need uv or a B2 account. Native Windows and Git Bash are unsupported.
+
+1. Follow the link in your invitation to the [official GitHub releases](https://github.com/markusstrasser/genome-sync/releases). Follow the [package checks](AGENT_SETUP.md#verify-before-installing) before installing. If anything differs, contact the sender.
+2. Open Terminal or Ubuntu and run `genome-sync`. On Linux without a desktop keyring use [`genome-sync --unlock`](AGENT_SETUP.md#hand-the-terminal-back) each time. Paste the full code from `GS1.` through `.END` on one line at **Activation code (hidden)** and press Return. Nothing appears while you paste. Keep the code out of commands, chats and agent prompts.
 3. Choose a new, private local folder with enough space. The preview shows what is available, how much to download and the estimated free space needed. Press Return for everything, **R** for results only or **N** to cancel. With little space, Return cancels. You can run the same command again to resume.
 4. Open the report shown at the end. Use `START_HERE.md` to find evidence and original files. Only give an agent access if you want it to read your data.
 
-**Anyone with the code can activate until the deadline in your email**, even after you use it. The default window is 72 hours. Your Mac saves access in Keychain so you can keep syncing after the code expires. Synthoria and the storage provider can access the hosted copy. The files on your computer are sensitive. Avoid shared or cloud-synced folders unless you intend to share them.
+**Anyone with the code can activate until the deadline in your email**, even after you use it. The default window is 72 hours. Your system credential store saves access so you can keep syncing after the code expires. Synthoria and the storage provider can access the hosted copy. The files on your computer are sensitive. Avoid shared or cloud-synced folders unless you intend to share them.
 
 ## Later visits
 
-Run `genome-sync` again. The first download sets the baseline. Updates reuse matching verified files and fetch missing or changed files. A changed file can require a full download. Review the current report even when an agent has already downloaded an update. The change list can cover only the previous release. After a gap, review earlier answers against the current report.
+Run `genome-sync` again. If you used `--unlock`, keep it before any command, for example `genome-sync --unlock activate` for a replacement invitation. The first download sets the baseline. Updates reuse matching verified files and fetch missing or changed files. A changed file can require a full download. Review the current report even when an agent has already downloaded an update. The change list can cover only the previous release. After a gap, review earlier answers against the current report.
 
 If a transfer stops, rerun the command and choose the same folder. If prompted again, reuse the code before the deadline or ask the sender for a replacement. If you suspect someone else read the invitation or you've lost a device, contact the sender directly so they can revoke access. With a replacement invitation, run `genome-sync activate` and use the hidden prompt. You can keep verified local files. Everyone who used the same code shares that access.
 

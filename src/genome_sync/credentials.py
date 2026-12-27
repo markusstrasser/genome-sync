@@ -12,7 +12,6 @@ def secure(candidate):
     module = type(candidate).__module__
     if module in {
         "keyring.backends.macOS",
-        "keyring.backends.Windows",
         "keyring.backends.SecretService",
         "keyring.backends.kwallet",
     }:
@@ -28,7 +27,7 @@ if __name__ == "__main__":
     if not secure(backend):
         raise SystemExit(
             "no supported secure OS credential store is available "
-            f"(detected {backend_name}); unlock/install Keychain, Credential Locker, "
+            f"(detected {backend_name}); unlock/install Keychain, "
             "Secret Service, or KWallet, then rerun setup"
         )
 

@@ -31,9 +31,34 @@ def bind_folder(config, folder, key_id):
     put(marker, identity)
 
 
+def check_storage(store):
+    """Round trip one random entry without touching the installed account."""
+    probe = secrets.token_hex(16)
+    store.set_password(PENDING, probe, probe)
+    try:
+        if store.get_password(PENDING, probe) != probe:
+            raise Refused("Could not verify secure storage. Your code was not used.")
+    finally:
+        store.delete_password(PENDING, probe)
+
+
+def doctor():
+    try:
+        store = keyring.get_keyring()
+        if not secure(store):
+            raise Refused()
+        check_storage(store)
+    except Exception:  # noqa: BLE001 — backend messages may contain private data.
+        hint = "Unlock Keychain." if sys.platform == "darwin" else (
+            "Unlock Secret Service or KWallet. On headless Linux try genome-sync --unlock doctor."
+        )
+        sys.exit(f"Secure storage unavailable. {hint}")
+    print("Secure storage works. No invitation or network needed for this check.")
+
+
 def enroll(store, account, existing, *, replace=False, resume_only=False):
     if not secure(store):
-        raise Refused("Unlock or install a supported system credential store first.")
+        raise Refused("Secure storage unavailable. Run genome-sync doctor.")
     saved = store.get_password(PENDING, account)
     if resume_only and not saved:
         raise Refused("No pending setup. Run genome-sync to start again.")
@@ -41,13 +66,7 @@ def enroll(store, account, existing, *, replace=False, resume_only=False):
         print("Resume the previous setup? [Y/n] ", end="", file=sys.stderr, flush=True)
         replace = input().strip().lower() in ("n", "no")
     if not saved or replace:
-        probe = secrets.token_hex(16)
-        store.set_password(PENDING, probe, probe)
-        try:
-            if store.get_password(PENDING, probe) != probe:
-                raise Refused("Could not verify secure storage. Your code was not used.")
-        finally:
-            store.delete_password(PENDING, probe)
+        check_storage(store)
         while True:
             try:
                 grant = redeem(secret("Activation code (hidden): "))

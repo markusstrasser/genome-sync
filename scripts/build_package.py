@@ -1,4 +1,4 @@
-"""Build and unpack-test the Apple silicon installer locally. Signing requires explicit identities."""
+"""Build and unpack-test an Apple silicon installer or a portable Linux archive."""
 
 import argparse
 import hashlib
@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
@@ -14,9 +15,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = "3.13.15"
 STDLIB = "lib/python3.13"
-BIN = "usr/local/bin/genome-sync"
-LIB = "Library/GenomeSync"
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+MAC = sys.platform == "darwin"
+ARCH = platform.machine()
+BIN = "usr/local/bin/genome-sync" if MAC else "genome-sync/bin/genome-sync"
+
+
+def runtime_path(revision):
+    return Path("Library/GenomeSync", revision) if MAC else Path("genome-sync")
 
 
 def run(*args, **kwargs):
@@ -24,12 +30,13 @@ def run(*args, **kwargs):
 
 
 def launcher(path, command):
+    location = '"$0"' if MAC else '"$(readlink -f -- "$0")"'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "#!/bin/sh\nset -eu\n"
         f"export PATH={SYSTEM_PATH} PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1\n"
         "unset BASH_ENV ENV PYTHONPATH PYTHONHOME PYTHONUSERBASE PYTHONSTARTUP PYTHONINSPECT\n"
-        'here="$(cd -P "$(dirname "$0")" && pwd)"\n'
+        f'here="$(cd -P "$(dirname {location})" && pwd)"\n'
         f'exec {command} "$@"\n'
     )
     path.chmod(0o755)
@@ -37,12 +44,13 @@ def launcher(path, command):
 
 def stage(work, revision):
     payload = work / "root"
-    runtime = payload / LIB / revision
+    runtime = payload / runtime_path(revision)
     python = runtime / "bin/python3"
     python.parent.mkdir(parents=True)
     base = Path(sys.base_prefix)
-    if base.name != f"cpython-{PYTHON}-macos-aarch64-none" or platform.python_version() != PYTHON:
-        raise SystemExit(f"Use the managed uv CPython {PYTHON} for macOS arm64.")
+    target = "macos-aarch64-none" if MAC else f"linux-{ARCH}-gnu"
+    if base.name != f"cpython-{PYTHON}-{target}" or platform.python_version() != PYTHON:
+        raise SystemExit(f"Use uv's managed cpython-{PYTHON}-{target}.")
     shutil.copy2(base / "bin/python3", python)
     shutil.copytree(base / STDLIB, runtime / STDLIB,
                     ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc", "_tkinter*.so"))
@@ -54,7 +62,8 @@ def stage(work, revision):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "direct_url.json", "_virtualenv.*"))
     module = site / "genome_sync"
     (module / "revision").write_text(revision + "\n")
-    launcher(payload / BIN, f'"$here/../../../{LIB}/{revision}/bin/python3" -I -c '
+    interpreter = os.path.relpath(python, (payload / BIN).parent)
+    launcher(payload / BIN, f'"$here/{interpreter}" -I -c '
              "'from genome_sync.cli import main; main()'")
     launcher(runtime / "bin/b2", '"$here/python3" -I -m b2._internal.b2v4')
     return payload, runtime
@@ -62,9 +71,17 @@ def stage(work, revision):
 
 def smoke(work, archive, revision):
     expanded = work / "unpacked"
-    run("/usr/sbin/pkgutil", "--expand-full", archive, expanded)
-    root = expanded / "Payload"
-    runtime = root / LIB / revision
+    if MAC:
+        run("/usr/sbin/pkgutil", "--expand-full", archive, expanded)
+        root = expanded / "Payload"
+        command = root / BIN
+    else:
+        root = work / "New location"
+        with tarfile.open(archive) as package:
+            package.extractall(root, filter="data")
+        command = work / "genome-sync"
+        command.symlink_to(root / BIN)
+    runtime = root / runtime_path(revision)
     home = work / "home"
     home.mkdir()
     env = {"HOME": str(home), "PATH": SYSTEM_PATH}
@@ -74,11 +91,11 @@ def smoke(work, archive, revision):
         if expected not in output:
             raise SystemExit(f"Unexpected smoke output for {args[0]}")
 
-    check(revision, root / BIN, "--version")
-    check("genome-sync activate", root / BIN, "--help")
-    check("Read one SELECT", root / BIN, "query", "--help")
+    check(revision, command, "--version")
+    check("genome-sync activate", command, "--help")
+    check("Read one SELECT", command, "query", "--help")
     check("version 4.7.1 ", runtime / "bin/b2", "version")
-    check("--hours {24,72,120}", root / BIN, "invite", "--help")
+    check("--hours {24,72,120}", command, "invite", "--help")
     check("72", runtime / "bin/python3", "-I", "-c",
           "import duckdb, pysam, keyring, backports.zstd, genome_sync.reader; "
           "from genome_sync.enrollment import redeem; from genome_sync.invites import DEFAULT_HOURS; print(DEFAULT_HOURS)")
@@ -88,21 +105,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--application", help="Developer ID Application identity")
     parser.add_argument("--installer", help="Developer ID Installer identity")
+    parser.add_argument("--release", action="store_true", help="Linux archive for an immutable GitHub release")
     args = parser.parse_args()
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        parser.error("Requires Apple silicon macOS.")
+    if not ((MAC and ARCH == "arm64") or (sys.platform == "linux" and ARCH in ("x86_64", "aarch64"))):
+        parser.error("Requires Apple silicon macOS or GNU/Linux x86_64 or aarch64.")
     signing = bool(args.application or args.installer)
+    if (signing and not MAC) or (args.release and MAC):
+        parser.error("Use signing identities on macOS or --release on Linux.")
     if signing and not (args.application and args.installer):
         parser.error("Supply both signing identities together.")
-    if signing and run("git", "status", "--porcelain", capture_output=True).stdout:
-        parser.error("Signing requires a clean checkout.")
-    commit = run("git", "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip()
-    revision = commit if signing else f"rehearsal-{commit}"
+    release = signing or args.release
+    if release and run("git", "status", "--porcelain", capture_output=True).stdout:
+        parser.error("Release builds require a clean checkout.")
+    commit = "local"
+    if release or (ROOT / ".git").exists():
+        commit = run("git", "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip()
+    revision = commit if release else f"rehearsal-{commit}"
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-    target = ROOT / "dist" / f"genome-sync-{version}-{revision}-arm64.pkg"
+    suffix = "arm64.pkg" if MAC else f"linux-{ARCH}.tar.gz"
+    target = ROOT / "dist" / f"genome-sync-{version}-{revision}-{suffix}"
     target.parent.mkdir(exist_ok=True)
-    if signing and target.exists():
-        parser.error("A signed build for this revision already exists.")
+    if release and target.exists():
+        parser.error("A release build for this revision already exists.")
     with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         work = Path(folder)
         payload, runtime = stage(work, revision)
@@ -113,12 +137,21 @@ def main():
                     "--sign", args.application, path)
             options = ["--sign", args.installer, "--timestamp"]
         archive = work / target.name
-        run("/usr/bin/pkgbuild", "--root", payload, "--identifier", "org.synthoria.genome-sync",
-            "--version", version, "--install-location", "/", *options, archive)
+        if MAC:
+            run("/usr/bin/pkgbuild", "--root", payload, "--identifier", "org.synthoria.genome-sync",
+                "--version", version, "--install-location", "/", *options, archive)
+        else:
+            with tarfile.open(archive, "w:gz", compresslevel=3) as package:
+                package.add(runtime, arcname="genome-sync")
         smoke(work, archive, revision)
         archive.replace(target)
     print("SHA-256", hashlib.sha256(target.read_bytes()).hexdigest(), target)
-    print("Notarization and stapling still required." if signing else "Unsigned rehearsal only. Do not distribute.")
+    if signing:
+        print("Notarization and stapling still required.")
+    elif args.release:
+        print("Verify the published asset against the immutable release before use.")
+    else:
+        print("Unsigned rehearsal only. Do not distribute.")
 
 
 if __name__ == "__main__":

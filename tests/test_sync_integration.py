@@ -332,14 +332,14 @@ def test_first_setup_suggests_the_downloads_folder_else_home(
     fake_genome_sync: FakeGenomeSync,
     has_downloads: bool,
 ) -> None:
-    # The host's own branch (Darwin here): <Downloads>/<donor>-genome when the
-    # folder exists, ~/<donor>-genome on a machine without one.
+    # Exercise macOS even when the suite runs on WSL2, which always suggests home.
     client = fake_genome_sync
     home = Path(client.environment["HOME"])
     if has_downloads:
         (home / "Downloads").mkdir()
     expected_parent = home / "Downloads" if has_downloads else home
-    assert _first_setup_destination(client) == expected_parent / f"{client.donor}-genome"
+    probes = {"uname": "#!/bin/sh\necho Darwin\n"}
+    assert _first_setup_destination(client, probes) == expected_parent / f"{client.donor}-genome"
 
 
 @pytest.mark.parametrize("source", ["user-dirs.dirs", "xdg-user-dir"])
@@ -373,43 +373,34 @@ def test_first_setup_on_linux_follows_a_relocated_xdg_download_folder(
     assert _first_setup_destination(client, probes) == expected_parent / f"{client.donor}-genome"
 
 
-@pytest.mark.parametrize("known_folder_answers", [True, False])
-def test_first_setup_on_windows_asks_for_the_downloads_known_folder(
-    fake_genome_sync: FakeGenomeSync,
-    known_folder_answers: bool,
-) -> None:
+@pytest.mark.parametrize("system", ["MINGW64_NT", "MSYS_NT", "CYGWIN_NT", "Linux"])
+def test_windows_shells_and_wsl1_stop_before_setup(fake_genome_sync: FakeGenomeSync, system: str) -> None:
     client = fake_genome_sync
-    drives = client.destination.parent / "drives"
-    known_folder = drives / "d" / "Data" / "Downloads"
-    profile_downloads = drives / "c" / "Users" / "tester" / "Downloads"
-    known_folder.mkdir(parents=True)
-    profile_downloads.mkdir(parents=True)
-    # PowerShell answers with CRLF; a carriage return reaching cygpath is a bug.
-    powershell = (
-        "#!/usr/bin/env python3\nimport sys\n"
-        "if \"shell:Downloads\" not in \" \".join(sys.argv[1:]):\n"
-        "    raise SystemExit(2)\n"
-        + (
-            "sys.stdout.write('D:\\\\Data\\\\Downloads\\r\\n')\n"
-            if known_folder_answers
-            else "sys.exit('COM object unavailable')\n"
-        )
-    )
-    cygpath = (
-        "#!/usr/bin/env python3\nimport sys\n"
-        "flag, path = sys.argv[1:]\n"
-        "if flag != '-u' or '\\r' in path or path[1:3] != ':\\\\':\n"
-        "    sys.exit(f'fake cygpath refused {sys.argv[1:]!r}')\n"
-        "print('@DRIVES@/' + path[0].lower() + '/' + path[3:].replace('\\\\', '/'))\n"
-    ).replace("@DRIVES@", str(drives))
+    probe = Path(client.environment["PATH"].split(os.pathsep)[0]) / "uname"
+    probe.write_text(f'#!/bin/sh\nif [ "$1" = "-r" ]; then echo 4.4.0-Microsoft; else echo {system}; fi\n')
+    probe.chmod(0o755)
+    completed = _run(client, "setup", "--yes", "--dry-run", client.donor)
+    assert completed.returncode != 0
+    assert "WSL2" in completed.stderr
+    assert "Destination:" not in completed.stdout
+
+
+def test_wsl2_prefers_linux_home_and_refuses_windows_mount(fake_genome_sync: FakeGenomeSync) -> None:
+    client = fake_genome_sync
+    home = Path(client.environment["HOME"])
+    (home / "Downloads").mkdir()
     probes = {
-        "uname": "#!/bin/sh\necho MINGW64_NT-10.0-19045\n",
-        "powershell.exe": powershell,
-        "cygpath": cygpath,
+        "uname": '#!/bin/sh\nif [ "$1" = "-r" ]; then echo 6.6-microsoft-standard-WSL2; else echo Linux; fi\n',
+        "stat": "#!/bin/sh\necho ext2/ext3\n",
     }
-    chosen = _first_setup_destination(client, probes, USERPROFILE="C:\\Users\\tester")
-    expected_parent = known_folder if known_folder_answers else profile_downloads
-    assert chosen == expected_parent / f"{client.donor}-genome"
+    assert _first_setup_destination(client, probes) == home / f"{client.donor}-genome"
+    tools = client.destination.parent / "os-probes"
+    (tools / "stat").write_text("#!/bin/sh\necho v9fs\n")
+    env = dict(client.environment, PATH=f"{tools}{os.pathsep}{client.environment['PATH']}")
+    completed = _run(dataclasses.replace(client, environment=env), "setup", "--yes", "--dry-run",
+                     "--dest", "/mnt/c/Genome", client.donor)
+    assert completed.returncode != 0
+    assert "Linux home" in completed.stderr
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
@@ -432,7 +423,7 @@ def test_denied_destination_explains_itself_without_a_traceback(
     destination = downloads / f"{client.donor}-genome"
     downloads.chmod(mode)
     try:
-        completed = _run(client, "setup", "--only", "lab", "--yes", client.donor)
+        completed = _run(client, "setup", "--dest", str(destination), "--only", "lab", "--yes", client.donor)
     finally:
         downloads.chmod(0o700)
     output = completed.stdout + completed.stderr

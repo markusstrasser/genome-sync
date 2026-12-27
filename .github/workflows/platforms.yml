@@ -1,0 +1,63 @@
+name: Donor setup
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.18"
+          enable-cache: false
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
+      - run: bash scripts/test_platform.sh
+
+  wsl2:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Import Ubuntu 24.04 on WSL2 and run as an ordinary Linux user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          # Published in https://releases.ubuntu.com/noble/SHA256SUMS
+          $url = "https://releases.ubuntu.com/noble/ubuntu-24.04.5-wsl-amd64.wsl"
+          $image = Join-Path $env:RUNNER_TEMP "ubuntu.wsl"
+          curl.exe -fsSL --retry 3 -o $image $url
+          if ((Get-FileHash $image -Algorithm SHA256).Hash -ne "bb415d824822c4b878125729af451a5d18fb13d1cf5cbed9a7393ad64ac6039e") {
+            throw "Ubuntu image checksum mismatch"
+          }
+          wsl.exe --import Pilot (Join-Path $env:RUNNER_TEMP "pilot") $image --version 2
+          $root = @("-d", "Pilot", "-u", "root", "--cd", "/", "--exec")
+          wsl.exe @root grep -qi wsl2 /proc/sys/kernel/osrelease
+          wsl.exe @root apt-get update
+          wsl.exe @root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git python3-venv dbus-daemon gnome-keyring
+          wsl.exe @root useradd --create-home --shell /bin/bash pilot
+          $user = @("-d", "Pilot", "-u", "pilot", "--cd", "/home/pilot", "--exec")
+          wsl.exe @user python3 -m venv bootstrap
+          wsl.exe @user /home/pilot/bootstrap/bin/pip install uv==0.12.18
+          # PowerShell 7.4+ preserves native byte streams. Keep LF and Unix modes.
+          git archive --format=tar HEAD | wsl.exe @user tar -xf -
+          wsl.exe @user env GITHUB_ACTIONS=true PATH=/home/pilot/bootstrap/bin:/usr/bin:/bin bash scripts/test_platform.sh wsl2
