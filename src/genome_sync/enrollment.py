@@ -13,18 +13,22 @@ from pathlib import Path
 import keyring
 
 from .credentials import secure
-from .invites import Grant, Refused, redeem, secret, verify_scope
+from .invites import Grant, InvalidCode, Refused, redeem, secret, verify_scope
+from .storage import exists, put, read
 
 PENDING = "org.synthoria.genome-sync.pending"
 
 
-def activation_host():
-    # A distribution pins its own responder. Source installs can specify a trusted host.
-    pin = Path(__file__).with_name("activation-host")
-    host = pin.read_text().strip() if pin.is_file() else os.environ.get("GENOME_SYNC_ACTIVATION_HOST")
-    if not host:
-        raise Refused("Activation host is not configured. Use the installer from your invitation.")
-    return host
+def bind_folder(config, folder, key_id):
+    """Remember a fresh destination across cancellation, never adopt an unrelated journal."""
+    marker = config / "pending-folder"
+    info = folder.stat()
+    identity = hashlib.sha256(os.fsencode(f"{key_id}:{info.st_dev}:{info.st_ino}:{folder}")).digest()
+    if exists(marker) and read(marker) == identity:
+        return
+    if any(item.name != ".DS_Store" for item in folder.iterdir()):
+        raise Refused("Choose a fresh empty folder. Your previous download is unchanged.")
+    put(marker, identity)
 
 
 def enroll(store, account, existing, *, replace=False, resume_only=False):
@@ -37,7 +41,6 @@ def enroll(store, account, existing, *, replace=False, resume_only=False):
         print("Resume the previous setup? [Y/n] ", end="", file=sys.stderr, flush=True)
         replace = input().strip().lower() in ("n", "no")
     if not saved or replace:
-        host = activation_host()
         probe = secrets.token_hex(16)
         store.set_password(PENDING, probe, probe)
         try:
@@ -45,20 +48,34 @@ def enroll(store, account, existing, *, replace=False, resume_only=False):
                 raise Refused("Could not verify secure storage. Your code was not used.")
         finally:
             store.delete_password(PENDING, probe)
-        code = secret("Activation code (hidden): ")
-        grant = redeem(host, code)
+        while True:
+            try:
+                grant = redeem(secret("Activation code (hidden): "))
+                break
+            except InvalidCode as exc:
+                print(exc, file=sys.stderr)
         if existing and existing != grant.donor:
             raise Refused("This invitation is for another profile. Contact the operator. Your profile is unchanged.")
-        saved = json.dumps(asdict(grant))
-        store.set_password(PENDING, account, saved)
-        if store.get_password(PENDING, account) != saved:
-            raise Refused("Could not save the invitation. Contact the operator for reissue.")
+        if saved:
+            # Do not displace an earlier pending setup with an unusable replacement.
+            verify_scope(grant)
+        encoded = json.dumps(asdict(grant))
+        try:
+            store.set_password(PENDING, account, encoded)
+            if store.get_password(PENDING, account) != encoded:
+                raise Refused("Could not save access. Retry the code before expiry.")
+        except (Exception, KeyboardInterrupt):
+            if saved:
+                store.set_password(PENDING, account, saved)
+            raise
+        if saved:
+            return grant
     else:
         grant = Grant(**json.loads(saved))
         if existing and existing != grant.donor:
             raise Refused("The pending invitation belongs to another profile.")
         print("Resuming setup with saved access.", file=sys.stderr)
-    # A temporary storage outage here must not cost another invitation.
+    # First activation is resumable even if verification is interrupted until after expiry.
     verify_scope(grant)
     return grant
 
@@ -77,12 +94,18 @@ def main():
     fd = os.open(config / "activation.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action == "finish":
+        if action in ("folder", "finish"):
             if not secure(store):
                 raise Refused("Unlock your system credential store.")
             pending = store.get_password(PENDING, account)
-            if pending and Grant(**json.loads(pending)).key_id == expected:
+            if not pending:
+                raise Refused("Run genome-sync to restart setup.")
+            key_id = Grant(**json.loads(pending)).key_id
+            if action == "folder":
+                bind_folder(config, Path(expected), key_id)
+            elif key_id == expected:
                 store.delete_password(PENDING, account)
+                (config / "pending-folder").unlink(missing_ok=True)
             return
         grant = enroll(store, account, expected, replace=action == "replace", resume_only=action == "resume")
         print(grant.donor, grant.key_id, grant.application_key, sep="\n")
@@ -97,4 +120,4 @@ if __name__ == "__main__":
         sys.exit("Setup cancelled. Run genome-sync to resume.")
     except Exception:  # noqa: BLE001 — no credential errors or backend detail in the terminal.
         sys.exit("Could not finish activation. Check your credential store and connection. "
-                 "Retry setup. If the code was consumed, contact the operator for reissue.")
+                 "Run genome-sync again. If prompted, reuse your code before it expires.")

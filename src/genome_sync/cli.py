@@ -229,8 +229,8 @@ def main() -> NoReturn:
     # `--help` stays instant, and the refresh cannot mask a usage error.
     arguments = sys.argv[1:]
     # Signed installations never replace their code with a floating git checkout.
-    packaged = Path(__file__).with_name("activation-host").is_file()
-    if not packaged and not os.environ.get("GENOME_SYNC_ACTIVATION_HOST") and not any(argument in {"-h", "--help", "-n", "--dry-run", "activate", "resume-results"} for argument in arguments):
+    packaged = Path(__file__).with_name("revision").is_file()
+    if not packaged and not any(argument in {"-h", "--help", "-n", "--dry-run", "activate", "resume-results"} for argument in arguments):
         _refresh_from_source()
 
     # Resolved after the refresh so the exec picks up replaced bytes. A refresh

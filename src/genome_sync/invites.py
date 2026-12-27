@@ -1,4 +1,4 @@
-"""One-use invitations. The HTTPS responder can only consume sealed records."""
+"""Time-limited B2 invitations. Only the encrypted grant is uploaded."""
 
 import argparse
 import base64
@@ -7,24 +7,27 @@ import http.client
 import json
 import os
 import re
-import sqlite3
 import stat
 import sys
 import time
 import warnings
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from getpass import GetPassWarning, getpass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
 from .activation import BUCKET
 
 RIGHTS = {"listBuckets", "listFiles", "readFiles"}
-LIFETIME = 24 * 60 * 60
-PATH = "/v1/redeem"
+ISSUER_RIGHTS = {"listBuckets", "writeFiles", "shareFiles"}
+PREFIX = "invitations/"
+HOURS = (24, 72, 120)
+DEFAULT_HOURS = 72
+MAX_CODE = 900  # Leave room in a macOS terminal's canonical input line.
 
 
 class Refused(Exception):
@@ -39,6 +42,13 @@ def secret(prompt):
         return getpass(prompt)
 
 
+def _credentials(key_id, application_key):
+    if not all(isinstance(s, str) and re.fullmatch(r"[!-~]{1,256}", s) for s in (key_id, application_key)):
+        raise Refused("Invalid access information.")
+    if ":" in key_id:
+        raise Refused("Invalid key ID.")
+
+
 @dataclass(frozen=True, repr=False)
 class Grant:
     donor: str
@@ -48,165 +58,215 @@ class Grant:
     def __post_init__(self):
         if not (isinstance(self.donor, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", self.donor)):
             raise Refused("Invalid delivery identifier.")
-        if not all(isinstance(s, str) and re.fullmatch(r"[!-~]{1,256}", s) for s in (self.key_id, self.application_key)):
-            raise Refused("Invalid access information.")
-        if ":" in self.key_id:
-            raise Refused("Invalid key ID.")
+        _credentials(self.key_id, self.application_key)
 
 
 def request(host, method, path, *, body=None, headers=None):
-    """No redirects, proxy discovery, query parameters, cookies or response logging."""
+    """No redirects, proxy discovery, cookies, account files or response logging."""
     with closing(http.client.HTTPSConnection(host, timeout=20)) as client:
         client.request(method, path, body=body, headers=headers or {})
         response = client.getresponse()
         if response.status != 200:
             return response.status, b""
-        data = response.read(16385)
-        if len(data) > 16384:
-            raise Refused("Unexpected server response.")
+        data = response.read(65537)
+        if len(data) > 65536:
+            raise Refused("Unexpected B2 response.")
         return response.status, data
 
 
-def verify_scope(grant):
-    basic = base64.b64encode(f"{grant.key_id}:{grant.application_key}".encode()).decode()
-    status, raw = request("api.backblazeb2.com", "GET", "/b2api/v4/b2_authorize_account",
-                          headers={"Authorization": f"Basic {basic}"})
+def _json(host, method, path, **kwargs):
+    status, raw = request(host, method, path, **kwargs)
     if status != 200:
-        raise Refused("Could not confirm access. Check your connection or contact the operator.")
-    allowed = json.loads(raw)["apiInfo"]["storageApi"]["allowed"]
+        raise Refused("B2 could not confirm access or complete the invitation. Check the keys and permissions.")
+    return json.loads(raw)
+
+
+def _scope(key_id, application_key, rights, prefix):
+    _credentials(key_id, application_key)
+    basic = base64.b64encode(f"{key_id}:{application_key}".encode()).decode()
+    account = _json("api.backblazeb2.com", "GET", "/b2api/v4/b2_authorize_account",
+                    headers={"Authorization": f"Basic {basic}"})
+    storage = account["apiInfo"]["storageApi"]
+    allowed = storage["allowed"]
     buckets = allowed["buckets"]
     if not (
         isinstance(buckets, list) and len(buckets) == 1
-        and buckets[0]["name"] == BUCKET and buckets[0]["id"]
-        and allowed["namePrefix"] == grant.donor + "/"
+        and buckets[0]["id"] and buckets[0]["name"]
+        and allowed["namePrefix"] == prefix
         and isinstance(allowed["capabilities"], list)
-        and set(allowed["capabilities"]) == RIGHTS
+        and set(allowed["capabilities"]) == rights
     ):
-        raise Refused("Access is not restricted to the expected delivery.")
+        raise Refused("Check the B2 bucket, prefix and key permissions.")
+    return account, storage, buckets[0]
 
 
-def _lookup(key):
-    return hashlib.sha256(key).hexdigest()
+def verify_scope(grant):
+    account, _, bucket = _scope(grant.key_id, grant.application_key, RIGHTS, grant.donor + "/")
+    if bucket["name"] != BUCKET:
+        raise Refused("Access is not restricted to the expected delivery bucket.")
+    return account.get("applicationKeyExpirationTimestamp")
 
 
-def redeem(host, code):
-    """The one-use code stays on this computer. Only the lookup digest goes over HTTPS."""
-    if not re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]{1,5})?", host):
-        raise Refused("Invalid activation host.")
-    try:
-        key = base64.b32decode(code.strip().replace("-", "").upper() + "====")
-        if len(key) != 32:
-            raise ValueError
-    except (ValueError, UnicodeError):
-        raise Refused("Invalid activation code. Copy the entire code from the invitation.") from None
-    status, sealed = request(host, "POST", PATH, body=_lookup(key).encode("ascii"),
-                             headers={"Content-Type": "text/plain", "Cache-Control": "no-store"})
-    if status != 200:
-        raise Refused("Activation unavailable. Check your code. For an expired or used code contact the operator.")
-    try:
-        return Grant(**json.loads(Fernet(base64.urlsafe_b64encode(key)).decrypt(sealed)))
-    except (InvalidToken, ValueError, TypeError, RecursionError):
-        raise Refused("Invalid activation response. Contact the operator for a new invitation.") from None
+def _object(key):
+    return PREFIX + hashlib.sha256(key).hexdigest()
 
 
-@contextmanager
-def database(folder, *, create=False):
-    """One persistent private directory on the responder host. Never restore old grants."""
-    if not folder.is_absolute():
-        raise Refused("Set GENOME_SYNC_INVITE_DIR to an absolute private directory.")
-    if create:
-        folder.mkdir(mode=0o700, exist_ok=True)
-    path = folder / "invites.sqlite3"
-    for item, kind in ((folder, stat.S_ISDIR), (path, stat.S_ISREG)):
-        if create and item == path:
-            try:
-                os.close(os.open(item, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            except FileExistsError:
-                pass
-        info = item.lstat()
-        if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise Refused("Private invitation storage required.")
-    with closing(sqlite3.connect(path, isolation_level=None)) as db:
-        db.execute("PRAGMA synchronous = FULL")
-        db.execute("PRAGMA secure_delete = ON")
-        if create:
-            db.execute("""CREATE TABLE IF NOT EXISTS invitations (
-                digest TEXT PRIMARY KEY, sealed BLOB, key_id TEXT UNIQUE NOT NULL,
-                expires INTEGER NOT NULL, consumed INTEGER)""")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            now = int(time.time())
-            db.execute("UPDATE invitations SET sealed=NULL WHERE expires<=? AND sealed IS NOT NULL", (now,))
-            yield db, now
+def _bucket(name):
+    return isinstance(name, str) and name.lower() != BUCKET.lower() and bool(re.fullmatch(r"[A-Za-z0-9-]{6,63}", name))
 
 
-def issue(folder, grant):
-    verify_scope(grant)
-    key = os.urandom(32)
-    sealed = Fernet(base64.urlsafe_b64encode(key)).encrypt(json.dumps(asdict(grant)).encode())
-    with database(folder, create=True) as (db, now):
-        expires = now + LIFETIME
-        db.execute("INSERT INTO invitations VALUES (?,?,?,?,NULL)",
-                   (_lookup(key), sealed, grant.key_id, expires))
-    raw = base64.b32encode(key).decode().rstrip("=")
-    return "-".join(raw[i:i+4] for i in range(0, len(raw), 4)), expires
+class InvalidCode(Refused):
+    pass
 
 
-def consume(folder, digest):
-    with database(folder) as (db, now):
-        row = db.execute("SELECT sealed FROM invitations WHERE digest=? AND expires>? AND sealed IS NOT NULL",
-                         (digest, now)).fetchone()
-        if row:
-            db.execute("UPDATE invitations SET consumed=?, sealed=NULL WHERE digest=?", (now, digest))
-    # The transaction must have committed before a single response byte can escape.
-    return row[0] if row else None
+@dataclass(frozen=True, repr=False)
+class Invitation:
+    key: bytes
+    cluster: str
+    bucket: str
+    token: str
 
+    def __post_init__(self):
+        if not (len(self.key) == 32 and re.fullmatch(r"[0-9]{1,8}", self.cluster)
+                and _bucket(self.bucket) and re.fullmatch(r"[!-~]+", self.token)):
+            raise InvalidCode("Invalid B2 invitation fields.")
 
-def directory():
-    return Path(os.environ.get("GENOME_SYNC_INVITE_DIR", ""))
+    def encode(self):
+        fields = f"{self.cluster}.{self.bucket}.{self.token}".encode("ascii")
+        text = base64.urlsafe_b64encode(self.key + fields).decode("ascii").rstrip("=")
+        code = f"GS1.{text}.END"
+        if len(code) > MAX_CODE:
+            raise Refused("B2 returned a token too long for the hidden terminal prompt.")
+        return code
 
-
-def application(environ, start_response):
-    """WSGI. Terminate HTTPS and enforce body, timeout and rate limits at the proxy."""
-    data = b""
-    status = "404 Not Found"
-    if (environ.get("REQUEST_METHOD") == "POST" and environ.get("PATH_INFO") == PATH
-            and not environ.get("QUERY_STRING") and environ.get("CONTENT_LENGTH") == "64"
-            and environ.get("CONTENT_TYPE") == "text/plain" and not environ.get("HTTP_TRANSFER_ENCODING")):
+    @classmethod
+    def parse(cls, code):
+        code = code.strip()
         try:
-            digest = environ["wsgi.input"].read(64)
-            if re.fullmatch(b"[a-f0-9]{64}", digest):
-                data = consume(directory(), digest.decode()) or b""
-                if data:
-                    status = "200 OK"
-        except (OSError, sqlite3.Error, Refused):
-            status = "503 Service Unavailable"
-    start_response(status, [("Content-Type", "application/octet-stream"),
-                            ("Cache-Control", "no-store"), ("Content-Length", str(len(data)))])
-    return [data]
+            if len(code) > MAX_CODE or not re.fullmatch(r"GS1\.[A-Za-z0-9_-]+\.END", code):
+                raise ValueError
+            raw = base64.urlsafe_b64decode(code[4:-4] + "===")
+            cluster, bucket, token = raw[32:].decode("ascii").split(".", 2)
+            result = cls(raw[:32], cluster, bucket, token)
+            if code != result.encode():
+                raise ValueError
+            return result
+        except (ValueError, Refused):
+            raise InvalidCode("Copy the full code from GS1. through .END on a single line.") from None
+
+    def download(self):
+        status, sealed = request(f"f{self.cluster}.backblazeb2.com", "GET",
+                                 f"/file/{self.bucket}/{_object(self.key)}",
+                                 headers={"Authorization": self.token, "Cache-Control": "no-store"})
+        if status in (401, 403, 404):
+            raise Refused("Invitation expired or unavailable. Check the code or ask the sender for a replacement.")
+        if status != 200:
+            raise Refused("Activation temporarily unavailable. Retry the code before it expires.")
+        return sealed
+
+
+def redeem(code):
+    invitation = Invitation.parse(code)
+    sealed = invitation.download()
+    try:
+        data = Fernet(base64.urlsafe_b64encode(invitation.key)).decrypt(sealed)
+        record = json.loads(data)
+        if time.time() >= record["expires"]:
+            raise Refused("Invitation expired. Ask the sender for a replacement.")
+        return Grant(**record["grant"])
+    except (InvalidToken, ValueError, TypeError, KeyError, RecursionError):
+        raise Refused("Invalid activation response. Check the code with the sender.") from None
+
+
+def _reserve(key_id, name, expires):
+    """One private local receipt per data key, even after an interrupted upload."""
+    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
+    folder = Path(state) / "genome-sync" / "issued"
+    if not folder.is_absolute():
+        raise Refused("Use an absolute private state directory.")
+    folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Refused("A private invitation receipt directory is required.")
+    path = folder / (hashlib.sha256(key_id.encode()).hexdigest() + ".json")
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise Refused("This data key has already been reserved. Use a fresh key.") from None
+    with os.fdopen(fd, "w") as out:
+        json.dump({"key_id": key_id, "object": name, "expires": expires}, out)
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def issue(grant, issuer_id, issuer_key, hours=DEFAULT_HOURS):
+    """Check both independent scopes, upload ciphertext, then exercise the recipient path."""
+    if hours not in HOURS:
+        raise Refused("Choose 24, 72 or 120 hours.")
+    data_expiry_ms = verify_scope(grant)
+    account, storage, bucket = _scope(issuer_id, issuer_key, ISSUER_RIGHTS, PREFIX)
+    api = re.fullmatch(r"https://(api[0-9]+\.backblazeb2\.com)", storage["apiUrl"])
+    files = re.fullmatch(r"https://f([0-9]{1,8})\.backblazeb2\.com", storage["downloadUrl"])
+    if not api or not files or not _bucket(bucket["name"]):
+        raise Refused("Use a separate private B2 invitation bucket and standard B2 endpoints.")
+    bucket_id = bucket["id"]
+
+    def post(operation, **params):
+        return _json(api[1], "POST", f"/b2api/v4/b2_{operation}",
+                     headers={"Authorization": account["authorizationToken"], "Content-Type": "application/json"},
+                     body=json.dumps({"bucketId": bucket_id, **params}).encode())
+
+    buckets = post("list_buckets", accountId=account["accountId"])["buckets"]
+    if not (len(buckets) == 1 and buckets[0]["bucketId"] == bucket_id
+            and buckets[0]["bucketName"] == bucket["name"] and buckets[0]["bucketType"] == "allPrivate"):
+        raise Refused("The invitation bucket must be private.")
+    upload = post("get_upload_url")
+    url = urlsplit(upload["uploadUrl"])
+    if not (upload["bucketId"] == bucket_id and url.scheme == "https"
+            and re.fullmatch(r"[A-Za-z0-9.-]+\.backblaze(b2)?\.com", url.netloc)
+            and url.path == "/b2api/v4/b2_upload_file" and not url.fragment):
+        raise Refused("Invalid B2 upload destination.")
+    key = os.urandom(32)
+    name = _object(key)
+    duration = hours * 3600
+    expires = int(time.time()) + duration
+    if data_expiry_ms is not None and data_expiry_ms <= expires * 1000:
+        raise Refused("Use a data key valid beyond the invitation deadline.")
+    _reserve(grant.key_id, name, expires)
+    data = json.dumps({"expires": expires, "grant": asdict(grant)}).encode()
+    sealed = Fernet(base64.urlsafe_b64encode(key)).encrypt(data)
+    sha1 = hashlib.sha1(sealed, usedforsecurity=False).hexdigest()
+    result = _json(url.netloc, "POST", url.path + ("?" + url.query if url.query else ""), body=sealed,
+                   headers={"Authorization": upload["authorizationToken"], "Content-Type": "application/octet-stream",
+                            "X-Bz-File-Name": name, "X-Bz-Content-Sha1": sha1})
+    if not (result["bucketId"] == bucket_id and result["fileName"] == name
+            and result["contentLength"] == len(sealed) and result["contentSha1"] == sha1 and result["fileId"]):
+        raise Refused("B2 did not confirm the encrypted invitation.")
+    auth = post("get_download_authorization", fileNamePrefix=name, validDurationInSeconds=duration)
+    if (auth["bucketId"] != bucket_id or auth["fileNamePrefix"] != name
+            or auth["authorizationToken"] in (account["authorizationToken"], upload["authorizationToken"])):
+        raise Refused("B2 returned an unexpected download authorization.")
+    code = Invitation(key, files[1], bucket["name"], auth["authorizationToken"]).encode()
+    if Invitation.parse(code).download() != sealed or time.time() >= expires:
+        raise Refused("The B2 invitation readback did not match.")
+    return code, expires
 
 
 def operator(args):
-    parser = argparse.ArgumentParser(prog="genome-sync invite", description="Private operator terminal on the activation host")
-    parser.add_argument("--list", action="store_true", help="reconcile issued keys, including expired or spent invitations")
+    parser = argparse.ArgumentParser(prog="genome-sync invite", description="Create a time-limited B2 invitation")
+    parser.add_argument("--hours", type=int, choices=HOURS, default=DEFAULT_HOURS,
+                        help="activation window in hours (default 72)")
     opts = parser.parse_args(args)
     try:
         if not sys.stdout.isatty():
             raise Refused("Use a private terminal. Do not redirect invitations.")
-        if opts.list:
-            with database(directory()) as (db, _):
-                for key, expires, spent, active in db.execute(
-                    "SELECT key_id, expires, consumed, sealed IS NOT NULL FROM invitations ORDER BY expires"
-                ):
-                    state = "redeemed" if spent is not None else "pending" if active else "expired"
-                    print(f"{key}  {state}  expires {datetime.fromtimestamp(expires, UTC).isoformat()}")
-            return
-        grant = Grant(secret("Confirmed delivery ID: "), secret("New scoped key ID: "), secret("Scoped application key: "))
-        code, expires = issue(directory(), grant)
-        print(f"One-time activation code (expires {datetime.fromtimestamp(expires, UTC).isoformat()})\n{code}")
+        grant = Grant(secret("Confirmed delivery ID: "), secret("New data key ID: "), secret("Data application key: "))
+        issuer_id = secret("Invitation bucket key ID: ")
+        issuer_key = secret("Invitation bucket application key: ")
+        code, expires = issue(grant, issuer_id, issuer_key, opts.hours)
+        print("Anyone with this code can activate until", datetime.fromtimestamp(expires, UTC).isoformat())
+        print(code)
     except Refused as exc:
         parser.exit(1, f"{exc}\n")
-    except sqlite3.IntegrityError:
-        parser.exit(1, "This key already has an invitation. Issue a new scoped key.\n")
-    except (Exception, KeyboardInterrupt):  # noqa: BLE001 — no upstream secret or traceback.
-        parser.exit(1, "Invitation operation failed. Reconcile key status before retrying.\n")
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 — no upstream secrets or traceback.
+        parser.exit(1, "Invitation failed. Check the receipt and revoke any abandoned data key before retrying.\n")

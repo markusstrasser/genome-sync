@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +35,7 @@ def launcher(path, command):
     path.chmod(0o755)
 
 
-def stage(work, revision, host):
+def stage(work, revision):
     payload = work / "root"
     runtime = payload / LIB / revision
     python = runtime / "bin/python3"
@@ -54,7 +53,6 @@ def stage(work, revision, host):
     shutil.copytree(clean / STDLIB / "site-packages", site,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "direct_url.json", "_virtualenv.*"))
     module = site / "genome_sync"
-    (module / "activation-host").write_text(host + "\n")
     (module / "revision").write_text(revision + "\n")
     launcher(payload / BIN, f'"$here/../../../{LIB}/{revision}/bin/python3" -I -c '
              "'from genome_sync.cli import main; main()'")
@@ -62,14 +60,14 @@ def stage(work, revision, host):
     return payload, runtime
 
 
-def smoke(work, archive, revision, host):
+def smoke(work, archive, revision):
     expanded = work / "unpacked"
     run("/usr/sbin/pkgutil", "--expand-full", archive, expanded)
     root = expanded / "Payload"
     runtime = root / LIB / revision
     home = work / "home"
     home.mkdir()
-    env = {"HOME": str(home), "PATH": SYSTEM_PATH, "GENOME_SYNC_ACTIVATION_HOST": "wrong.invalid"}
+    env = {"HOME": str(home), "PATH": SYSTEM_PATH}
 
     def check(expected, *args):
         output = run(*args, env=env, capture_output=True, text=True).stdout
@@ -80,29 +78,26 @@ def smoke(work, archive, revision, host):
     check("genome-sync activate", root / BIN, "--help")
     check("Read one SELECT", root / BIN, "query", "--help")
     check("version 4.7.1 ", runtime / "bin/b2", "version")
-    check(host, runtime / "bin/python3", "-I", "-c",
+    check("--hours {24,72,120}", root / BIN, "invite", "--help")
+    check("72", runtime / "bin/python3", "-I", "-c",
           "import duckdb, pysam, keyring, backports.zstd, genome_sync.reader; "
-          "from genome_sync.enrollment import activation_host; print(activation_host())")
+          "from genome_sync.enrollment import redeem; from genome_sync.invites import DEFAULT_HOURS; print(DEFAULT_HOURS)")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", help="HTTPS hostname, required for a signed build")
     parser.add_argument("--application", help="Developer ID Application identity")
     parser.add_argument("--installer", help="Developer ID Installer identity")
     args = parser.parse_args()
     if sys.platform != "darwin" or platform.machine() != "arm64":
         parser.error("Requires Apple silicon macOS.")
-    signing = any((args.application, args.installer, args.host))
-    if signing and not (args.application and args.installer and args.host
-                        and re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", args.host)
-                        and not args.host.endswith(".invalid")):
-        parser.error("Supply both signing identities and the production HTTPS hostname together.")
+    signing = bool(args.application or args.installer)
+    if signing and not (args.application and args.installer):
+        parser.error("Supply both signing identities together.")
     if signing and run("git", "status", "--porcelain", capture_output=True).stdout:
         parser.error("Signing requires a clean checkout.")
     commit = run("git", "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip()
     revision = commit if signing else f"rehearsal-{commit}"
-    host = args.host or "activate.invalid"
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     target = ROOT / "dist" / f"genome-sync-{version}-{revision}-arm64.pkg"
     target.parent.mkdir(exist_ok=True)
@@ -110,7 +105,7 @@ def main():
         parser.error("A signed build for this revision already exists.")
     with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         work = Path(folder)
-        payload, runtime = stage(work, revision, host)
+        payload, runtime = stage(work, revision)
         options = []
         if signing:
             for path in [*runtime.rglob("*.dylib"), *runtime.rglob("*.so"), runtime / "bin/python3"]:
@@ -120,7 +115,7 @@ def main():
         archive = work / target.name
         run("/usr/bin/pkgbuild", "--root", payload, "--identifier", "org.synthoria.genome-sync",
             "--version", version, "--install-location", "/", *options, archive)
-        smoke(work, archive, revision, host)
+        smoke(work, archive, revision)
         archive.replace(target)
     print("SHA-256", hashlib.sha256(target.read_bytes()).hexdigest(), target)
     print("Notarization and stapling still required." if signing else "Unsigned rehearsal only. Do not distribute.")

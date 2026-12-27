@@ -1,10 +1,10 @@
-"""Offline invitation lifecycle, including the host's actual WSGI application."""
+"""B2-only invitation tests. All network and credential-store boundaries are synthetic."""
 
+import base64
+import hashlib
 import io
 import json
 import os
-import sqlite3
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pexpect
@@ -17,70 +17,213 @@ from genome_sync.invites import Grant, Refused
 
 delivery_bytes = native.delivery_bytes
 GRANT = Grant("tester", "test-key-id", "not-a-real-application-key")
+SECOND = Grant("tester", "second-id", "second-fake-key")
+ISSUER = ("invitation-key", "secret-for-invitations")
+BUCKET = "private-invitations"
+BASE = "/b2api/v4/b2_"
+
+
+def basic(key_id, key):
+    return "Basic " + base64.b64encode(f"{key_id}:{key}".encode()).decode()
 
 
 def scope(**changes):
     value = {"buckets": [{"name": invites.BUCKET, "id": "bucket"}],
-                 "capabilities": ["listBuckets", "listFiles", "readFiles"], "namePrefix": "tester/"}
+             "capabilities": ["listBuckets", "listFiles", "readFiles"], "namePrefix": "tester/"}
     value.update(changes)
-    return json.dumps({"apiInfo": {"storageApi": {"allowed": value}}}).encode()
+    return value
 
 
-def exchange(host, method, path, *, body=None, headers=None):
-    if path == "/b2api/v4/b2_authorize_account":
-        assert method == "GET" and host == "api.backblazeb2.com"
-        return 200, scope()
-    assert method == "POST" and host == "activate.invalid"
-    assert len(body) == 64 and GRANT.application_key.encode() not in body
-    status = []
-    data = invites.application({
-        "REQUEST_METHOD": method, "PATH_INFO": path, "wsgi.input": io.BytesIO(body),
-        "CONTENT_LENGTH": str(len(body)), "CONTENT_TYPE": headers["Content-Type"],
-    }, lambda line, meta: status.append((int(line.split()[0]), dict(meta))))
-    [(result, meta)] = status
-    assert meta["Cache-Control"] == "no-store"
-    return result, b"".join(data)
+def response(data):
+    return 200, json.dumps(data).encode()
+
+
+class Storage:
+    """Independent B2 contract double. Only a temporary token can read an invitation."""
+
+    def __init__(self):
+        self.objects = {}
+        self.permissions = {}
+        self.revoked = set()
+        self.expiry_ms = None
+        self.data_scope = scope()
+        self.issuer_scope = scope(buckets=[{"name": BUCKET, "id": "private"}],
+                                  capabilities=["listBuckets", "writeFiles", "shareFiles"], namePrefix="invitations/")
+        self.kind = "allPrivate"
+        self.api = "https://api001.backblazeb2.com"
+        self.files = "https://f001.backblazeb2.com"
+        self.upload = "https://pod-000-1005-03.backblaze.com/b2api/v4/b2_upload_file?cvt=abc&bucket=private"
+        self.receipt = {}
+        self.auth = {}
+        self.token = "temporary.synthetic-token"
+        self.calls = []
+        self.now = 1_800_000_000
+
+    def issue(self, grant=GRANT, hours=72):
+        return invites.issue(grant, *ISSUER, hours)
+
+    def request(self, host, method, path, *, body=None, headers=None):
+        self.calls.append((host, method, path, headers, body))
+        token = headers["Authorization"]
+        if path == BASE + "authorize_account":
+            assert host == "api.backblazeb2.com" and method == "GET"
+            if token == basic(*ISSUER):
+                allowed = self.issuer_scope
+            else:
+                [grant] = [g for g in (GRANT, SECOND) if basic(g.key_id, g.application_key) == token]
+                if grant.key_id in self.revoked:
+                    return 401, b""
+                allowed = self.data_scope
+            return response({"apiInfo": {"storageApi": {"allowed": allowed, "apiUrl": self.api,
+                                                         "downloadUrl": self.files}},
+                             "authorizationToken": "account-token", "accountId": "account",
+                             "applicationKeyExpirationTimestamp": self.expiry_ms})
+        if host == "f001.backblazeb2.com":
+            assert method == "GET" and body is None and "?" not in path
+            name, expires = self.permissions.get(token, ("", 0))
+            if self.now >= expires or path != f"/file/{BUCKET}/{name}":
+                return 401, b""
+            return 200, self.objects[name]
+        assert method == "POST"
+        if host == "pod-000-1005-03.backblaze.com":
+            assert path == BASE + "upload_file?cvt=abc&bucket=private"
+            assert token == "upload-token"
+            name = headers["X-Bz-File-Name"]
+            digest = hashlib.sha1(body, usedforsecurity=False).hexdigest()
+            assert digest == headers["X-Bz-Content-Sha1"] and name.startswith("invitations/")
+            self.objects[name] = body
+            return response({"bucketId": "private", "contentLength": len(body), "fileId": "file",
+                             "contentSha1": digest, "fileName": name, **self.receipt})
+        assert host == "api001.backblazeb2.com" and token == "account-token"
+        args = json.loads(body)
+        assert args["bucketId"] == "private"
+        if path == BASE + "list_buckets":
+            assert args["accountId"] == "account"
+            return response({"buckets": [{"bucketType": self.kind, "bucketName": BUCKET, "bucketId": "private"}]})
+        if path == BASE + "get_upload_url":
+            return response({"bucketId": "private", "uploadUrl": self.upload, "authorizationToken": "upload-token"})
+        assert path == BASE + "get_download_authorization"
+        name = args["fileNamePrefix"]
+        assert name in self.objects
+        temporary = self.token + str(len(self.permissions))
+        self.permissions[temporary] = (name, self.now + args["validDurationInSeconds"])
+        return response({"bucketId": "private", "fileNamePrefix": name, "authorizationToken": temporary, **self.auth})
 
 
 @pytest.fixture
-def host(tmp_path, monkeypatch):
-    db = tmp_path / "store"
-    monkeypatch.setenv("GENOME_SYNC_INVITE_DIR", str(db))
-    monkeypatch.setenv("GENOME_SYNC_ACTIVATION_HOST", "activate.invalid")
-    monkeypatch.setattr(invites, "request", exchange)
-    return db
+def cloud(tmp_path, monkeypatch):
+    fake = Storage()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "operator"))
+    monkeypatch.setattr(invites, "request", fake.request)
+    monkeypatch.setattr(invites, "time", type("Clock", (), {"time": lambda: fake.now}))
+    return fake
 
 
-def test_redeem_once_under_contention_and_after_reopen(host):
-    code, expires = invites.issue(host, GRANT)
-    database = host / "invites.sqlite3"
-    for value in (GRANT.donor, GRANT.application_key, code):
-        assert value.encode() not in database.read_bytes()
-
-    def attempt(_):
-        try:
-            return invites.redeem("activate.invalid", code)
-        except Refused:
-            return None
-
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        attempts = list(pool.map(attempt, range(5)))
-    assert attempts.count(GRANT) == 1 and attempts.count(None) == 4
-    with sqlite3.connect(database) as db:
-        [(sealed, key, expiry, spent)] = db.execute("SELECT sealed, key_id, expires, consumed FROM invitations")
-    assert sealed is None and key == GRANT.key_id and expiry == expires and spent
-    assert attempt(0) is None
-    with pytest.raises(sqlite3.IntegrityError):
-        invites.issue(host, GRANT)
-
-
-def test_expiry_does_not_extend_after_restart(host, monkeypatch):
-    code, expires = invites.issue(host, GRANT)
-    monkeypatch.setattr(invites.time, "time", lambda: expires)
+@pytest.mark.parametrize("hours", [24, 72, 120])
+def test_window_and_replay(cloud, hours, tmp_path):
+    code, expires = cloud.issue(hours=hours)
+    invitation = invites.Invitation.parse(code)
+    name, token_expiry = cloud.permissions[invitation.token]
+    assert token_expiry == expires == cloud.now + hours * 3600
+    assert name == "invitations/" + hashlib.sha256(invitation.key).hexdigest()
+    assert cloud.calls[-1][3]["Authorization"] == invitation.token
+    assert grant_safe(cloud.objects[name], code)
+    [path] = (tmp_path / "operator/genome-sync/issued").iterdir()
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert json.loads(path.read_bytes()) == {"key_id": GRANT.key_id, "object": name, "expires": expires}
+    packed = base64.urlsafe_b64decode(code[4:-4] + "===")
+    assert all(secret.encode() not in packed for secret in (*ISSUER, GRANT.application_key, GRANT.donor))
+    assert b"account-token" not in packed and b"upload-token" not in packed
+    assert invites.redeem(code) == GRANT
+    cloud.now = expires - 1
+    assert invites.redeem(code) == GRANT
+    cloud.now = expires
     with pytest.raises(Refused, match="expired"):
-        invites.redeem("activate.invalid", code)
-    with invites.database(host) as (db, _):
-        assert db.execute("SELECT sealed, consumed FROM invitations").fetchone() == (None, None)
+        invites.redeem(code)
+    # Even a cached or delayed response cannot extend the printed deadline in the CLI.
+    cloud.permissions[invitation.token] = (name, expires + 10)
+    with pytest.raises(Refused, match="expired"):
+        invites.redeem(code)
+
+
+def grant_safe(blob, code):
+    return all(item.encode() not in blob for item in (GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER, code))
+
+
+def test_data_key_must_outlast_invitation(cloud):
+    cloud.expiry_ms = (cloud.now + 72 * 3600) * 1000
+    with pytest.raises(Refused, match="beyond"):
+        cloud.issue()
+    assert not cloud.objects
+    cloud.expiry_ms += 86400 * 1000
+    code, _ = cloud.issue()
+    assert invites.redeem(code) == GRANT
+
+
+def test_one_key_per_invitation_including_replay(cloud):
+    code, _ = cloud.issue()
+    left, right = invites.redeem(code), invites.redeem(code)
+    with pytest.raises(Refused, match="already been reserved"):
+        cloud.issue()
+    assert len(cloud.objects) == 1
+    other, _ = cloud.issue(SECOND)
+    cloud.revoked.add(GRANT.key_id)
+    for grant in left, right:
+        with pytest.raises(Refused):
+            invites.verify_scope(grant)
+    invites.verify_scope(invites.redeem(other))
+
+
+@pytest.mark.parametrize("defect", [
+    "public", "prefix", "delivery", "broad", "api", "files", "upload", "receipt", "scope", "bucket", "account", "token",
+])
+def test_issuer_refuses_wrong_bucket_scope_endpoints_and_receipts(cloud, defect):
+    if defect == "public":
+        cloud.kind = "allPublic"
+    elif defect == "prefix":
+        cloud.issuer_scope["namePrefix"] = None
+    elif defect == "delivery":
+        cloud.issuer_scope["buckets"][0]["name"] = invites.BUCKET
+    elif defect == "broad":
+        cloud.issuer_scope["capabilities"].append("deleteFiles")
+    elif defect in ("api", "files", "upload"):
+        setattr(cloud, defect, "https://f001.backblazeb2.com.invalid/b2api/v4/b2_upload_file")
+    elif defect == "receipt":
+        cloud.receipt["contentSha1"] = "0" * 40
+    elif defect == "scope":
+        cloud.auth["fileNamePrefix"] = "invitations/"
+    elif defect == "bucket":
+        cloud.auth["bucketId"] = "other"
+    elif defect == "account":
+        cloud.auth["authorizationToken"] = "account-token"
+    elif defect == "token":
+        cloud.auth["authorizationToken"] = "incorrect"
+    with pytest.raises(Refused):
+        cloud.issue()
+    if defect not in ("receipt", "scope", "bucket", "account", "token"):
+        assert not cloud.objects
+    else:
+        with pytest.raises(Refused, match="already been reserved"):
+            cloud.issue()
+
+
+def test_secret_never_sent_to_arbitrary_host(cloud):
+    code, _ = cloud.issue()
+    invitation = invites.Invitation.parse(code)
+    cloud.calls.clear()
+    for fields in (b"f001.invalid.bucket.invite", b"001.private/path.token", b"001.private.token\r\nBad"):
+        malformed = "GS1." + base64.urlsafe_b64encode(invitation.key + fields).decode().rstrip("=") + ".END"
+        with pytest.raises(invites.InvalidCode):
+            invites.redeem(malformed)
+    for malformed in (code[:-1], "old-invitation", "GS1." + "A" * 900 + ".END"):
+        with pytest.raises(invites.InvalidCode):
+            invites.redeem(malformed)
+    assert not cloud.calls
+    assert invites.redeem(code) == GRANT
+    [(host, method, path, headers, body)] = cloud.calls
+    assert (host, method, body) == ("f001.backblazeb2.com", "GET", None)
+    assert headers["Authorization"] == invitation.token and path.endswith(invites._object(invitation.key))
+    assert base64.urlsafe_b64encode(invitation.key).decode().rstrip("=") not in repr(cloud.calls)
 
 
 @pytest.mark.parametrize("changes", [
@@ -89,16 +232,16 @@ def test_expiry_does_not_extend_after_restart(host, monkeypatch):
     {"buckets": []}, {"buckets": [{"id": "x", "name": "other"}]},
     {"buckets": [{"id": "a", "name": invites.BUCKET}, {"id": "b", "name": "other"}]},
 ])
-def test_refuse_broad_or_unusable_access_at_issuance_and_on_device(host, monkeypatch, changes):
-    monkeypatch.setattr(invites, "request", lambda *a, **kw: (200, scope(**changes)))
+def test_refuse_broad_or_unusable_access_at_issuance_and_on_device(cloud, monkeypatch, changes):
+    cloud.data_scope = scope(**changes)
     with pytest.raises(Refused):
-        invites.issue(host, GRANT)
-    assert not host.exists()
+        cloud.issue()
+    assert not cloud.objects
     with pytest.raises(Refused):
         invites.verify_scope(GRANT)
 
 
-def test_decline_untrusted_store_before_redemption(host, monkeypatch):
+def test_decline_untrusted_store_before_redemption(cloud, monkeypatch):
     monkeypatch.setattr(enrollment, "secret", lambda _: pytest.fail("asked for a code"))
     with pytest.raises(Refused):
         enrollment.enroll(object(), "profile", "")
@@ -118,8 +261,8 @@ class Store:
         del self.values[service, name]
 
 
-def test_resume_if_b2_check_fails_and_do_not_replace_other_profile(host, monkeypatch):
-    code, _ = invites.issue(host, GRANT)
+def test_resume_if_b2_check_fails_and_do_not_replace_other_profile(cloud, monkeypatch):
+    code, _ = cloud.issue()
     store = Store()
     monkeypatch.setattr(enrollment, "secure", lambda _: True)
     with pytest.raises(Refused, match="No pending setup"):
@@ -129,6 +272,7 @@ def test_resume_if_b2_check_fails_and_do_not_replace_other_profile(host, monkeyp
     with pytest.raises(OSError):
         enrollment.enroll(store, "profile", "")
     monkeypatch.setattr(enrollment, "secret", lambda _: pytest.fail("second code"))
+    cloud.now += 120 * 3600
     monkeypatch.setattr(enrollment, "verify_scope", invites.verify_scope)
     with pytest.raises(Refused, match="another profile"):
         enrollment.enroll(store, "profile", "other")
@@ -136,22 +280,28 @@ def test_resume_if_b2_check_fails_and_do_not_replace_other_profile(host, monkeyp
     assert enrollment.enroll(store, "profile", "", replace=True) == GRANT
 
 
-def test_substitution_and_redirect_are_refused(host, monkeypatch):
-    code, _ = invites.issue(host, GRANT)
+def test_substitution_and_redirect_are_refused(cloud, monkeypatch):
+    code, _ = cloud.issue()
     monkeypatch.setattr(invites, "request", lambda *a, **kw: (200, b"damaged"))
     with pytest.raises(Refused, match="Invalid activation response"):
-        invites.redeem("activate.invalid", code)
+        invites.redeem(code)
     monkeypatch.setattr(invites, "request", lambda *a, **kw: (302, b""))
     with pytest.raises(Refused, match="unavailable"):
-        invites.redeem("activate.invalid", code)
+        invites.redeem(code)
 
 
 @pytest.mark.parametrize("choice", ["", "r"])
-def test_private_terminal_first_download_and_repeat(host, fake_genome_sync, delivery_bytes, tmp_path, choice):
+def test_private_terminal_first_download_and_repeat(cloud, fake_genome_sync, delivery_bytes, tmp_path, choice):
     """A shim gives the real enrollment module synthetic network and keyring boundaries."""
     client = fake_genome_sync
     native.package(client, delivery_bytes, 1, extra=report(tmp_path))
-    code, _ = invites.issue(host, GRANT)
+    # Exercise a near-limit opaque token in a real pseudo-terminal.
+    cloud.token = "T" * 612
+    code, _ = cloud.issue()
+    assert 880 <= len(code) <= invites.MAX_CODE
+    blob = tmp_path / "offline-invitation"
+    blob.write_text(json.dumps({"objects": {k: v.decode() for k, v in cloud.objects.items()},
+                                "permissions": cloud.permissions}))
     tools = Path(client.environment["PATH"].split(os.pathsep)[0])
     # Inject doubles only in this temporary test interpreter, never via production flags.
     shim = tools / "python-for-fixture"
@@ -171,7 +321,7 @@ import sys
 from pathlib import Path
 import os
 sys.path.insert(0, os.environ["TESTS"])
-from test_invites import enrollment, invites, exchange, Store
+from test_invites import enrollment, invites, Storage, Store
 import json
 class FakeStore(Store):
     def __init__(self):
@@ -182,7 +332,12 @@ class FakeStore(Store):
     def save(self):
         self.file.write_text(json.dumps({k: v for (_, k), v in self.values.items()}))
 store = FakeStore()
-invites.request = exchange
+cloud = Storage()
+data = json.loads(Path(os.environ["OFFLINE_STORAGE"]).read_text())
+cloud.objects = {k: v.encode() for k, v in data["objects"].items()}
+cloud.permissions = data["permissions"]
+invites.request = cloud.request
+invites.time = type("Clock", (), {"time": lambda: cloud.now})
 enrollment.keyring.get_keyring = lambda: store
 enrollment.secure = lambda _: True
 sys.argv = sys.argv[3:]
@@ -193,7 +348,7 @@ finally:
 ''')
     env = dict(client.environment, FIXTURE=str(fixtures), TESTS=str(Path(__file__).parent.absolute()),
                MOCK_KEYCHAIN=str(tmp_path / "mock-secure"), SHIM=str(shim),
-               GENOME_SYNC_INVITE_DIR=str(host), GENOME_SYNC_ACTIVATION_HOST="activate.invalid")
+               OFFLINE_STORAGE=str(blob))
     transcript = io.StringIO()
 
     def start():
@@ -203,6 +358,10 @@ finally:
 
     first = start()
     first.expect_exact("Activation code (hidden): ")
+    if choice:
+        first.send(code[:60] + "\n" + code[60:] + "\n")
+        first.expect_exact("Copy the full code")
+        first.expect_exact("Activation code (hidden): ")
     first.sendline(code)
     first.expect_exact("Save your genome data where?")
     first.sendline(str(client.destination))
@@ -211,6 +370,7 @@ finally:
     first.expect(pexpect.EOF)
     first.close()
     assert first.exitstatus == 0 and not client.config_file.exists()
+    blob.write_text(json.dumps({"objects": {}, "permissions": {}}))
     resumed = start()
     resumed.expect_exact("Resuming setup with saved access")
     resumed.expect_exact("Save your genome data where?")
@@ -224,6 +384,7 @@ finally:
     resumed.close()
     assert resumed.exitstatus == 0, transcript.getvalue()
     assert "Report:" in transcript.getvalue()
+    assert code[:60] not in transcript.getvalue() and code[60:] not in transcript.getvalue()
     assert json.loads(client.config_file.read_bytes())["only"] == ("results" if choice else "")
     for path in client.payloads:
         assert (client.destination / path).exists() == (not choice)
@@ -292,24 +453,67 @@ def test_interactive_summary_survives_background_queries(fake_genome_sync, deliv
     assert "no complete comparison" in output and "/CHANGES.md" not in output
 
 
-def test_operator_only_prints_code_on_success_and_can_reconcile(host, monkeypatch, capsys):
+def test_operator_prints_verified_code_only_and_reports_expiry(cloud, monkeypatch, capsys):
     monkeypatch.setattr(invites.sys.stdout, "isatty", lambda: True)
-    inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key] * 2)
+    inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER] * 2)
     monkeypatch.setattr(invites, "secret", lambda _: next(inputs))
     invites.operator([])
     text = capsys.readouterr().out
     code = text.splitlines()[-1]
-    assert "expires" in text and GRANT.application_key not in text
+    assert "activate until" in text and all(k not in text for k in (*ISSUER, GRANT.application_key))
+    assert invites.redeem(code) == GRANT
+    assert next(iter(cloud.permissions.values()))[1] == cloud.now + 72 * 3600
     with pytest.raises(SystemExit) as error:
         invites.operator([])
     assert error.value.code == 1 and not capsys.readouterr().out
-    for status in ("pending", "redeemed"):
-        if status == "redeemed":
-            assert invites.redeem("activate.invalid", code) == GRANT
-        invites.operator(["--list"])
-        listing = capsys.readouterr().out
-        assert status in listing and GRANT.key_id in listing
-        assert GRANT.application_key not in listing and code not in listing
+
+
+def test_failed_readback_never_prints_code(cloud, monkeypatch, capsys):
+    monkeypatch.setattr(invites.sys.stdout, "isatty", lambda: True)
+    inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER])
+    monkeypatch.setattr(invites, "secret", lambda _: next(inputs))
+    monkeypatch.setattr(invites.Invitation, "download", lambda self: b"wrong")
+    with pytest.raises(SystemExit):
+        invites.operator(["--hours", "120"])
+    assert next(iter(cloud.permissions.values()))[1] == cloud.now + 120 * 3600
+    output = capsys.readouterr()
+    assert not output.out and "readback" in output.err
+
+
+def test_replacement_cannot_lose_pending_grant(cloud, monkeypatch):
+    store = Store()
+    monkeypatch.setattr(enrollment, "secure", lambda _: True)
+    code, _ = cloud.issue()
+    monkeypatch.setattr(enrollment, "secret", lambda _: code)
+    assert enrollment.enroll(store, "profile", "") == GRANT
+    saved = store.values.copy()
+    code, _ = cloud.issue(SECOND)
+    monkeypatch.setattr("builtins.input", lambda: "n")
+    cloud.data_scope["namePrefix"] = None
+    with pytest.raises(Refused):
+        enrollment.enroll(store, "profile", "tester", replace=True)
+    assert store.values == saved
+    cloud.data_scope = scope()
+    original = store.set_password
+
+    def interrupt(service, account, value):
+        original(service, account, value)
+        if SECOND.application_key in value:
+            raise OSError("interrupted")
+
+    monkeypatch.setattr(store, "set_password", interrupt)
+    with pytest.raises(OSError):
+        enrollment.enroll(store, "profile", "tester", replace=True)
+    assert store.values == saved
+
+
+def test_an_unrelated_journal_does_not_allow_reuse(tmp_path):
+    folder = tmp_path / "old"
+    state = folder / ".genome-state"
+    state.mkdir(parents=True)
+    (state / "withdrawals.journal.jsonl").touch()
+    with pytest.raises(Refused, match="fresh empty"):
+        enrollment.bind_folder(tmp_path, folder, GRANT.key_id)
 
 
 def test_lost_local_copy_cannot_turn_into_an_unapproved_transfer(tmp_path):

@@ -24,11 +24,12 @@ Explicitly synchronize your genome data.
 
 USAGE:
   genome-sync             first download or update
-  genome-sync activate    enter a fresh one-time code (interactive only)
+  genome-sync activate    enter a time-limited code (interactive only)
   genome-sync --version
 
   First run: paste your code into the hidden prompt. All available data
   is selected. Choose a fresh private folder and review sizes before download.
+  Anyone with the code can activate until the deadline.
   Never put the code in a command, email reply, chat or support log.
 
   genome-sync [sync] [options]
@@ -165,7 +166,7 @@ fi
 CLIENT_SRC="$(cd "$(dirname "$0")/.." && pwd -P)" || exit 1
 HELPERS="$CLIENT_SRC/genome_sync"
 PACKAGED=0
-if [ -f "$HELPERS/activation-host" ]; then
+if [ -f "$HELPERS/revision" ]; then
   PACKAGED=1
   B2_RUN=("${GENOME_SYNC_PYTHON%/*}/b2")
 fi
@@ -342,7 +343,7 @@ if [ -n "$ENROLL" ]; then
   APP_KEY="${credential_payload#*$'\n'}"
   unset credential_payload
   COMMAND=setup
-  echo "Access confirmed. Your local files are sensitive. Choose a private folder." >&2
+  echo "Access confirmed. Choose a new private folder, or the same folder to resume." >&2
 fi
 case "$COMMAND" in
   setup)
@@ -1044,10 +1045,8 @@ if [ -n "$existing_donor" ] && [ "$existing_donor" != "$DONOR" ]; then
   say "\n${R}  Refusing to sync.${X} ${B}${DEST_ABS}${X} belongs to ${B}${existing_donor}${X}, not ${DONOR}."
   exit 1
 fi
-if [ -n "$ENROLL" ] && [ "$SETUP_REPEATED" -eq 0 ] && [ ! -f "$DEST_ABS/.genome-state/withdrawals.journal.jsonl" ] && { [ -n "$existing_donor" ] ||
-    [ -n "$(find "$DEST_ABS" -mindepth 1 -maxdepth 1 ! -name '.genome-state' ! -name '.DS_Store' -print -quit)" ]; }; then
-  echo "Choose a fresh empty folder. Your previous download is unchanged." >&2
-  exit 1
+if [ -n "$ENROLL" ] && { [ "$SETUP_REPEATED" -eq 0 ] || [ "$DEST_ABS" != "$configured_destination" ]; }; then
+  "${PY[@]}" -I -m genome_sync.enrollment folder "$CONFIG_ROOT" "$DEST_ABS" >/dev/null || exit 1
 fi
 if [ -z "$existing_donor" ] && [ -z "$ENROLL" ]; then
   if [ -n "$(find "$DEST_ABS" -type f ! -name '.*' -print -quit 2>/dev/null)" ]; then
@@ -1337,7 +1336,7 @@ def read_regular(source, *, label):
 def capture_control(remote, *, label):
     name = hashlib.sha256(remote.key.encode()).hexdigest()
     destination = control_dir / f"activation-{name}.json"
-    bundled = Path(client_src) / "genome_sync" / "activation-host"
+    bundled = Path(client_src) / "genome_sync" / "revision"
     tool = [str(Path(sys.executable).with_name("b2"))] if bundled.is_file() else [
         "uvx", "--from", f"b2=={b2_version}", "b2",
     ]
