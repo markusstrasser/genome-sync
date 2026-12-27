@@ -204,7 +204,14 @@ if arguments[:2] == ["file", "download"]:
     if failure_suffix and source.as_posix().endswith(failure_suffix):
         print("injected fake B2 download failure", file=sys.stderr)
         raise SystemExit(9)
-    shutil.copyfile(source, destination)
+    if source.relative_to(remote_root).as_posix() == os.environ.get("FAKE_B2_SPARSE_PATH"):
+        [row] = json.loads(os.environ["FAKE_B2_EXTRA_ROWS"])
+        with open(destination, "wb") as stream:
+            stream.truncate(row["size"])
+            if os.environ["FAKE_B2_SPARSE_DAMAGE"] == "1":
+                stream.write(b"X")
+    else:
+        shutil.copyfile(source, destination)
     late_currency = os.environ.get("FAKE_B2_CURRENCY_ON_RESULT_DOWNLOAD")
     if late_currency and source.as_posix().endswith("stage_a/result.tsv"):
         shutil.copyfile(late_currency, source.parent.parent / "_currency.json")
