@@ -22,6 +22,7 @@ from genome_sync.reader import (
     QueryRefused,
     Reader,
     _Pin,
+    _session_db,
 )
 from genome_sync.storage import Refused, SnapshotStaleWithdrawn, encode, load, sha
 
@@ -136,11 +137,12 @@ def test_answers_only_legacy_folder(fake_genome_sync, tmp_path):
     package(fake_genome_sync, make_delivery(tmp_path / "kernel"), 1)
     sync(fake_genome_sync)
     with DonorView(fake_genome_sync.destination, ASSAY) as view:
-        row, = view.query("FROM gene_dossier(?)", [" gene "])
+        row, = view.query("FROM gene_dossier(?) WHERE layer='answers'", [" gene "])
         assert row["source_table"] == "claims" and json.loads(row["evidence"])["val"] == 7
         for query in ("gene_dossier('ABSENT')", "medication_dossier('unknown')", "coverage_at('chr1',1,2)"):
-            row, = view.query("FROM " + query)
+            row, = view.query(f"FROM {query} WHERE status='missing'")
             assert row["status"] == "missing" and row["evidence"] is None
+            assert view.query(f"SELECT source_db FROM {query} WHERE status='unavailable'") == [{"source_db": "donor"}]
 
 
 @pytest.fixture(scope="module")
@@ -235,7 +237,8 @@ def test_single_all_sources_readonly(release):
                 SELECT a.status, d.depth, u.trap FROM answers.main.claims a, donor.main.observations d,
                     memory.unsealed.research u WHERE a.claim_id='controls.marker/CUR:opaque'
             """) == [{"status": "refused", "depth": 12, "trap": "research limit"}]
-            assert view.query("SELECT count(*) AS n FROM duckdb_databases() WHERE readonly") == [{"n": 2}]
+            assert view.query("SELECT database_name FROM duckdb_databases() WHERE readonly ORDER BY 1") == [
+                {"database_name": name} for name in ("answers", "donor", "memory")]
             assert view.query("SELECT current_setting('enable_external_access') AS ext") == [{"ext": False}]
             for sql in ("INSERT INTO donor.main.observations VALUES (1)", "DROP TABLE memory.unsealed.research",
                         "DROP MACRO gene_dossier", "FROM read_parquet('x.parquet')", "SELECT 1; SELECT 2"):
@@ -280,22 +283,107 @@ def test_coverage_boundaries_gaps_and_withdrawal(release):
     with DonorView(release.destination, ASSAY) as view:
         rows = view.query("FROM coverage_at(?,?,?) WHERE layer<>'inventory'", ["chr6", 100, 104])
         assert {r["source_table"] for r in rows} >= {"caller_paralogs", "caller_repeats", "read_depth", "research"}
+        research, = [r for r in rows if r["source_table"] == "research"]
+        assert (research["start0"], research["end0"]) == (99, 100)
+        assert not view.query("FROM coverage_at('chr6',101,101) WHERE source_table='research'")
         states = {(r["start0"], r["coverage_state"]) for r in rows}
         assert {(99, "covered_ref"), (100, "uncovered"), (101, "refused"),
                 (102, "withdrawn"), (103, "covered_ref")} <= states
-        assert all(r["start0"] < 104 and r["end0"] > 99 for r in rows)
+        assert [r["source_table"] for r in rows if r["status"] == "unplaced"] == ["caller_sawfish"]
+        assert all(r["start0"] < 104 and r["end0"] > 99 for r in rows if r["status"] != "unplaced")
         assert "0/1" not in str(rows)
         assert any(r["source_table"] == "coverage_gaps" and r["evidence"] is None for r in rows)
         assert any("Withdrawn" in (r["trap_warning"] or "") for r in rows)
         assert not any(r["source_table"] == "caller_repeats" for r in view.query("FROM coverage_at('chr6',101,101)"))
         assert any(r["source_table"] == "caller_paralogs" and r["refusal"] == "failed_for_coverage"
                    for r in view.query("FROM coverage_at('chr7',301,301)"))
-        gaps = view.query("FROM coverage_at('chr6',91,99) WHERE layer<>'inventory' ORDER BY start0")
+        gaps = view.query("""FROM coverage_at('chr6',91,99) WHERE layer<>'inventory'
+                             AND status IS DISTINCT FROM 'unplaced' ORDER BY start0""")
         assert [(r["coverage_state"], r["start0"], r["end0"]) for r in gaps] == [
             ("blind", 90, 92), ("uncovered", 92, 94), ("missing", 94, 99)]
         for start, end in [(0, 1), (2, 1), (None, 1), (1, 1.5)]:
             with pytest.raises(QueryRefused):
                 view.query("FROM coverage_at('chr6', ?, ?)", [start, end])
+
+
+@pytest.mark.parametrize("macro", ["_dossier('HFE',NULL)", "_coverage('chr6',99,100)"])
+def test_helper_caveat_when_projection_omits_claims(release, macro):
+    with Reader(release.destination, ASSAY) as view:
+        rows = view.query(f"SELECT evidence FROM {macro} WHERE source_table='research'")
+        assert rows and any("standard caveat columns" in c["caveat"] for c in rows.freshness["caveats"])
+
+
+@pytest.fixture
+def structural():
+    with duckdb.connect() as db:
+        db.execute("""
+            ATTACH ':memory:' AS answers;
+            ATTACH ':memory:' AS donor;
+            CREATE TABLE answers.claims AS FROM (VALUES
+                ('site_call/chr1:5000:A:G','refused','withdrawn',true),
+                ('sv/retired','refused','withdrawn',true)
+            ) t(claim_id,status,reason,is_withdrawn);
+            CREATE TABLE donor.callable_spans AS SELECT 'chr1' contig,1500 start0,2500 end0,true callable;
+            CREATE TABLE donor.k_cds_models AS SELECT 'chr1' contig,1900 start0,2100 end0,'HFE' gene,'T' transcript_id;
+            CREATE TABLE donor.caller_sv (
+                contig VARCHAR, start0 BIGINT, end0 BIGINT, vcf_pos1 BIGINT, vcf_end1 BIGINT, svtype VARCHAR,
+                mate_contig VARCHAR, mate_pos1 BIGINT, caller VARCHAR, caller_status VARCHAR DEFAULT 'recorded',
+                gt_indices VARCHAR DEFAULT '0/1', signed_rule_reason VARCHAR, result_id VARCHAR
+            );
+        """)
+        install(db, {"single": ("answers", "donor", "unsealed")})
+        yield db
+
+
+@pytest.mark.parametrize("kind,end", [("INS", 2002), ("BND", 2001), ("TRA", 2001)])
+def test_structural_call_surfaces_under_callable_gene(structural, kind, end):
+    db = structural
+    if kind == "INS":
+        db.execute("""INSERT INTO donor.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,caller,signed_rule_reason)
+                      VALUES ('chr1',NULL,NULL,2001,2002,'INS','dysgu','empty_alt')""")
+    else:
+        db.execute("""INSERT INTO donor.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,mate_contig,mate_pos1)
+                      VALUES ('chr9',99,100,100,9000,?,'chr1',2001)""", [kind])
+        assert db.execute("SELECT start0,end0 FROM coverage_at('chr9',100,100) WHERE source_table='caller_sv'").fetchall() == [(99, 100)]
+        assert not db.execute("FROM coverage_at('chr9',101,101) WHERE source_table='caller_sv'").fetchall()
+    for query in ("coverage_at('chr1',2001,2001)", "gene_dossier('HFE')"):
+        assert db.execute(f"FROM {query} WHERE coverage_state='covered_ref'").fetchall()
+        assert db.execute(f"""
+            SELECT contig,start0,end0,status,evidence->>'gt_indices',evidence->>'svtype',evidence->>'signed_rule_reason'
+            FROM {query} WHERE source_table='caller_sv'
+        """).fetchall() == [("chr1", 2000, end, "recorded", "0/1", kind, "empty_alt" if kind == "INS" else None)]
+    assert not db.execute(f"FROM coverage_at('chr1',{end+1},{end+1}) WHERE source_table='caller_sv'").fetchall()
+
+
+def test_structural_offsets_unplaced_and_explicit_withdrawal(structural):
+    db = structural
+    db.execute("""INSERT INTO donor.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,result_id) VALUES
+        ('chr1',NULL,NULL,2002,2004,'CNV',NULL), ('chr1',2000,NULL,1997,2003,'DEL',NULL),
+        ('chr1',NULL,NULL,2001,9000,'BND',NULL), ('chr1',NULL,NULL,NULL,NULL,'INS',NULL),
+        ('chr1',1999,2005,1999,2006,'DEL','sv/retired')""")
+    for query in ("coverage_at('chr1',2001,2001)", "gene_dossier('HFE')"):
+        rows = db.execute(f"""SELECT start0,end0,status,coverage_state,evidence IS NULL
+            FROM {query} WHERE source_table='caller_sv' ORDER BY start0,end0""").fetchall()
+        assert rows[:4] == [(1999, 2005, "recorded", "withdrawn", True),
+                            (2000, 2001, "recorded", None, False), (2000, 2003, "recorded", None, False),
+                            (2000, 2004, "recorded", None, False)]
+        assert len(rows) == 5 and rows[-1][:3] == (None, None, "unplaced")
+    for query in ("coverage_at('chr2',1,1)", "gene_dossier('ABSENT')"):
+        assert db.execute(f"SELECT status FROM {query} ORDER BY 1").fetchall() == [("missing",), ("unplaced",)]
+
+
+def test_withdrawn_snv_does_not_withdraw_a_spanning_deletion(structural):
+    db = structural
+    db.execute("""
+        INSERT INTO donor.caller_sv (contig,start0,end0,svtype) VALUES ('chr1',1000,900000,'DEL');
+        INSERT INTO donor.callable_spans VALUES ('chr1',1000,900000,true);
+    """)
+    assert db.execute("""SELECT source_table,coverage_state,evidence->>'gt_indices'
+        FROM coverage_at('chr1',700001,700001) ORDER BY 1""").fetchall() == [
+            ("callable_spans", "covered_ref", None), ("caller_sv", None, "0/1")]
+    assert db.execute("""SELECT source_table,evidence IS NULL FROM coverage_at('chr1',5001,5001)
+        WHERE coverage_state='withdrawn' ORDER BY 1""").fetchall() == [("callable_spans", True), ("claims", True)]
+    assert db.execute("SELECT evidence->>'gt_indices' FROM gene_dossier('HFE') WHERE source_table='caller_sv'").fetchall() == [("0/1",)]
 
 
 def test_unsealed_is_rechecked(release, fake_genome_sync):
@@ -349,6 +437,20 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
             WHERE source_table='answers' OR caveat IS NOT NULL ORDER BY assay
         """).fetchall() == [("combined", None, None, "Assays differ. Do not choose a winner."),
                            ("hifi", None, "hifi panel", "hifi panel"), ("sr", "sr panel", None, "sr panel")]
+
+
+def test_unsealed_larger_than_memory_and_spill_is_readable(tmp_path, monkeypatch):
+    from genome_sync import reader
+
+    path = tmp_path / "large.parquet"
+    with duckdb.connect() as writer:
+        writer.execute("""COPY (SELECT i AS a, hash(i) AS b, 'HFE' gene FROM range(8000000) r(i))
+                          TO ? (FORMAT PARQUET)""", [str(path)])
+    monkeypatch.setitem(reader._CONFIG, "memory_limit", "60MB")
+    monkeypatch.setattr(reader, "MAX_TEMP_DIRECTORY_SIZE", "40MB")
+    manifest = {"sample_id": "sample", "e_kernel": {"install": {"journal_sha256": "j", "withdrawal_epoch": 1}}}
+    with _session_db(tmp_path, [("unsealed", {"large": path}, manifest)]) as db:
+        assert db.execute("SELECT b=hash(a) FROM memory.unsealed.large WHERE a=7999999").fetchall() == [(True,)]
 
 
 def test_unsealed_rejects_other_journal(tmp_path):

@@ -88,6 +88,7 @@ class _Pin:
             lock(self.folder / LEASE, fcntl.LOCK_SH | fcntl.LOCK_NB)
         )
         self.catalogs = {}
+        self.catalog_error = None
         self.stamps = {}
         self.unsealed = {}
         self.context = None
@@ -101,8 +102,6 @@ class _Pin:
         )
         self.claims = receipt["withdrawals"]
         base = self.record["local_path"]
-        if require_catalog or f"{base}/{CATALOG}" in descriptor["files"]:
-            self.copy(store, descriptor, CATALOG, private / CATALOG)
         index = f"{base}/agent_index.json"
         if index in descriptor["files"]:
             body = decode(read(store.root / index, descriptor["files"][index]["sha256"]))
@@ -112,6 +111,22 @@ class _Pin:
                 path = private / f"table-{i}.parquet"
                 self.copy(store, descriptor, f"unsealed/{name}.parquet", path)
                 self.unsealed[name] = path
+        if require_catalog:
+            self.copy(store, descriptor, CATALOG, private / CATALOG)
+        else:
+            # Validate optional evidence in isolation. A rejected database
+            # must never enter the namespace of a signed answers session.
+            try:
+                self.copy(store, descriptor, CATALOG, private / CATALOG)
+                with _connect_readonly(private / CATALOG) as db:
+                    self.validate_catalog(db, None)
+            except Refused as exc:
+                self.catalog_error = str(exc)
+            except (FileNotFoundError, duckdb.Error):
+                self.catalog_error = "unsigned catalog unavailable"
+            if self.catalog_error and CATALOG in self.catalogs:
+                path, _, _ = self.catalogs.pop(CATALOG)
+                del self.stamps[path]
 
     def copy(self, store, descriptor, name, target):
         """A database beside the signed install. Every check of this pin compares the original again."""
@@ -247,6 +262,20 @@ def _connect_readonly(path: Path):
             yield db
 
 
+def _session_db(private, unsealed):
+    """Keep the memory.* namespace while paging large evidence tables from disk."""
+    from .dossiers import load_unsealed
+
+    config = _duckdb_config(private)
+    if not unsealed:
+        return duckdb.connect(config=config)
+    path = str(private / "memory.duckdb")
+    with duckdb.connect(path, config=config) as staging:
+        for schema, files, manifest in unsealed:
+            load_unsealed(staging, schema, files, manifest)
+    return duckdb.connect(path, read_only=True, config=config)
+
+
 def _each_assay(items, operation):
     # Independent file hashes can overlap. Join both workers, including on
     # failure, before using DuckDB, rechecking the journal or releasing leases.
@@ -318,15 +347,15 @@ class _Snapshot:
         self._open_attached(private, assays, database)
 
     def _open_attached(self, private, assays, database):
-        from .dossiers import install, load_unsealed
+        from .dossiers import install
         from .joint_evidence import install_joint_views
         from .pair_identity import verify_pair
         from .paired_context import install_views
 
         manifests = {alias: self._pins[name].manifest for alias, name in assays.items()}
-        db = self._db = self._resources.enter_context(duckdb.connect(config=_duckdb_config(private)))
         sources = {}
         attachments = {}
+        staging = []
         for alias, name in assays.items():
             pin = self._pins[name]
             single = alias == "single"
@@ -340,7 +369,8 @@ class _Snapshot:
             attachments[answers] = private / alias / DB
             if CATALOG in pin.catalogs:
                 attachments[donor] = private / alias / CATALOG
-            load_unsealed(db, unsealed, pin.unsealed, pin.manifest)
+            if pin.unsealed:
+                staging.append((unsealed, pin.unsealed, pin.manifest))
             sources[alias] = (answers, donor, unsealed)
 
         if self._combined:
@@ -350,13 +380,14 @@ class _Snapshot:
 
         # Only fixed aliases and private, authenticated paths reach ATTACH.
         # Lock the connection before resolving any views or accepting SQL.
+        db = self._db = self._resources.enter_context(_session_db(private, staging))
         for alias, path in attachments.items():
             db.execute(f"ATTACH ? AS {alias} (TYPE DUCKDB, READ_ONLY)", [str(path)])
         db.execute("SET enable_external_access=false")
         db.execute("SET lock_configuration=true")
         for alias, name in assays.items():
-            answers, donor, _ = sources[alias]
-            if donor in attachments:
+            answers, _, _ = sources[alias]
+            if database != DB:
                 self._pins[name].validate_catalog(db, None if alias == "single" else alias)
             self._load_caveats(name, f"{answers}.main")
 
@@ -372,7 +403,8 @@ class _Snapshot:
             db.execute("USE donor" if database == CATALOG else "USE answers")
         else:
             db.execute("USE hifi")
-        install(db, sources, {alias: self._pins[name].context for alias, name in assays.items()})
+        install(db, sources, {alias: self._pins[name].context for alias, name in assays.items()},
+                catalog_error=self._pins[assays["single"]].catalog_error if database == DB else None)
 
     def _load_caveats(self, assay, schema):
         try:
@@ -398,7 +430,8 @@ class _Snapshot:
                     else {"claim_id", "caveat"} <= columns)
         possible = re.search(
             r"\b(claims|_internal_claims|_joined|clinical_findings|assessed_scope|"
-            r"pair_site_calls|hifi_zygosity|payload_json|gene_dossier|medication_dossier|coverage_at|query_table|query)\b",
+            r"pair_site_calls|hifi_zygosity|payload_json|gene_dossier|medication_dossier|coverage_at|"
+            r"_dossier|_coverage|query_table|query)\b",
             sql,
             re.IGNORECASE,
         )

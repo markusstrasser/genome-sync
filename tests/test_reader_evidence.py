@@ -108,6 +108,31 @@ def test_rebuilt_catalog_requires_current_provenance(fake_genome_sync, tmp_path,
             assert current.query("FROM observations") == [{"depth": 12}]
 
 
+@pytest.mark.parametrize("defect,reason", [
+    ("absent", "missing catalog rebuild"),
+    ("old_store", "stale catalog rebuild"),
+    ("sample", "catalog sample mismatch"),
+])
+def test_signed_answers_survive_invalid_catalog(fake_genome_sync, tmp_path, defect, reason):
+    client = fake_genome_sync
+    fixture = make_delivery(tmp_path / "kernel")
+    if defect == "sample":
+        package(client, fixture, 1, extra=report(tmp_path, defect=defect))
+    else:
+        ledger = recalls(fixture)
+        objects, manifest, target = fixture
+        package(client, (objects, dict(manifest, withdrawals=ledger), target), 2,
+                currency={"withdrawals": ledger}, extra=report(tmp_path, defect=defect, withdrawals=ledger))
+    sync(client)
+    with Reader(client.destination, ASSAY) as reader:
+        assert reader.query("SELECT count(*) AS n FROM claims") == [{"n": 1}]
+        assert not reader.query("FROM duckdb_databases() WHERE database_name='donor'")
+        for query in ("gene_dossier('GENE')", "coverage_at('chr1',2001,2001)"):
+            assert reader.query(f"SELECT status, reason FROM {query} WHERE source_db='donor'") == [
+                {"status": "unavailable", "reason": reason}]
+    assert verify(client.destination, ASSAY)["generation"] == (1 if defect == "sample" else 2)
+
+
 def test_free_questions_avoid_the_two_faults_of_duckdb(fake_genome_sync, tmp_path):
     client = fake_genome_sync
     package(client, make_delivery(tmp_path / "kernel"), 1, extra=report(tmp_path))

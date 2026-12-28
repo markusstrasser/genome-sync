@@ -100,7 +100,9 @@ Read `assay`, `layer`, `source_db` and `source_table` together. The `evidence` J
 
 `coverage_state` describes the source interval. `covered_ref` denotes a positive callable reference span or a zero-copy site answer for the specified allele. A depth count, a block or a callable gene target alone cannot establish that answer. Keep overlapping observations separate. A `reader` row marked `missing` identifies an assay without a match or an interval without an explicit state. A missing row, an uncovered or blind interval and a refusal each leave the question open. When provided, an `inventory` row gives the assay's `agent_index.json` reasons for unavailable tables.
 
-All original relations remain queryable. Discover them in `information_schema.tables`. Unsealed tables come only from indexed, verified Parquet copies loaded into session memory. User SQL cannot open files.
+For structural calls the reader uses the compiler's bounds where available and fills missing bounds from the caller's VCF coordinates. Either end of a breakend can match. The returned interval identifies the matching end and the JSON retains both original locations. A row marked `unplaced` warns that neither location could be resolved. It appears even when overlap is unknown and cannot establish coverage or a gene match. Withdrawing a site call does not withdraw a separate deletion that spans it.
+
+Discover the available relations in `information_schema.tables`. Unsealed tables come only from indexed, verified Parquet copies. Allow temporary disk space for a private DuckDB copy of those tables. The reader opens it read-only under the `memory` name and removes it when the session closes. User SQL cannot open files.
 
 | Session | Signed answers | Optional donor catalogs | Optional unsealed evidence |
 | --- | --- | --- | --- |
@@ -115,6 +117,8 @@ with Reader(root, "shortread", database="donor.duckdb") as catalog:
 ```
 
 The catalog and `agent_index.json` are unsigned. Treat them as evidence and navigation. They cannot override a refusal or establish a signed result. The client checks the sample and the supplied callset digest. After a withdrawal it requires a rebuilt catalog bound to the current store, knowledge release and journal. Directly opened files are historical snapshots.
+
+When the single-assay default reader cannot validate the optional catalog, signed answers remain available. The macros return a row with `source_db='donor'`, `status='unavailable'` and the reason. Opening the catalog explicitly or using a paired or combined session still requires valid catalogs.
 
 ## Ask the report of both assays
 

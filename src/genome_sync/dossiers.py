@@ -44,6 +44,7 @@ _GENES = (
 )
 _DRUGS = ("medicine", "medication", "drug", "drug_name", "chemical", "medication_name")
 _PGX = ("pgx_diplotype", "pgx_phenotype", "resolution_fiber", "pgx_private_lof", "cpic_hla", "pgx_mito")
+_SV = ("caller_sv", "caller_sawfish", "sv_comparison")
 
 
 @dataclass
@@ -114,6 +115,13 @@ class _Source:
     def coords(self):
         """Return zero-based half-open source coordinates. Never infer a genotype from depth."""
         chrom = self.col("contig", "chrom", "chromosome")
+        if self.table in _SV:
+            # EVIDENCE.md uses the literal VCF bounds only where the compiler
+            # couldn't place the allele (including carried Dysgu empty_alt).
+            kind = self.col("svtype")
+            start = f"coalesce({self.col('start0')}, {self.col('vcf_pos1')}::BIGINT - IF({kind}='CNV',2,1))"
+            end = f"coalesce({self.col('end0')}, {self.col('vcf_end1')})"
+            return chrom, start, f"IF({kind} IN ('BND','TRA'), {start}+1, {end})"
         if chrom != "NULL":
             for lo, hi in (("start0", "end0"), ("raw_start0", "raw_end0"), ("event_start0", "event_end0")):
                 if {lo, hi} <= self.columns.keys():
@@ -165,11 +173,32 @@ class _Source:
             return "NULL::VARCHAR"
         return f"nullif(concat_ws(' ', {', '.join(notes)}), '')"
 
-    def select(self, predicate, *, scope=False):
+    def structural_match(self, coords, coverage):
+        """Project one matching endpoint per row. The JSON retains both originals."""
+        chrom, start, end = coords
+        placed = f"(nullif({chrom},'') IS NOT NULL AND ({start})>=0 AND ({end})>({start}))"
+        match = f"({placed} AND {_overlap(coords, coverage)})"
+        if {"mate_contig", "mate_pos1"} <= self.columns.keys():
+            mate = ("r.mate_contig", "r.mate_pos1::BIGINT-1", "r.mate_pos1")
+            valid = "(nullif(r.mate_contig,'') IS NOT NULL AND r.mate_pos1>0)"
+            at_mate = f"({valid} AND {_overlap(mate, coverage)})"
+            use_mate = f"({at_mate} OR ({valid} AND {placed} IS NOT TRUE))"
+            coords = tuple(f"IF({use_mate}, {b}, {a})" for a, b in zip(coords, mate, strict=True))
+            placed = f"({placed} OR {valid})"
+            match += f" OR {at_mate}"
+        return coords, match, f"{placed} IS NOT TRUE"
+
+    def select(self, predicate="", *, scope=False, coverage=False):
         coords = self.coords()
         table = self.relation + " r"
         status = self.col("status", "genetic_status", "call_state", "caller_status", "judgment", "state")
         reason = self.col("reason", "blocker_reason", "site_reason", "refusal", "unsettled_reason")
+        unplaced = "false"
+        if self.table in _SV:
+            coords, match, unplaced = self.structural_match(coords, coverage)
+            predicate = " OR ".join(filter(None, (predicate, match, unplaced)))
+        elif coverage:
+            predicate = _overlap(coords, True)
         if self.columns.get("span") == "VARCHAR":
             # A single Paraphase observation can span several chromosomes.
             # Retain rows without a location for the gene dossier.
@@ -201,7 +230,8 @@ class _Source:
                    {_literal(self.table)} AS source_table, {claim}::VARCHAR AS claim_id,
                    {status}::VARCHAR AS status, {reason}::VARCHAR AS reason,
                    {self.col("refusal")}::VARCHAR AS refusal,
-                   {call} AS contains_call,
+                   {unplaced} AS unplaced, {call} AS contains_call,
+                   coalesce({claim}::VARCHAR, {self.col('result_id')}::VARCHAR) AS withdrawal_id,
                    {self.col('is_withdrawn')}::BOOLEAN AS is_withdrawn, {caveat}::VARCHAR AS caveat,
                    {self.warnings()} AS trap_warning, {chrom}::VARCHAR AS contig,
                    ({start})::BIGINT AS start0, ({end})::BIGINT AS end0,
@@ -213,6 +243,13 @@ class _Source:
 def _allele(key, origin):
     start = f"(try_cast(split_part({key}, ':', 2) AS BIGINT) - {origin})"
     return f"split_part({key}, ':', 1)", start, f"{start} + length(split_part({key}, ':', 3))"
+
+
+def _overlap(coords, coverage):
+    chrom, start, end = coords
+    if coverage:
+        return f"({chrom}=_chrom AND ({start})<_hi AND ({end})>_lo)"
+    return f"EXISTS (FROM models m WHERE m.contig={chrom} AND m.lo<({end}) AND m.hi>({start}))"
 
 
 def _inventory(db, sources):
@@ -340,15 +377,14 @@ def _dossier_filter(t):
             parts.append(f"r.{key} IN (FROM structural)")
     if t.columns.get("sr_keys") == "VARCHAR[]":
         parts.append("list_has_any(r.sr_keys, (SELECT list(id) FROM structural))")
-    if t.table in ("caller_sv", "caller_sawfish", "sv_comparison", "callable_spans",
-                   "read_depth", "k_tandem_repeats", "k_segdups", "k_low_mappability") and t.coords():
-        chrom, start, end = t.coords()
-        parts.append(f"EXISTS (FROM models m WHERE m.contig={chrom} AND m.lo<({end}) AND m.hi>({start}))")
+    if t.table in ("callable_spans", "read_depth", "k_tandem_repeats", "k_segdups", "k_low_mappability") and t.coords():
+        parts.append(_overlap(t.coords(), False))
     return " OR ".join(parts)
 
 
 def _withdrawals(tables):
-    spans = ["SELECT NULL::VARCHAR AS arm, NULL::VARCHAR AS withdrawn_chrom, NULL::BIGINT AS lo, NULL::BIGINT AS hi WHERE false"]
+    spans = ["""SELECT NULL::VARCHAR AS arm, NULL::VARCHAR AS withdrawn_id, NULL::VARCHAR AS withdrawn_chrom,
+                       NULL::BIGINT AS lo, NULL::BIGINT AS hi WHERE false"""]
     for t in tables:
         if t.layer == "answers" and t.table == "claims" and "is_withdrawn" in t.columns:
             predicate = "r.is_withdrawn"
@@ -357,18 +393,23 @@ def _withdrawals(tables):
         else:
             continue
         chrom, start, end = t.coords()
-        spans.append(f"SELECT '{t.arm}', {chrom}, {start}, {end} FROM {t.relation} r WHERE {predicate}")
+        spans.append(f"SELECT '{t.arm}', {t.col('claim_id')}, {chrom}, {start}, {end} FROM {t.relation} r WHERE {predicate}")
     return _union(spans)
 
 
-def _result(tables, selects):
+def _result(tables, selects, *, coverage=False):
     # Raw record_alleles can retain a withdrawn genotype even after the signed
     # claim was refused. Keep its provenance and location, never quote that value.
+    # A spanning SV is a distinct claim. For callable spans only the part
+    # queried can attest to reference coverage. Keep nested raw calls masked.
+    in_query = "AND (source_table<>'callable_spans' OR (w.lo<_hi AND w.hi>_lo))" if coverage else ""
     return f"""
         withdrawals AS MATERIALIZED ({_withdrawals(tables)}),
         matched AS MATERIALIZED ({_union(selects)}),
         evidence_rows AS MATERIALIZED (
-            SELECT * EXCLUDE (coverage_state, evidence, trap_warning, held, contains_call),
+            SELECT * EXCLUDE (coverage_state, evidence, trap_warning, held, contains_call, withdrawal_id, unplaced)
+                   REPLACE (IF(unplaced, 'unplaced', status) AS status,
+                            IF(unplaced, 'No usable structural coordinates. Overlap unknown.', reason) AS reason),
                    CASE WHEN held THEN 'withdrawn'
                         WHEN status IN ('refused','uncovered','withdrawn','carried') THEN status
                         WHEN refusal IS NOT NULL THEN 'refused'
@@ -380,9 +421,11 @@ def _result(tables, selects):
                    IF(assay='hifi' AND layer='answers', caveat, NULL) AS hifi_caveat
             FROM (
                 SELECT *, is_withdrawn IS TRUE OR reason IN ('withdrawn','uncorrected_revision','class_revoked')
-                       OR status='withdrawn' OR (contains_call AND EXISTS (
-                           FROM withdrawals w WHERE (w.arm=assay OR assay='combined') AND w.withdrawn_chrom=contig
-                             AND w.lo<end0 AND w.hi>start0)) AS held
+                       OR status='withdrawn' OR EXISTS (
+                           FROM withdrawals w WHERE (w.arm=assay OR assay='combined') AND (
+                               w.withdrawn_id=withdrawal_id OR
+                               (contains_call AND source_table NOT IN {_SV} AND w.withdrawn_chrom=contig
+                                AND w.lo<end0 AND w.hi>start0 {in_query}))) AS held
                 FROM matched
             )
         )"""
@@ -392,18 +435,17 @@ def _coverage(tables, arms):
     selects = []
     for t in tables:
         if t.coords():
-            chrom, start, end = t.coords()
-            selects.append(t.select(f"{chrom}=_chrom AND ({start})<_hi AND ({end})>_lo"))
+            selects.append(t.select(coverage=True))
         if t.layer == "answers" and t.table == "claims" and "payload_json" in t.columns:
             selects.append(t.select("""starts_with(r.claim_id, 'scope_coverage/') AND span[1]=_chrom
                 AND span[2]::BIGINT<_hi AND span[3]::BIGINT>_lo""", scope=True))
     # Complement the union of explicit state intervals per assay. Depth,
     # annotations and repeat observations alone cannot close a coverage gap.
     return f"""
-        WITH {_result(tables, selects)},
+        WITH {_result(tables, selects, coverage=True)},
         spans AS (
             SELECT assay, greatest(start0, _lo) AS lo, least(end0, _hi) AS hi
-            FROM evidence_rows WHERE coverage_state IS NOT NULL AND end0>start0
+            FROM evidence_rows WHERE coverage_state IS NOT NULL AND end0>start0 AND status IS DISTINCT FROM 'unplaced'
             UNION ALL SELECT assay, _hi, _hi FROM ({arms})
         ), gaps AS (
             SELECT assay, coalesce(max(hi) OVER (
@@ -418,7 +460,7 @@ def _coverage(tables, arms):
         FROM gaps WHERE start0<end0"""
 
 
-def install(db, sources, contexts=None):
+def install(db, sources, contexts=None, *, catalog_error=None):
     """Bind the available schema once. All three queries use the locked connection."""
     tables = _inventory(db, sources)
     # Preserve the producer's reasons for missing optional tables, including
@@ -434,16 +476,21 @@ def install(db, sources, contexts=None):
                            'context.unavailable' AS source_table, evidence FROM temp.main._unavailable"""
             db.execute("INSERT INTO temp.main._unavailable VALUES (?, ?)",
                        [arm, encode(context["unavailable"]).decode()])
+    if catalog_error:
+        availability += f"""
+            UNION ALL BY NAME
+            SELECT 'single' AS assay, 'reader' AS layer, 'donor' AS source_db,
+                   'unavailable' AS status, {_literal(catalog_error)} AS reason"""
     arms = _union([f"SELECT '{arm}' AS assay" for arm in sources])
     public = [t for t in tables if t.table != "_internal_claims"]
-    selects = [t.select(pred) for t in public if (pred := _dossier_filter(t))]
+    selects = [t.select(pred) for t in public if (pred := _dossier_filter(t)) or t.table in _SV]
     db.execute(f"""
         CREATE TEMP MACRO _dossier(_gene, _drug) AS TABLE
         WITH {_links(tables)}, {_result(public, selects)}
         FROM evidence_rows
         UNION ALL BY NAME
         SELECT assay, 'reader' AS layer, 'missing' AS status, 'No matching evidence.' AS reason
-        FROM ({arms}) ANTI JOIN evidence_rows USING (assay)
+        FROM ({arms}) ANTI JOIN (FROM evidence_rows WHERE status IS DISTINCT FROM 'unplaced') USING (assay)
         {availability}
     """)
     # DuckDB resolves parameters even inside stored views. Bare chrom and
