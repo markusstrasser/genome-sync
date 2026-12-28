@@ -87,33 +87,43 @@ class _Pin:
         self.lease = resources.enter_context(
             lock(self.folder / LEASE, fcntl.LOCK_SH | fcntl.LOCK_NB)
         )
-        self.catalog = None
+        self.catalogs = {}
+        self.stamps = {}
+        self.unsealed = {}
+        self.context = None
 
-    def snapshot(self, store, descriptor, chain, private, databases):
+    def snapshot(self, store, descriptor, chain, private, *, require_catalog):
         # Query only the bytes hashed into our private read-only copies.
         private.mkdir()
+        self.stamps[self.folder / DB] = (self.folder / DB).lstat()
         receipt, self.manifest = integrity(
-            self.folder, self.record, store.donor, chain,
-            spool=private if DB in databases else None,
+            self.folder, self.record, store.donor, chain, spool=private,
         )
         self.claims = receipt["withdrawals"]
-        if CATALOG in databases:
+        base = self.record["local_path"]
+        if require_catalog or f"{base}/{CATALOG}" in descriptor["files"]:
             self.copy(store, descriptor, CATALOG, private / CATALOG)
-            if DB in databases:
-                index = f"{self.record['local_path']}/agent_index.json"
-                body = decode(read(store.root / index, descriptor["files"][index]["sha256"]))
-                context = body.get("context")
-                require(isinstance(context, dict), "native catalog context required")
-                self.ingest = hexdigest(context.get("manifest_sha256"))
+        index = f"{base}/agent_index.json"
+        if index in descriptor["files"]:
+            body = decode(read(store.root / index, descriptor["files"][index]["sha256"]))
+            self.context = body.get("context")
+            # validate_assets binds this exact inventory to the release and journal.
+            for i, name in enumerate(body["tables"]):
+                path = private / f"table-{i}.parquet"
+                self.copy(store, descriptor, f"unsealed/{name}.parquet", path)
+                self.unsealed[name] = path
 
     def copy(self, store, descriptor, name, target):
         """A database beside the signed install. Every check of this pin compares the original again."""
         key = f"{self.record['local_path']}/{name}"
         require(key in descriptor["files"], "unsigned catalog unavailable")
         pin = descriptor["files"][key]
-        self.catalog = store.root / key, pin["sha256"], pin["size"]
-        private_copy(store.root / key, target, pin["sha256"])
+        path = store.root / key
+        stamp = path.lstat()
+        private_copy(path, target, pin["sha256"])
         require(target.stat().st_size == pin["size"], "catalog size mismatch")
+        self.stamps.setdefault(path, stamp)
+        self.catalogs[name] = path, pin["sha256"], pin["size"]
 
     def validate_identity(self, db, alias, sample):
         # Missing alignment evidence permits a separate callset comparison.
@@ -137,7 +147,7 @@ class _Pin:
         )
 
     def validate_catalog(self, db, alias):
-        prefix = f"{alias}.main" if alias else "main"
+        prefix = f"{alias or 'donor'}.main"
         try:
             cursor = db.execute(f"SELECT * FROM {prefix}.primary_sample LIMIT 2")
             columns = [column[0] for column in cursor.description]
@@ -160,12 +170,17 @@ class _Pin:
             self.validate_identity(db, alias, sample)
         # Rebuilt catalogs must also bind the compiler's corrected store.
         corrected = self.claims["entries"] or self.claims["corrections"]
-        if not (alias or corrected):
+        provenance = db.execute("""
+            SELECT EXISTS (FROM information_schema.tables WHERE table_catalog=?
+                           AND table_schema='main' AND table_name='catalog_provenance')
+        """, [alias or "donor"]).fetchone()[0]
+        if not (alias or corrected or provenance):
             return
         install = self.manifest["e_kernel"]["install"]
         pins = {"k_ref_sha256": install["k_ref_digest"], "journal_sha256": install["journal_sha256"]}
-        if alias:
-            pins["manifest_sha256"] = self.ingest
+        if alias or (provenance and isinstance(self.context, dict) and "manifest_sha256" in self.context):
+            require(isinstance(self.context, dict), "native catalog context required")
+            pins["manifest_sha256"] = hexdigest(self.context.get("manifest_sha256"))
         if corrected:
             pins["store_sha256"] = install["store_digest"]
         try:
@@ -187,8 +202,12 @@ class _Pin:
         )
         if verify_files:
             integrity(self.folder, self.record, store.donor, chain)
-            if self.catalog:
-                check(*self.catalog)
+            for catalog in self.catalogs.values():
+                check(*catalog)
+        for path, stamp in self.stamps.items():
+            now = path.lstat()
+            require(os.path.samestat(stamp, now) and stamp.st_mtime_ns == now.st_mtime_ns,
+                    f"snapshot file changed: {path.name}")
 
 
 _CONFIG: dict[str, str] = {
@@ -239,12 +258,12 @@ def _each_assay(items, operation):
 
 
 class _Snapshot:
-    def __init__(self, destination, assays, databases, hifi_windows=None, hifi_genes=False, hifi_tables=False):
+    def __init__(self, destination, assays, database, hifi_windows=None, hifi_genes=False, hifi_tables=False):
         require(type(hifi_genes) is bool, "hifi_genes requires a boolean")
         require(type(hifi_tables) is bool, "hifi_tables requires a boolean")
         self._resources = ExitStack()
         try:
-            self._open(destination, assays, databases)
+            self._open(destination, assays, database)
             self._lab_files = []
             if hifi_windows is not None or hifi_genes or hifi_tables:
                 from .hifi_lab import install
@@ -258,15 +277,15 @@ class _Snapshot:
             # Files were just verified into private copies during _open / hifi_lab.install;
             # still verify leases, journal/withdrawal currency, report, and selector before returning.
             self._check(verify_files=False)
-            self._settings = (self._store.root, assays, databases, hifi_windows, hifi_genes, hifi_tables)
+            self._settings = (self._store.root, assays, database, hifi_windows, hifi_genes, hifi_tables)
         except BaseException:
             self.close()
             raise
 
-    def _open(self, destination, assays, databases):
+    def _open(self, destination, assays, database):
         self._store = store = open_store(destination)
         self._assays = assays
-        self._combined = COMBINED in databases
+        self._combined = database == COMBINED
         with store.visibility():
             self._chain = chain = store.replay()
             if self._combined:
@@ -275,6 +294,9 @@ class _Snapshot:
                 self._assays = assays = both or {}
                 if not both:
                     raise NotCombined(why or "This folder has no report of both assays.")
+            elif len(assays) == 2:
+                # A paired session can also read the unique report naming this exact pair.
+                self._combined = combined(store.root, load(store.selector))[0] == assays
             require_current(chain[next(reversed(chain))], assays.values())
             self._descriptor = heads(store, chain)
             self._pins = {
@@ -286,78 +308,71 @@ class _Snapshot:
 
         def capture(alias):
             self._pins[assays[alias]].snapshot(
-                store, self._descriptor, chain, private / alias, databases
+                store, self._descriptor, chain, private / alias,
+                require_catalog=database == CATALOG or alias != "single",
             )
 
         _each_assay(assays, capture)
 
         self._marked = {}
-        if self._combined:
-            self._open_combined(private, assays)
-        elif len(databases) == 1:
-            self._db = self._resources.enter_context(
-                duckdb.connect(
-                    str(private / "single" / databases[0]),
-                    read_only=True,
-                    config=_duckdb_config(private),
-                )
-            )
-            self._db.execute("SET enable_external_access=false")
-            self._db.execute("SET lock_configuration=true")
-            if CATALOG in databases:
-                self._pins[assays["single"]].validate_catalog(self._db, None)
-            else:
-                self._load_caveats(assays["single"], "main")
-        else:
-            self._open_attached(private, assays)
+        self._open_attached(private, assays, database)
 
-    def _open_combined(self, private, assays):
-        """The table gives each question its case. Its claim IDs lead to both signed answers, so these are open beside it."""
-        table = private / "combined.duckdb"
-        self._pins[assays["hifi"]].copy(self._store, self._descriptor, f"{COMBINED}/{DB}", table)
-        self._db = db = self._resources.enter_context(duckdb.connect(config=_duckdb_config(private)))
-        for alias, path in ((COMBINED, table), *((f"{alias}_answers", private / alias / DB) for alias in assays)):
-            db.execute(f"ATTACH ? AS {alias} (TYPE DUCKDB, READ_ONLY)", [str(path)])
-        db.execute("SET enable_external_access=false")
-        db.execute("SET lock_configuration=true")
-        db.execute(f"USE {COMBINED}")
-        for alias, name in assays.items():
-            self._load_caveats(name, f"{alias}_answers.main")
-
-    def _open_attached(self, private, assays):
+    def _open_attached(self, private, assays, database):
+        from .dossiers import install, load_unsealed
         from .joint_evidence import install_joint_views
         from .pair_identity import verify_pair
         from .paired_context import install_views
 
         manifests = {alias: self._pins[name].manifest for alias, name in assays.items()}
-        for alias, manifest in manifests.items():
-            mode = manifest["primary_assay"]
-            binding = manifest["assay_bindings"][mode]
-            require(
-                mode == alias.upper() and binding["assay_id"] == assays[alias],
-                "wrong primary assay",
-            )
+        db = self._db = self._resources.enter_context(duckdb.connect(config=_duckdb_config(private)))
+        sources = {}
+        attachments = {}
+        for alias, name in assays.items():
+            pin = self._pins[name]
+            single = alias == "single"
+            if not single:
+                mode = pin.manifest["primary_assay"]
+                binding = pin.manifest["assay_bindings"][mode]
+                require(mode == alias.upper() and binding["assay_id"] == name, "wrong primary assay")
+            answers = "answers" if single else f"{alias}_answers"
+            donor = "donor" if single else alias
+            unsealed = "unsealed" if single else f"{alias}_unsealed"
+            attachments[answers] = private / alias / DB
+            if CATALOG in pin.catalogs:
+                attachments[donor] = private / alias / CATALOG
+            load_unsealed(db, unsealed, pin.unsealed, pin.manifest)
+            sources[alias] = (answers, donor, unsealed)
 
-        self._db = db = self._resources.enter_context(duckdb.connect(config=_duckdb_config(private)))
+        if self._combined:
+            table = private / "combined.duckdb"
+            self._pins[assays["hifi"]].copy(self._store, self._descriptor, f"{COMBINED}/{DB}", table)
+            attachments[COMBINED] = table
+
         # Only fixed aliases and private, authenticated paths reach ATTACH.
         # Lock the connection before resolving any views or accepting SQL.
-        for alias in assays:
-            for filename, suffix in ((CATALOG, ""), (DB, "_answers")):
-                db.execute(
-                    f"ATTACH ? AS {alias}{suffix} (TYPE DUCKDB, READ_ONLY)",
-                    [str(private / alias / filename)],
-                )
+        for alias, path in attachments.items():
+            db.execute(f"ATTACH ? AS {alias} (TYPE DUCKDB, READ_ONLY)", [str(path)])
         db.execute("SET enable_external_access=false")
         db.execute("SET lock_configuration=true")
         for alias, name in assays.items():
-            self._pins[name].validate_catalog(db, alias)
-            self._load_caveats(name, f"{alias}_answers.main")
-        if len(assays) == 1:
-            db.execute("USE hifi")
-        else:
+            answers, donor, _ = sources[alias]
+            if donor in attachments:
+                self._pins[name].validate_catalog(db, None if alias == "single" else alias)
+            self._load_caveats(name, f"{answers}.main")
+
+        if database == COMBINED:
+            # The signed report binds both releases. Only the exploratory
+            # pair_* views additionally require an independent panel match.
+            db.execute("USE combined")
+        elif len(assays) == 2:
             verify_pair(db, manifests)
             install_joint_views(db)
             install_views(db)
+        elif "single" in assays:
+            db.execute("USE donor" if database == CATALOG else "USE answers")
+        else:
+            db.execute("USE hifi")
+        install(db, sources, {alias: self._pins[name].context for alias, name in assays.items()})
 
     def _load_caveats(self, assay, schema):
         try:
@@ -383,7 +398,7 @@ class _Snapshot:
                     else {"claim_id", "caveat"} <= columns)
         possible = re.search(
             r"\b(claims|_internal_claims|_joined|clinical_findings|assessed_scope|"
-            r"pair_site_calls|hifi_zygosity|payload_json|query_table|query)\b",
+            r"pair_site_calls|hifi_zygosity|payload_json|gene_dossier|medication_dossier|coverage_at|query_table|query)\b",
             sql,
             re.IGNORECASE,
         )
@@ -399,19 +414,19 @@ class _Snapshot:
         return found
 
     def _check(self, *, mode=None, deliver=None, emit=None, verify_files=True):
-        _each_assay(
-            self._pins.values(),
-            lambda pin: pin.check_files(self._store, self._chain, verify_files=verify_files),
-        )
-        # A lab refresh may replace its files before the new selector appears.
-        # Give a concurrent withdrawal priority over a damaged-file error.
-        lab_valid = True
-        if verify_files:
-            try:
+        # A refresh can replace files before the new selector appears. Check
+        # the journal even on file failure so a concurrent withdrawal wins.
+        failure = None
+        try:
+            _each_assay(
+                self._pins.values(),
+                lambda pin: pin.check_files(self._store, self._chain, verify_files=verify_files),
+            )
+            if verify_files:
                 for lab_file in self._lab_files:
                     check(*lab_file)
-            except (Refused, OSError):
-                lab_valid = False
+        except (Refused, OSError) as exc:
+            failure = exc
         with self._store.visibility(exclusive=deliver is not None):
             chain = self._store.replay()
             require(self._descriptor["journal_sha256"] in chain, "lost pin anchor")
@@ -431,7 +446,8 @@ class _Snapshot:
                     raise NotCombined(why or "The report of both assays changed.")
             if self._lab_files and current != self._descriptor:
                 raise SnapshotStaleWithdrawn("HiFi lab selector changed")
-            require(lab_valid, "HiFi lab SHA-256 or size mismatch")
+            if failure is not None:
+                raise failure
             if mode is not None:
                 result = updates.status(self._store, chain, mode, current, deliver=deliver,
                                         emit=emit, answered=getattr(self, "_answered", None))
@@ -499,7 +515,9 @@ class _Reader(_Snapshot):
         mode = updates.refresh(self._store, self._pins)
         with self._store.visibility():
             latest = load(self._store.selector)
-            moved = self._combined and combined(self._store.root, latest)[0] != self._assays
+            moved = len(self._pins) == 2 and (
+                (combined(self._store.root, latest)[0] == self._assays) != self._combined
+            )
         reloaded = (
             moved
             or (self._lab_files and latest != self._descriptor)
@@ -524,10 +542,8 @@ class _Reader(_Snapshot):
             caveats = self._caveats(sql, parameters, rows)
             pins = {name: pin.manifest["answers"]["sha256"] for name, pin in self._pins.items()}
             if self._combined:
-                catalog = self._pins[self._assays["hifi"]].catalog
-                if catalog is None:
-                    raise Refused("combined catalog missing")
-                pins[COMBINED] = catalog[1]
+                pin = self._pins[self._assays["hifi"]]
+                pins[COMBINED] = pin.catalogs[f"{COMBINED}/{DB}"][1]
             return self._check(
                 mode=mode,
                 deliver=lambda info: deliver(rows, dict(info, caveats=caveats, answers_sha256=pins)),
@@ -545,12 +561,16 @@ class Reader(_Reader):
         if assay == COMBINED:
             require(database == DB and hifi_windows is None and not hifi_genes and not hifi_tables,
                     "ask a single assay for its catalog and lab records")
-            super().__init__(destination, {}, (DB, COMBINED))
+            super().__init__(destination, {}, COMBINED)
         elif hifi_windows is None and hifi_genes is False and hifi_tables is False:
-            super().__init__(destination, {"single": assay}, (database,))
+            super().__init__(destination, {"single": assay}, database)
         else:
             require(database == CATALOG, "HiFi lab records require donor.duckdb")
-            super().__init__(destination, {"hifi": assay}, (DB, CATALOG), hifi_windows, hifi_genes, hifi_tables)
+            super().__init__(destination, {"hifi": assay}, CATALOG, hifi_windows, hifi_genes, hifi_tables)
+
+
+# The donor view uses the same leases, refresh path and SELECT boundary as Reader.
+DonorView = Reader
 
 
 class PairedReader(_Reader):
@@ -558,12 +578,12 @@ class PairedReader(_Reader):
 
     def __init__(self, destination, *, sr, hifi, hifi_windows=None, hifi_genes=False, hifi_tables=False):
         require(sr != hifi, "paired reader requires distinct assays")
-        super().__init__(destination, {"sr": sr, "hifi": hifi}, (DB, CATALOG), hifi_windows, hifi_genes, hifi_tables)
+        super().__init__(destination, {"sr": sr, "hifi": hifi}, CATALOG, hifi_windows, hifi_genes, hifi_tables)
 
 
 def verify(destination, assay):
     """Check the installed files, the recorded withdrawals and any update already seen. The host is not asked."""
-    with _Snapshot(destination, {"single": assay}, (DB,)) as reader:
+    with _Snapshot(destination, {"single": assay}, DB) as reader:
         bundle(reader._store.root, reader._descriptor, assay)
         require(
             reader._check(mode="offline") == reader._descriptor,

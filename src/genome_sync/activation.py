@@ -1296,6 +1296,17 @@ A site_call ID uses a 0-based position (POS0).
 VCF POS is 1-based. For the same allele, VCF POS = POS0 + 1.
 scope_coverage payload.intervals and catalog start0/end0 are 0-based, half-open [start0, end0).
 
+Run one of these SELECTs with the assay ID or the current combined report.
+
+    SELECT * FROM gene_dossier('HFE')
+    SELECT * FROM medication_dossier('clopidogrel')
+    SELECT * FROM coverage_at('chr6', 26092913, 26092913)
+
+Medication names use a case-insensitive literal substring. Both input positions are 1-based and inclusive.
+Read assay, layer, status, reason, refusal, coverage_state, caveat and trap_warning with the evidence JSON.
+Check inventory rows for unavailable sources. Missing, uncovered, refused and withdrawn never mean negative.
+Only live value claims from the answers layer give signed values. Catalog and unsealed rows are exploratory.
+
 Use `genome-sync query . ASSAY --catalog` or Reader(destination, assay, database="donor.duckdb") for an available unsigned catalog.
 If you open donor.duckdb directly in DuckDB, first run `SET disabled_optimizers='statistics_propagation,common_subplan'`.
 Neither catalog rows nor citations override a refusal.{sv_caveat}

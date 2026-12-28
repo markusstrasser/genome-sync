@@ -73,11 +73,41 @@ with Reader(root, "shortread") as reader:
 
 Use one SELECT for independent questions to share verification. Each named array holds a list of row dictionaries and can be empty. Use `struct_pack(*COLUMNS(*))` to keep every field even when a column name would shadow a table alias. Give inner columns distinct aliases because DuckDB can rename duplicates. Use separate calls when the next query depends on the previous answer.
 
-Keep results small with filters, aggregates and an explicit ORDER BY and LIMIT inside each array. DuckDB materializes an array before the reader can check its size. The reader refuses results over 100,000 records including nested dictionaries, or over 64 MiB summed across the UTF-8 representations of row dictionaries. The reader checks the install and local withdrawal journal before and after SQL, including failed statements. It returns all rows together or refuses the query. Allow temporary disk space for one private copy of the selected database.
+Keep results small with filters, aggregates and an explicit ORDER BY and LIMIT inside each array. DuckDB materializes an array before the reader can check its size. The reader refuses results over 100,000 records including nested dictionaries, or over 64 MiB summed across the UTF-8 representations of row dictionaries. The reader checks the install and local withdrawal journal before and after SQL, including failed statements. It returns all rows together or refuses the query. Allow temporary space for private copies of the attached databases and indexed Parquet files.
 
 Check scope, evidence, missingness, dependencies and withdrawal status before citing any claim. A missing measurement cannot establish a negative finding.
 
-If the release includes an exploratory catalog, open it explicitly.
+## Look up a gene, medication or interval
+
+`DonorView` and `Reader` are two names for the same reader. The CLI, Python reader and `PairedReader` all install these temporary table macros. Each call uses the current snapshot and preserves duplicate source rows.
+
+```python
+from genome_sync.reader import DonorView
+
+with DonorView(root, "shortread") as view:  # or "combined" for the current report
+    gene = view.query("SELECT * FROM gene_dossier(?)", ["HFE"])
+    drug = view.query("SELECT * FROM medication_dossier(?)", ["clopidogrel"])
+    site = view.query("SELECT * FROM coverage_at(?, ?, ?)", ["chr6", 26092913, 26092913])
+```
+
+| Positional call | Matching rule |
+| --- | --- |
+| `gene_dossier(gene_name)` | Case-insensitive whole gene symbols, including gene lists, annotated alleles, linked claims, transcript IDs and named caller regions. |
+| `medication_dossier(drug_name)` | Case-insensitive literal substring, including medication names in signed links, catalog guidance and drug-response annotations. Follows required genes even when the link is refused. Read all matches and blockers before interpreting a recommendation. |
+| `coverage_at(chrom, start_pos, end_pos)` | Exact contig name and **1-based inclusive** bounds. Equal endpoints ask about one base. Returned `start0` and `end0` are zero-based and half-open. |
+
+Read `assay`, `layer`, `source_db` and `source_table` together. The `evidence` JSON preserves source-specific fields such as allele pairs, activity scores, depth, conflicts and dependency IDs. A source can appear in several projections. Read `status`, `reason`, `refusal`, `is_withdrawn`, `caveat` and `trap_warning` with each row. Only quote signed values from the answers layer with `status='value'` and `is_withdrawn=false`. A withdrawal can leave historical genotypes in raw tables. The macros flag withdrawn calls and withhold their payloads. Never use a raw call to fill a refusal.
+
+`coverage_state` describes the source interval. `covered_ref` denotes a positive callable reference span or a zero-copy site answer for the specified allele. A depth count, a block or a callable gene target alone cannot establish that answer. Keep overlapping observations separate. A `reader` row marked `missing` identifies an assay without a match or an interval without an explicit state. A missing row, an uncovered or blind interval and a refusal each leave the question open. When provided, an `inventory` row gives the assay's `agent_index.json` reasons for unavailable tables.
+
+All original relations remain queryable. Discover them in `information_schema.tables`. Unsealed tables come only from indexed, verified Parquet copies loaded into session memory. User SQL cannot open files.
+
+| Session | Signed answers | Optional donor catalogs | Optional unsealed evidence |
+| --- | --- | --- | --- |
+| One assay | `answers.main` | `donor.main` | `memory.unsealed` |
+| Combined or paired | `sr_answers.main`, `hifi_answers.main` | `sr.main`, `hifi.main` | `memory.sr_unsealed`, `memory.hifi_unsealed` |
+
+The unique current report is available as `combined.main` when it names both selected releases. A paired session still requires its own fingerprint match. With single-assay HiFi lab options, use the HiFi names in the second row. To make the single-assay catalog the default for unqualified table names, open it explicitly.
 
 ```python
 with Reader(root, "shortread", database="donor.duckdb") as catalog:
