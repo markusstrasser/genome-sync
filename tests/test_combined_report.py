@@ -3,7 +3,6 @@
 import ast
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,7 +10,7 @@ from pathlib import Path
 import duckdb
 import pytest
 import test_paired_reader
-from conftest import make_fake_genome_sync
+from conftest import clone, make_fake_genome_sync, once
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_native_activation import ASSAY, remote, sync
 from test_paired_reader import LR, publish
@@ -22,7 +21,7 @@ from test_sync_integration import (
     _write_results_withdrawal,
 )
 
-from genome_sync.activation import COMBINED_CASES, MARKER, rebind
+from genome_sync.activation import COMBINED_CASES, MARKER
 from genome_sync.journal import assay_id
 from genome_sync.reader import NotCombined, Reader
 from genome_sync.storage import Refused, SnapshotStaleWithdrawn, encode, load, sha
@@ -75,22 +74,20 @@ def combine(client, tmp_path, change=lambda files, document: None, *, key=KEY, h
 
 
 @pytest.fixture(scope="module")
-def seed(tmp_path_factory):
-    root = tmp_path_factory.mktemp("combined")
-    client = make_fake_genome_sync(root)
-    publish(client, root / "sr", ASSAY)
-    publish(client, root / "lr", LR, caveat=CAVEAT)
-    combine(client, root)
-    sync(client)
-    return client
+def seed(seed_root):
+    def build(root):
+        client = make_fake_genome_sync(root)
+        publish(client, root / "sr", ASSAY)
+        publish(client, root / "lr", LR, caveat=CAVEAT)
+        combine(client, root)
+        sync(client)
+
+    return once(seed_root, "combined", build)
 
 
 @pytest.fixture
 def client(seed, fake_genome_sync):
-    shutil.copytree(remote(seed).parents[1], remote(fake_genome_sync).parents[1], dirs_exist_ok=True)
-    shutil.copytree(seed.destination, fake_genome_sync.destination)
-    rebind(fake_genome_sync.destination)
-    return fake_genome_sync
+    return clone(seed, fake_genome_sync, "")
 
 
 def other_table(statement):

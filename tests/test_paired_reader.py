@@ -1,16 +1,13 @@
 """Exercise the public reader through a fresh two-assay installation."""
 
-import shutil
-
 import duckdb
 import pytest
-from conftest import make_fake_genome_sync
-from test_native_activation import ASSAY, DB, make_delivery, package, remote, sync
+from conftest import clone, make_fake_genome_sync, once
+from test_native_activation import ASSAY, DB, make_delivery, package, sync
 from test_reader_evidence import FAULTS, fault_answers, report
 from test_sync_integration import _manifest, _write_results_withdrawal
 
 from genome_sync import pair_identity
-from genome_sync.activation import rebind
 from genome_sync.reader import PairedReader, QueryRefused
 from genome_sync.storage import Refused, SnapshotStaleWithdrawn, sha
 
@@ -50,22 +47,19 @@ def publish(client, root, name, generation=1, *, defect="", caveat=None):
 
 
 @pytest.fixture(scope="module")
-def seed(tmp_path_factory):
-    root = tmp_path_factory.mktemp("paired")
-    client = make_fake_genome_sync(root)
-    publish(client, root / "sr", ASSAY)
-    publish(client, root / "lr", LR)
-    sync(client)
-    return client
+def seed(seed_root):
+    def build(root):
+        client = make_fake_genome_sync(root)
+        publish(client, root / "sr", ASSAY)
+        publish(client, root / "lr", LR)
+        sync(client)
+
+    return once(seed_root, "paired", build)
 
 
 @pytest.fixture
 def installed(seed, fake_genome_sync):
-    client = fake_genome_sync
-    shutil.copytree(remote(seed).parent, remote(client).parent, dirs_exist_ok=True)
-    shutil.copytree(seed.destination, client.destination)
-    rebind(client.destination)
-    return client
+    return clone(seed, fake_genome_sync, "results")
 
 
 @pytest.fixture

@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -14,7 +15,13 @@ from pathlib import Path
 
 import duckdb
 import pytest
-from conftest import SETUP_KEYS, _write_lab_snapshot, make_fake_genome_sync
+from conftest import (
+    SETUP_KEYS,
+    _write_lab_snapshot,
+    clone,
+    make_fake_genome_sync,
+    once,
+)
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_sync_integration import (
     ASSAY,
@@ -56,8 +63,13 @@ EMPTY = {"as_of": "2026-01-01T00:00:00.000000Z", "entries": {}, "corrections": {
 
 
 @pytest.fixture(scope="session")
-def delivery_bytes(tmp_path_factory):
-    return make_delivery(tmp_path_factory.mktemp("delivery"))
+def delivery_bytes(seed_root):
+    # Two builds of one DuckDB file differ in their bytes. A new release reuses the database of the
+    # shared first store only if every worker publishes the same build.
+    def build(root):
+        (root / "delivery.pickle").write_bytes(pickle.dumps(make_delivery(root)))
+
+    return pickle.loads((once(seed_root, "delivery", build) / "delivery.pickle").read_bytes())
 
 
 def make_delivery(root, assay=ASSAY, *, paired=False, rule="pilot-3", caveat=None):
@@ -261,21 +273,20 @@ def test_zstd(fake_genome_sync, delivery_bytes):
 
 
 @pytest.fixture(scope="session")
-def first_store(tmp_path_factory, delivery_bytes):
-    client = make_fake_genome_sync(tmp_path_factory.mktemp("seed"))
-    package(client, delivery_bytes, 1)
-    sync(client)
-    return client
+def first_store(seed_root, delivery_bytes):
+    def build(root):
+        client = make_fake_genome_sync(root)
+        package(client, delivery_bytes, 1)
+        sync(client)
+
+    return once(seed_root, "native", build)
 
 
 @pytest.fixture
 def active(fake_genome_sync, first_store):
     # Amortize the first sync across tests. Each case gets its
     # own verified rebind at a distinct absolute path and isolated fake B2.
-    shutil.copytree(remote(first_store), remote(fake_genome_sync), dirs_exist_ok=True)
-    shutil.copytree(first_store.destination, fake_genome_sync.destination)
-    rebind(fake_genome_sync.destination)
-    return fake_genome_sync
+    return clone(first_store, fake_genome_sync, f"results/{ASSAY}")
 
 
 def recalls(fixture, day=2):

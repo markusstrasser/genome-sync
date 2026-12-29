@@ -8,6 +8,7 @@ from contextlib import ExitStack
 import duckdb
 import pytest
 import test_combined_report as combined
+from conftest import clone, clone_file, make_fake_genome_sync, once
 from test_native_activation import ASSAY, make_delivery, package, sync
 from test_paired_reader import LR
 from test_reader_evidence import report
@@ -208,12 +209,8 @@ def test_answers_only_legacy_folder(fake_genome_sync, tmp_path):
             assert view.query(f"SELECT source_db FROM {query} WHERE status='unavailable'") == [{"source_db": "donor"}]
 
 
-@pytest.fixture(scope="module")
-def release(tmp_path_factory):
+def _build_release(root):
     """Sign claims after adding native claim shapes. Bind the optional report separately."""
-    from conftest import make_fake_genome_sync
-
-    root = tmp_path_factory.mktemp("dossier")
     client = make_fake_genome_sync(root)
     folder = root / "kernel"
     objects, manifest, target = make_delivery(folder)
@@ -311,7 +308,14 @@ def release(tmp_path_factory):
     assets["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {digest}\n".encode()
     package(client, (objects, manifest, target), 1, extra=[_plain(k, v) for k, v in assets.items()])
     sync(client)
-    return client
+
+
+@pytest.fixture
+def release(seed_root, tmp_path):
+    # A query writes its cursor into the store. Each test therefore reads its own clone.
+    root = tmp_path / "release"
+    root.mkdir()
+    return clone(once(seed_root, "dossier", _build_release), make_fake_genome_sync(root), "results")
 
 
 def test_single_all_sources_readonly(release):
@@ -572,7 +576,7 @@ def test_unsealed_is_rechecked(release, fake_genome_sync):
     from genome_sync.activation import rebind
 
     root = fake_genome_sync.destination
-    shutil.copytree(release.destination, root)
+    shutil.copytree(release.destination, root, copy_function=clone_file)
     rebind(root)
     with DonorView(root, ASSAY) as view:
         damage(next(root.rglob("research.parquet")))

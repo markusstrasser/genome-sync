@@ -8,7 +8,7 @@ import duckdb
 import pysam
 import pytest
 import test_paired_reader as pairing
-from conftest import _write_lab_snapshot, make_fake_genome_sync
+from conftest import _write_lab_snapshot, make_fake_genome_sync, once
 from test_native_activation import ASSAY, SAMPLE
 from test_paired_reader import LR, publish
 from test_sync_integration import _run
@@ -50,15 +50,16 @@ def _payloads(folder, sample=SAMPLE, *, trgt_versions=(), repeat_call="GT\t./.",
 
 
 @pytest.fixture(scope="module")
-def seed(tmp_path_factory):
-    root = tmp_path_factory.mktemp("hifi")
-    client = make_fake_genome_sync(root)
-    publish(client, root / "sr", ASSAY)
-    publish(client, root / "hifi", LR)
-    _write_lab_snapshot(Path(client.environment["FAKE_B2_ROOT"]), client.donor, _payloads(root), assay=LR)
-    result = _run(client, "--dest", str(client.destination), "--yes", client.donor)
-    assert result.returncode == 0, result.stdout + result.stderr
-    return client
+def seed(seed_root):
+    def build(root):
+        client = make_fake_genome_sync(root)
+        publish(client, root / "sr", ASSAY)
+        publish(client, root / "hifi", LR)
+        _write_lab_snapshot(Path(client.environment["FAKE_B2_ROOT"]), client.donor, _payloads(root), assay=LR)
+        result = _run(client, "--dest", str(client.destination), "--yes", client.donor)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    return once(seed_root, "hifi", build)
 
 
 def test_both_readers_preserve_fields_and_provenance(paired, monkeypatch):

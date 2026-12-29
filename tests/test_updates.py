@@ -787,7 +787,9 @@ def test_unattended_refresh_preserves_access_failure(configured, failure, mode):
         tools = Path(configured.environment["PATH"].split(":")[0])
         stub = tools / ("uv" if failure == "store" else "uvx")
         reason = "unauthorized" if failure == "denied" else "connection failed"
+        stub.unlink()
         stub.write_text(f"#!/bin/sh\necho '{reason}' >&2\nexit 1\n")
+        stub.chmod(0o755)
         info = reader.query("SELECT 1").freshness
         assert info["mode"] == mode and info["checked_at"] == checked
         assert mode.replace("_", " ") in info["warning"]

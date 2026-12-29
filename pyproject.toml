@@ -43,5 +43,5 @@ include = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "-q -n 2 --dist load"
+addopts = "-q -n 2 --dist worksteal"
 testpaths = ["tests"]

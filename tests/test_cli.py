@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -39,7 +40,7 @@ def test_source_tree_is_detected_as_a_development_checkout() -> None:
 
 def test_refresh_is_skipped_for_a_development_checkout(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
-    _fake_uv(tmp_path / "bin", f"touch {marker}")
+    _fake_uv(tmp_path / "bin", f"touch {shlex.quote(str(marker))}")
     environment = dict(os.environ, PATH=str(tmp_path / "bin"))
     with pytest.MonkeyPatch.context() as patch:
         for name, value in environment.items():
@@ -51,7 +52,7 @@ def test_refresh_is_skipped_for_a_development_checkout(tmp_path: Path) -> None:
 
 def test_refresh_is_skipped_when_explicitly_disabled(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
-    _fake_uv(tmp_path / "bin", f"touch {marker}")
+    _fake_uv(tmp_path / "bin", f"touch {shlex.quote(str(marker))}")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", str(tmp_path / "bin"))
         patch.setenv(cli.DISABLE_VARIABLE, "1")
@@ -100,17 +101,22 @@ def test_the_program_updates_itself_before_any_step_on_the_data(fake_genome_sync
     (site / "genome_sync-0.dist-info").mkdir()
     (site / "genome_sync-0.dist-info/METADATA").write_text("Name: genome-sync\nVersion: 0\n")
     (site / "genome_sync-0.dist-info/direct_url.json").write_text('{"vcs_info": {"commit_id": "old"}}')
-    _fake_uv(bin, f"""echo "uv $*" >> {record}
+    for name in ("uv", "uvx"):
+        (bin / name).unlink()
+    quoted_record = shlex.quote(str(record))
+    quoted_script = shlex.quote(str(site / "genome_sync/download-genome.sh"))
+    _fake_uv(bin, f"""echo "uv $*" >> {quoted_record}
 case "$*" in *--offline*)
   # Ctrl-C reaches every process of the terminal's group. It must not stop the switch, and it must work again after it.
   [ $(ps -o pgid= -p $$) != $(ps -o pgid= -p $PPID) ] && kill -INT $PPID || exit 1
   sleep 1
-  echo 'sh -c "kill -INT \\$\\$; echo Ctrl-C is dead"; echo "next version runs: $*"' > {site}/genome_sync/download-genome.sh; exit ;;
+  echo 'sh -c "kill -INT \\$\\$; echo Ctrl-C is dead"; echo "next version runs: $*"' > {quoted_script}; exit ;;
 esac
 new="$UV_TOOL_DIR/genome-sync/lib/python3/site-packages/genome_sync-1.dist-info"
 mkdir -p "$new"; echo '{{"vcs_info": {{"commit_id": "new"}}}}' > "$new/direct_url.json"
 mkdir "$UV_TOOL_BIN_DIR"; printf '#!/bin/sh\\n[ "$*" = --help ]\\n' > "$UV_TOOL_BIN_DIR/genome-sync"; chmod 700 "$UV_TOOL_BIN_DIR/genome-sync\"""")
-    (bin / "uvx").write_text(f"#!/bin/bash\necho uvx >> {record}\nexit 1\n")
+    (bin / "uvx").write_text(f"#!/bin/bash\necho uvx >> {quoted_record}\nexit 1\n")
+    (bin / "uvx").chmod(0o755)
     run = subprocess.run(
         [sys.executable, "-c", "from genome_sync.cli import main; main()", "sync", "--yes"],
         check=False,
@@ -127,7 +133,7 @@ mkdir "$UV_TOOL_BIN_DIR"; printf '#!/bin/sh\\n[ "$*" = --help ]\\n' > "$UV_TOOL_
 
 def test_a_new_version_that_does_not_start_is_not_installed(tmp_path: Path, capsys) -> None:
     calls = tmp_path / "calls"
-    _fake_uv(tmp_path / "bin", f"""echo "$*" >> {calls}
+    _fake_uv(tmp_path / "bin", f"""echo "$*" >> {shlex.quote(str(calls))}
 new="$UV_TOOL_DIR/genome-sync/lib/python3/site-packages/genome_sync-1.dist-info"
 mkdir -p "$new" "$UV_TOOL_BIN_DIR"; echo '{{"vcs_info": {{"commit_id": "new"}}}}' > "$new/direct_url.json"
 printf '#!/bin/sh\\necho ImportError >&2; exit 1\\n' > "$UV_TOOL_BIN_DIR/genome-sync"; chmod 700 "$UV_TOOL_BIN_DIR/genome-sync\"""")
@@ -162,7 +168,7 @@ def test_a_killed_download_leaves_the_command_alone(tmp_path: Path, capsys) -> N
     tool = tmp_path / "command"
     tool.touch()
     # uv removes the command in its own place first. The download must have another place.
-    _fake_uv(tmp_path / "bin", f'[ -n "$UV_TOOL_BIN_DIR" ] || rm {tool}; exec sleep 30')
+    _fake_uv(tmp_path / "bin", f'[ -n "$UV_TOOL_BIN_DIR" ] || rm {shlex.quote(str(tool))}; exec sleep 30')
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
         patch.delenv(cli.DISABLE_VARIABLE, raising=False)
@@ -198,15 +204,16 @@ def test_refresh_without_uv_on_path_is_never_fatal(tmp_path: Path) -> None:
 
 def test_refresh_strips_b2_credentials_from_subprocesses(tmp_path: Path) -> None:
     log = tmp_path / "env.log"
+    quoted_log = shlex.quote(str(log))
     _fake_uv(tmp_path / "bin", f"""
-printf 'uv:%s:%s:%s\\n' "$*" "${{B2_APPLICATION_KEY_ID-UNSET}}" "${{B2_APPLICATION_KEY-UNSET}}" >> {log}
+printf 'uv:%s:%s:%s\\n' "$*" "${{B2_APPLICATION_KEY_ID-UNSET}}" "${{B2_APPLICATION_KEY-UNSET}}" >> {quoted_log}
 case "$*" in *--offline*) exit 0 ;; esac
 new="$UV_TOOL_DIR/genome-sync/lib/python3/site-packages/genome_sync-1.dist-info"
 mkdir -p "$new" "$UV_TOOL_BIN_DIR"
 echo '{{"vcs_info": {{"commit_id": "new"}}}}' > "$new/direct_url.json"
 cat > "$UV_TOOL_BIN_DIR/genome-sync" << 'EOF'
 #!/bin/sh
-printf 'probe:%s:%s\\n' "${{B2_APPLICATION_KEY_ID-UNSET}}" "${{B2_APPLICATION_KEY-UNSET}}" >> {log}
+printf 'probe:%s:%s\\n' "${{B2_APPLICATION_KEY_ID-UNSET}}" "${{B2_APPLICATION_KEY-UNSET}}" >> {quoted_log}
 exit 0
 EOF
 chmod 700 "$UV_TOOL_BIN_DIR/genome-sync"
