@@ -24,9 +24,7 @@ KEYRING_VERSION="25.7.0"
 KEYRING_SERVICE="org.synthoria.genome-sync.b2"
 B2_RUN=(uvx --from "b2==${B2_VERSION}" b2)
 
-# A reader may use an offline snapshot only before a listing is available.
 unreachable() {
-  [ -n "${GENOME_SYNC_QUERY_ROOT:-}" ] && exit 79
   exit 1
 }
 
@@ -332,8 +330,9 @@ SETUP_REPEATED=0
 if [ "$ENROLL" = auto ] && { [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; }; then
   ENROLL=""
 fi
+ENROLLED_PUBKEYS=""
 if [ -n "$ENROLL" ]; then
-  if [ -n "$KEY_ID$APP_KEY$DONOR" ] || [ -n "${GENOME_SYNC_QUERY_ROOT:-}" ] ||
+  if [ -n "$KEY_ID$APP_KEY$DONOR" ] ||
      [ "$ASSUME_YES$DRYRUN$PRUNE$JOBS_EXPLICIT" != "0000" ] ||
      { [ "$ENROLL" = replace ] && [ "$DEST_EXPLICIT$FILTER_EXPLICIT" != 00 ]; } ||
      [ ! -t 0 ] || [ ! -t 1 ] || [ ! -t 2 ]; then
@@ -351,8 +350,18 @@ if [ -n "$ENROLL" ]; then
   DONOR="${credential_payload%%$'\n'*}"
   credential_payload="${credential_payload#*$'\n'}"
   KEY_ID="${credential_payload%%$'\n'*}"
-  APP_KEY="${credential_payload#*$'\n'}"
+  credential_payload="${credential_payload#*$'\n'}"
+  if [[ "$credential_payload" == *$'\n'* ]]; then
+    APP_KEY="${credential_payload%%$'\n'*}"
+    ENROLLED_PUBKEYS="${credential_payload#*$'\n'}"
+  else
+    APP_KEY="$credential_payload"
+    ENROLLED_PUBKEYS=""
+  fi
   unset credential_payload
+  if [ -n "$ENROLLED_PUBKEYS" ]; then
+    export GENOME_SYNC_OPERATOR_KEYS="$ENROLLED_PUBKEYS"
+  fi
   COMMAND=setup
   echo "Access confirmed. Choose a new private folder, or the same folder to resume." >&2
 fi
@@ -387,7 +396,7 @@ case "$COMMAND" in
       echo "error: sync uses the configured donor; run setup to change it" >&2
       exit 1
     fi
-    if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ -n "$KEY_ID" ] || [ -n "$APP_KEY" ]; }; then
+    if [ -n "$KEY_ID" ] || [ -n "$APP_KEY" ]; then
       echo "error: B2_APPLICATION_KEY_ID or B2_APPLICATION_KEY is set without a donor; pass <donor> for a one-off sync or unset them to sync the configured donor" >&2
       exit 1
     fi
@@ -409,10 +418,6 @@ case "$COMMAND" in
       EXCLUDE="$configured_exclude"
     fi
     DEST_EXPLICIT=1
-    if [ -n "${GENOME_SYNC_QUERY_ROOT:-}" ]; then
-      [ "$DEST" = "$GENOME_SYNC_QUERY_ROOT" ] || unreachable
-      [ "$DONOR" = "${GENOME_SYNC_QUERY_DONOR:-}" ] || exit 1
-    fi
     credential_payload="$(credential_store get "$DONOR")" || {
       echo "Unlock your credential store or contact the operator for a new invitation." >&2
       exit 81
@@ -1090,6 +1095,8 @@ append() {
 }
 LOG_PERSISTED=0
 download_process_id=""
+SYNC_LOCK_PID=""
+SYNC_LOCK_HELD=0
 PREFETCH_DIR=""
 PREFETCH_PIDS=""
 PREFETCH_PRODUCER_PID=""
@@ -1150,6 +1157,37 @@ stop_prefetch() {
 report_closed() {
   [ -f "$DEST_ABS/$MANIFEST" ] && [ ! -f "$DEST_ABS/donor_report.txt" ]
 }
+release_sync_lock() {
+  if [ "$SYNC_LOCK_HELD" -eq 1 ]; then
+    exec 8>&-
+    SYNC_LOCK_HELD=0
+  fi
+  if [ -n "$SYNC_LOCK_PID" ]; then
+    wait "$SYNC_LOCK_PID" 2>/dev/null || true
+    SYNC_LOCK_PID=""
+  fi
+}
+acquire_sync_lock() {
+  [ "$DRYRUN" -eq 0 ] || return 0
+  local lock_in="${CONTROL_DIR}/sync-lock.in"
+  local lock_out="${CONTROL_DIR}/sync-lock.out"
+  local lock_err="${CONTROL_DIR}/sync-lock.err"
+  mkfifo "$lock_in" "$lock_out" || exit 1
+  "${PY[@]}" -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("genome_sync.sync_bridge",run_name="__main__")' \
+    "$CLIENT_SRC" lock "$DEST_ABS" < "$lock_in" > "$lock_out" 2>"$lock_err" &
+  SYNC_LOCK_PID=$!
+  exec 8>"$lock_in"
+  SYNC_LOCK_HELD=1
+  local lock_reply=""
+  IFS= read -r lock_reply < "$lock_out" || lock_reply=""
+  if [ "$lock_reply" != "LOCKED" ]; then
+    release_sync_lock
+    local err_msg=""
+    [ -f "$lock_err" ] && err_msg="$(cat "$lock_err")"
+    say "\n${R}  ${err_msg:-another genome-sync is already running on ${DEST_ABS}.}${X}"
+    exit 1
+  fi
+}
 cleanup() {
   local exit_code=$?
   stop_prefetch
@@ -1168,6 +1206,7 @@ cleanup() {
       rm -rf -- "$TEMP_ROOT" || true
     fi
   fi
+  release_sync_lock
   rm -rf -- "$CONTROL_DIR" || true
   if [ -n "$DRY_ROOT" ]; then rmdir "$DRY_ROOT"; fi
   return "$exit_code"
@@ -1206,15 +1245,37 @@ list_remote() {
 list_remote || { say "\n${R}  Could not list your files.${X}"; unreachable; }
 
 if [ "$DRYRUN" -eq 0 ]; then
+  acquire_sync_lock
   sync_bridge sweep "$DEST_ABS" || exit 1
 fi
 
 sync_bridge plan "$RAWJSON" "$DONOR" "$ONLY" "$EXCLUDE" "$BUCKET" "$CONTROL_DIR" "$B2_VERSION" "$DEST_ABS" "$CLIENT_SRC" "$DRYRUN" "$PRUNE" > "$VERIFIED" \
   || { say "\n${R}  The remote listing or signed control evidence violated delivery-wire-v1.${X}"; exit 1; }
 
+save_operator_pubkeys() {
+  if [ -z "$ENROLLED_PUBKEYS" ]; then
+    if [ "$ENROLL" = "replace" ]; then
+      rm -f -- "${CONFIG_ROOT}/operator-keys.json" || true
+    fi
+    return 0
+  fi
+  "${PY[@]}" -I -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from genome_sync import wire
+from genome_sync.storage import decode, encode, mkdir, put
+cfg = Path(sys.argv[2])
+parsed = decode(sys.argv[3])
+wire.validate_pubkeys(parsed)
+mkdir(cfg)
+put(cfg / wire.OPERATOR_KEYS_FILE, encode(parsed, wire=True), mode=0o600)
+' "$CLIENT_SRC" "$CONFIG_ROOT" "$ENROLLED_PUBKEYS"
+}
+
 save_setup_state() {
   [ "$DRYRUN" -eq 0 ] || return 0
-  if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ "$COMMAND" = "setup" ] || [ "$COMMAND" = "sync" ]; }; then
+  if [ "$COMMAND" = "setup" ] || [ "$COMMAND" = "sync" ]; then
     preference_only="$ONLY"
     preference_exclude="$EXCLUDE"
     if [ "$COMMAND" = "sync" ]; then
@@ -1225,6 +1286,7 @@ save_setup_state() {
       GENOME_SYNC_KEY_ID="$KEY_ID" GENOME_SYNC_APPLICATION_KEY="$APP_KEY" \
         credential_store set "$DONOR" \
         || { say "\n${R}  Could not store the credential securely.${X}"; exit 1; }
+      save_operator_pubkeys || { say "\n${R}  Could not save pinned operator public keys.${X}"; exit 1; }
     fi
     if ! config_write "$DONOR" "$DEST_ABS" "$preference_only" "$preference_exclude"; then
       if [ "$COMMAND" = "setup" ] && [ "$SETUP_REPEATED" -eq 0 ]; then
@@ -1347,6 +1409,7 @@ if [ -n "$existing_donor" ]; then
   # Scan the retained history once, even with many prior deliveries.
   awk -F '\t' -v only="$ONLY" -v exclude="$EXCLUDE" '
     FILENAME == ARGV[1] { selected[$5] = 1; next }
+    $4 ~ /^\.genome-sync\/staged-labs\// { next }
     $4 != "" && !($4 in selected) {
       path = $4
       sub(/^_retained\//, "", path)
@@ -1549,6 +1612,7 @@ start_prefetch() {
     slot_token=$((slot_token + 1))
   done
   (
+    exec 8>&- 2>/dev/null || true
     trap - EXIT HUP INT TERM
     producer_index=0
     while IFS=$'\t' read -r state remote_sha1 size expected_sha256 key relative encoding logical_size logical_sha256 reuse_source; do
@@ -1629,7 +1693,17 @@ if [ -s "$TODO" ]; then
       chmod 600 "$temporary"
       temp_relative="${temporary#"${DEST_ABS}"/}"
       if [ "$state" = "reused-local" ] && [ -n "$reuse_source" ]; then
-        if observed="$(fs_guard copy "$reuse_source" "$temporary")"; then
+        if [[ "$reuse_source" == .genome-sync/staged-labs/* ]] && [[ "$relative" == labs/* ]]; then
+          if observed="$(fs_guard hash "$reuse_source")"; then
+            rm -f -- "$temporary" || true
+            temporary="${DEST_ABS}/${reuse_source}"
+          else
+            observed=""
+          fi
+        else
+          observed="$(fs_guard copy "$reuse_source" "$temporary")" || observed=""
+        fi
+        if [ -n "$observed" ]; then
           IFS=$'\t' read -r observed_size observed_sha1 observed_sha256 <<EOF
 $observed
 EOF
@@ -1666,7 +1740,7 @@ EOF
           "${B2_RUN[@]}" file download --no-progress \
             --max-download-streams-per-file "$MAX_STREAMS_PER_FILE" \
             "b2://${BUCKET}/${key}" "$temporary" \
-            > "$download_log" 2>&1 &
+            8>&- > "$download_log" 2>&1 &
           download_process_id=$!
           while kill -0 "$download_process_id" 2>/dev/null; do
             partial_bytes=$(wc -c < "$temporary" | tr -d ' ')
@@ -1743,8 +1817,17 @@ EOF
     # install reopens every target component without following links.
     # Whole-tree checks bracket the transfer, avoiding a tree walk per file.
     case "${state}:${relative}" in
-      # An installed lab file stays until every new one is checked. The publication swaps them together.
+      # Updated lab files stay in TEMP_ROOT so .old backups live beside them; new labs stage durably
+      # in .genome-sync/staged-labs/ so interrupted multi-file transfers resume without re-downloading.
       updated*:labs/*) append "$CONTROL_DIR/replacements.tsv" '%s\t%s\n' "$relative" "$install_temporary" ;;
+      *:labs/*)
+        if [[ "$install_temporary" == "${DEST_ABS}/.genome-sync/staged-labs/"* ]]; then
+          append "$CONTROL_DIR/replacements.tsv" '%s\t%s\n' "$relative" "$install_temporary"
+        else
+          staged_lab_rel=".genome-sync/staged-labs/${observed_sha256}.${item_index}"
+          fs_guard install "$staged_lab_rel" "$install_temporary" || exit 1
+          append "$CONTROL_DIR/replacements.tsv" '%s\t%s\n' "$relative" "${DEST_ABS}/${staged_lab_rel}"
+        fi ;;
       *) fs_guard install "$relative" "$install_temporary" || exit 1 ;;
     esac
     [ -n "$transport_temporary" ] && { rm -f -- "$transport_temporary" || exit 1; }
@@ -1782,6 +1865,6 @@ say "\n${G}${B}  ✓ Sync complete.${X}"
 say "  ${B}Folder:${X}   ${DEST_ABS}"
 if [ "$ONLY" = lab ] || [ "$EXCLUDE" = results ]; then
   say "  Only original reads checked. Run genome-sync sync --only results to check for corrections."
-elif [ -t 1 ] && [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ]; then
+elif [ -t 1 ]; then
   "${PY[@]}" -I -m genome_sync.summary "$DEST_ABS" "$DONOR" || exit 1
 fi

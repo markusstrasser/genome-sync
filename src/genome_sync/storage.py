@@ -22,6 +22,7 @@ CURRENT_FILE = "CURRENT.json"
 STATE_FILE = "state.json"
 CONTROL_LOCK = "control.lock"
 GC_LOCK = "gc.lock"
+SYNC_LOCK = "sync.lock"
 GENERATIONS_DIR = "generations"
 RETAINED_DIR = "_retained"
 DB = "genome.duckdb"
@@ -38,19 +39,6 @@ RESERVED_ASSAY_IDS = frozenset({
     "labs",
     "results",
     "sources",
-})
-RESERVED_ROOT_NAMES = frozenset({
-    STATE_DIR.casefold(),
-    GENERATIONS_DIR.casefold(),
-    RETAINED_DIR.casefold(),
-    GUIDE.casefold(),
-    REPORT.casefold(),
-    EVIDENCE_GUIDE.casefold(),
-    "current",
-    ".ds_store",
-    ".genome-manifest.json",
-    ".genome-withdrawals.json",
-    ".genome-state",
 })
 TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
 TEMP_MARKER = ".genome-sync-temp"
@@ -90,9 +78,23 @@ def require(ok: object, message: str) -> None:
         raise Refused(message)
 
 
+def _canonical_json_value(obj: object) -> object:
+    t = type(obj)
+    if obj is None or t is int or t is bool or t is str:
+        return obj
+    if t is float:
+        return 0.0 if obj == 0.0 else obj
+    if t is dict:
+        return {k: _canonical_json_value(v) for k, v in obj.items()}
+    if t is list or t is tuple:
+        return [_canonical_json_value(item) for item in obj]
+    return obj
+
+
 def encode(obj: object, *, wire: bool = False) -> bytes:
+    payload = _canonical_json_value(obj) if wire else obj
     return json.dumps(
-        obj,
+        payload,
         ensure_ascii=not wire,
         sort_keys=True,
         allow_nan=False,
@@ -102,10 +104,6 @@ def encode(obj: object, *, wire: bool = False) -> bytes:
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def digest(obj: object) -> str:
-    return sha(encode(obj))
 
 
 def decode(data: bytes | str):
@@ -160,17 +158,6 @@ def instant(text: object) -> datetime:
     return value
 
 
-def segment(value: object) -> str:
-    require(
-        isinstance(value, str)
-        and re.fullmatch(r"[A-Za-z0-9._-]+", value) is not None
-        and value not in (".", ".."),
-        "noncanonical identifier",
-    )
-    assert isinstance(value, str)
-    return value
-
-
 def canonical(path: object, *, bound: bool = True, selected: bool = True) -> str:
     require(
         isinstance(path, str)
@@ -199,15 +186,6 @@ def distinct(paths, *, bound: bool = True) -> None:
             require(
                 seen.setdefault(alias(prefix), prefix) == prefix, f"case alias {path}"
             )
-
-
-def section_of(path: str) -> str:
-    section, sep, rest = path.partition("/")
-    require(
-        bool(sep and rest and section in {"labs", "generations", "results"}),
-        f"unknown section in path {path!r}",
-    )
-    return "lab" if section == "labs" else "results"
 
 
 @contextmanager
@@ -361,43 +339,6 @@ def put(path: Path, data: bytes, mode: int = 0o600) -> None:
         output.write(data)
 
 
-@contextmanager
-def staged_put(path: Path, data: bytes, mode: int = 0o600):
-    """Write and fsync replacement bytes to a temp file, renaming only when committed."""
-    with directory(path.parent, True) as parent:
-        name = ".genome-temp-" + uuid.uuid4().hex
-        fd = os.open(
-            name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=parent,
-        )
-        committed = False
-        try:
-            with os.fdopen(fd, "wb") as output:
-                output.write(data)
-                output.flush()
-                os.fchmod(fd, mode)
-                sync(fd)
-            if exists(path):
-                with regular(path):
-                    pass
-
-            def commit():
-                nonlocal committed
-                os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-                committed = True
-                sync(parent)
-
-            yield commit
-        finally:
-            if not committed:
-                try:
-                    os.unlink(name, dir_fd=parent)
-                except FileNotFoundError:
-                    pass
-
-
 def is_owned_temp_dir(parent_fd: int, name: str) -> bool:
     """True only for a non-symlink dir matching TEMP_DIR_NAME with our regular ownership marker."""
     if not TEMP_DIR_NAME.fullmatch(name):
@@ -435,17 +376,6 @@ def is_owned_temp_dir(parent_fd: int, name: str) -> bool:
         os.close(dir_fd)
 
 
-def is_owned_temp_path(path: Path) -> bool:
-    """Path wrapper for is_owned_temp_dir without following symlinks."""
-    if not TEMP_DIR_NAME.fullmatch(path.name):
-        return False
-    try:
-        with directory(path.parent) as parent_fd:
-            return is_owned_temp_dir(parent_fd, path.name)
-    except (OSError, Refused):
-        return False
-
-
 def copy(source: Path, target: Path, expected: str, mode: int = 0o400, *, sha1: str | None = None) -> None:
     with regular(source) as src, atomic(target, mode) as out:
         h = hashlib.sha256()
@@ -459,27 +389,3 @@ def copy(source: Path, target: Path, expected: str, mode: int = 0o400, *, sha1: 
             raise Corrupt(f"SHA-256 mismatch {source.name}")
         if transport and transport.hexdigest() != sha1:
             raise Corrupt(f"SHA-1 mismatch {source.name}")
-
-
-def children(folder: Path):
-    """Ignore Finder metadata only when it is a regular file."""
-    with directory(folder) as fd:
-        for name in os.listdir(fd):
-            item = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if name != ".DS_Store" or not stat.S_ISREG(item.st_mode):
-                yield folder / name
-
-
-def members(path: Path) -> set[str]:
-    def walk(folder: Path):
-        with directory(folder) as fd:
-            for name in os.listdir(fd):
-                item = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISDIR(item.st_mode):
-                    yield from walk(folder / name)
-                else:
-                    require(stat.S_ISREG(item.st_mode), f"unsafe file {name}")
-                    if name != ".DS_Store":
-                        yield (folder / name).relative_to(path).as_posix()
-
-    return set(walk(path))

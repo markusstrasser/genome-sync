@@ -525,3 +525,36 @@ def test_lost_local_copy_cannot_turn_into_an_unapproved_transfer(tmp_path):
     (root / "source").write_bytes(b"old")
     reuse_files(root, tmp_path)
     assert not queue.read_bytes() and (root / "generations/.staging-g1/new").read_bytes() == b"old"
+
+
+def test_b1_invite_pubkeys_flow_and_offline_resolution(cloud, monkeypatch, capsys, tmp_path):
+    """B1: operator --pubkeys -> Grant -> enrollment 4th line -> private operator-keys.json."""
+    from conftest import TEST_PUBKEYS
+
+    from genome_sync import wire
+
+    monkeypatch.setattr(invites.sys.stdout, "isatty", lambda: True)
+    key_file = tmp_path / "op-keys.json"
+    key_file.write_text(json.dumps(TEST_PUBKEYS), encoding="utf-8")
+    inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER])
+    monkeypatch.setattr(invites, "secret", lambda _: next(inputs))
+    invites.operator(["--pubkeys", f"@{key_file}"])
+    code = capsys.readouterr().out.splitlines()[-1]
+    redeemed = invites.redeem(code)
+    assert redeemed.pubkeys == TEST_PUBKEYS
+
+    # enrollment.main() emits 4th line JSON pubkeys
+    store = Store()
+    monkeypatch.setattr(enrollment, "secure", lambda _: True)
+    monkeypatch.setattr(enrollment.keyring, "get_keyring", lambda: store)
+    monkeypatch.setattr(enrollment, "secret", lambda _: code)
+    cfg = tmp_path / "cfg"
+    monkeypatch.setattr(enrollment.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(enrollment.sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(enrollment.sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(enrollment.sys, "argv", ["enrollment", "auto", str(cfg), ""])
+    enrollment.main()
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 4
+    assert json.loads(lines[3]) == TEST_PUBKEYS
+    assert wire.validate_pubkeys(json.loads(lines[3])) == {k: bytes.fromhex(v) for k, v in TEST_PUBKEYS.items()}

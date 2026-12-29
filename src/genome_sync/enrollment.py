@@ -127,7 +127,8 @@ def main():
                 (config / "pending-folder").unlink(missing_ok=True)
             return
         grant = enroll(store, account, expected, replace=action == "replace", resume_only=action == "resume")
-        print(grant.donor, grant.key_id, grant.application_key, sep="\n")
+        pubkeys_line = json.dumps(grant.pubkeys, sort_keys=True, separators=(",", ":")) if grant.pubkeys else ""
+        print(grant.donor, grant.key_id, grant.application_key, pubkeys_line, sep="\n")
 
 
 if __name__ == "__main__":

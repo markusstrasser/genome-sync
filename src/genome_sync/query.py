@@ -10,7 +10,7 @@ import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -23,6 +23,7 @@ from .storage import (
     SnapshotStaleWithdrawn,
     directory,
     encode,
+    instant,
     read,
     require,
 )
@@ -31,20 +32,8 @@ MAX_ROWS = 100_000
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 MAX_TEMP_DIRECTORY_SIZE = "2GB"
 
-_DUCKDB_SQL_ERRORS = (
-    duckdb.ParserException,
-    duckdb.BinderException,
-    duckdb.CatalogException,
-    duckdb.ConversionException,
-    duckdb.InvalidInputException,
-    duckdb.SyntaxException,
-    duckdb.OutOfRangeException,
-    duckdb.PermissionException,
-    duckdb.NotImplementedException,
-)
 _ALLOWED_STATEMENT_TYPES = frozenset({
     duckdb.StatementType.SELECT,
-    duckdb.StatementType.EXPLAIN,
 })
 _PATH_RE = re.compile(r"(?:/[^\s'\"`,;()]+)+")
 _QUOTED_LIT_RE = re.compile(r"'(?:[^']|'')*'")
@@ -209,20 +198,42 @@ def run_query(
     allowed_directories: Sequence[Path | str] = (),
     remote_current_provider: Callable[[], bytes] | None = None,
     verify_db: bool = True,
+    max_age_hours: float | None = None,
 ) -> QueryResult:
     """Execute one read-only SELECT with pre- and post-SQL currency/withdrawal checks and zero read-side state mutation."""
     root = Path(destination).resolve()
     offline = remote_current_provider is None
+    if max_age_hours is not None and not (
+        isinstance(max_age_hours, (int, float))
+        and not isinstance(max_age_hours, bool)
+        and math.isfinite(max_age_hours)
+        and max_age_hours >= 0
+    ):
+        raise QueryWithheld("invalid max_age_hours")
 
     def _check_currency(*, run_db_verify: bool) -> dict[str, Any]:
         if remote_current_provider is not None:
             raw_remote = remote_current_provider()
-            local_raw, _ = store.load_local_current(root, pubkeys=pubkeys)
+            local_raw, _ = store.load_local_current(root, pubkeys=pubkeys, allow_untrusted_prior=True)
             # Zero read-side disk writes when remote CURRENT.json is unchanged;
             # accept immediately whenever control_seq/withdrawals advance.
             if raw_remote != local_raw:
                 store.accept_control(root, raw_remote, pubkeys=pubkeys)
-        return store.verify_local(root, pubkeys=pubkeys, verify_db=run_db_verify)
+        info = store.verify_local(root, pubkeys=pubkeys, verify_db=run_db_verify)
+        if offline and max_age_hours is not None:
+            checked_dt = instant(info["checked_at"]).astimezone(UTC)
+            age_hours = (datetime.now(UTC) - checked_dt).total_seconds() / 3600.0
+            if age_hours < -(5.0 / 60.0):
+                raise SnapshotStaleWithdrawn(
+                    "offline snapshot timestamp is in the future; "
+                    "check system clock and run genome-sync sync --only results"
+                )
+            if age_hours > max_age_hours:
+                raise SnapshotStaleWithdrawn(
+                    f"offline snapshot is {age_hours:.1f}h old (limit {max_age_hours:g}h); "
+                    "run genome-sync sync --only results"
+                )
+        return info
 
     # 1. Pre-SQL currency, anti-rollback floor, and active generation verification.
     try:
@@ -272,9 +283,6 @@ def run_query(
                         rows.append(record)
             except SQLQueryError as exc:
                 pending_sql_error = exc
-            except _DUCKDB_SQL_ERRORS as exc:
-                kind, msg = _sanitize_sql_error(exc)
-                pending_sql_error = SQLQueryError(kind, msg)
             except duckdb.Error as exc:
                 kind, msg = _sanitize_sql_error(exc)
                 pending_sql_error = SQLQueryError(kind, msg)
@@ -311,4 +319,9 @@ def run_query(
         "assays": after["assays"],
         "notices": after["notices"],
     }
+    if offline:
+        freshness["warning"] = (
+            f"offline query (last synced {after['checked_at']}); "
+            "run 'genome-sync sync --only results' to check remote withdrawals"
+        )
     return QueryResult(rows=rows, freshness=freshness)

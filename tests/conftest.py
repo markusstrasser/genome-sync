@@ -563,6 +563,8 @@ def publish_generation(
     seed: bytes = TEST_ACTIVE_SEED,
     compress_db: bool = True,
     prebuilt_db: tuple[bytes, list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+    withdrawal_epoch: int | None = None,
+    applied_ledger_sha256: str = "a" * 64,
 ) -> dict[str, Any]:
     """Publish a complete valid `delivery-wire-v1` generation into `remote_root/<donor>/`."""
     if control_seq is None:
@@ -723,8 +725,8 @@ def publish_generation(
         "report_items_schema": wire.REPORT_ITEMS_SCHEMA,
         "report_layout_sha256": layout_sha,
         "changes_sha256": changes_sha,
-        "withdrawal_epoch": len(withdrawn_generations or ()),
-        "applied_ledger_sha256": "a" * 64,
+        "withdrawal_epoch": len(withdrawn_generations or ()) if withdrawal_epoch is None else withdrawal_epoch,
+        "applied_ledger_sha256": applied_ledger_sha256,
         "build_provenance": {
             "engine_commit": "3cd67528e0000000000000000000000000000000",
             "k_ref_sha256": "b" * 64,

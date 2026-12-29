@@ -147,10 +147,15 @@ def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
             try:
                 require(isinstance(item, dict), "invalid rollback entry")
                 rel = canonical(item["rel"], bound=False)
+                require(rel.startswith("labs/"), "invalid rollback entry path")
+                target = root / rel
+                if item.get("created") is True:
+                    if exists(target):
+                        remove(target, prune_to=root)
+                    continue
                 backup_name = item["backup"]
                 require(
-                    rel.startswith("labs/")
-                    and isinstance(backup_name, str)
+                    isinstance(backup_name, str)
                     and "/" not in backup_name
                     and backup_name.endswith(".old")
                     and backup_name not in (".", ".."),
@@ -159,7 +164,6 @@ def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
                 old = temp_dir / backup_name
                 if not exists(old):
                     continue
-                target = root / rel
                 with directory(target.parent) as fd, directory(temp_dir) as backup_fd:
                     os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                     sync(fd)
@@ -231,13 +235,22 @@ def sweep_temp_dirs(root: Path, *, require_rollback_recovery: bool = False) -> b
             if removed:
                 sync(fd)
 
-    # Also sweep orphaned `.staging-*` or `.install-*` directories inside `generations/` (even if 0o555!).
+    # Recover any interrupted new-lab rollback marker in `.genome-sync/staged-labs/` (keeping verified staged blobs!).
+    staged_labs = root / store.STATE_DIR / "staged-labs"
+    if staged_labs.is_dir() and not staged_labs.is_symlink() and exists(staged_labs / ROLLBACK_MARKER):
+        if not _recover_temp_rollback(root, staged_labs):
+            if require_rollback_recovery:
+                raise Refused("unresolved lab rollback in staged-labs; resolve before updating state")
+        else:
+            removed = True
+
+    # Also sweep orphaned `.staging-*`, `.install-*`, or `.damaged-*` dirs inside `generations/` (even if 0o555!).
     gens_root = root / GENERATIONS_DIR
     if gens_root.is_dir() and not gens_root.is_symlink():
         with directory(gens_root) as gfd:
             names = sorted(os.listdir(gfd))
             for name in names:
-                if name.startswith((".staging-", ".install-")):
+                if name.startswith((".staging-", ".install-", ".damaged-")):
                     st = os.stat(name, dir_fd=gfd, follow_symlinks=False)
                     if stat.S_ISDIR(st.st_mode):
                         store._remove_readonly_tree(gens_root / name)
@@ -297,15 +310,17 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
     prior_owned_labs = dict(prior_state.get("owned_labs", {})) if prior_state else {}
     prior_state_sha = _state_digest(root)
     planned = []
-    backup_groups: dict[Path, list[dict[str, str]]] = {}
+    backup_groups: dict[Path, list[dict[str, Any]]] = {}
     for rel, temporary_text in rows:
         require(rel.startswith("labs/"), "only lab files are replaced")
         canonical(rel, bound=False)
         target, temporary = root / rel, Path(temporary_text)
+        is_new = not exists(target)
         old = temporary.with_name(temporary.name + ".old")
         require(not exists(old), "backup path already exists")
-        planned.append((rel, target, temporary, old))
-        backup_groups.setdefault(old.parent, []).append({"rel": rel, "backup": old.name})
+        planned.append((rel, target, temporary, old, is_new))
+        entry = {"rel": rel, "created": True} if is_new else {"rel": rel, "backup": old.name}
+        backup_groups.setdefault(old.parent, []).append(entry)
 
     for backup_dir, entries in backup_groups.items():
         put(
@@ -317,21 +332,27 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
             }),
         )
 
-    kept = []
+    kept: list[tuple[str, Path | None, Path]] = []
     with _trap_termination():
         try:
-            for rel, target, temporary, old in planned:
-                with directory(target.parent) as fd, directory(old.parent) as backup_fd:
-                    kept.append((rel, old, target))
-                    os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
-                    sync(backup_fd)
-                    os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
-                    sync(fd)
-                    sync(backup_fd)
+            for rel, target, temporary, old, is_new in planned:
+                with directory(target.parent, create=is_new) as fd, directory(old.parent) as backup_fd:
+                    if is_new:
+                        kept.append((rel, None, target))
+                        os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
+                        sync(fd)
+                        sync(backup_fd)
+                    else:
+                        kept.append((rel, old, target))
+                        os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
+                        sync(backup_fd)
+                        os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
+                        sync(fd)
+                        sync(backup_fd)
             if retain_replaced:
                 prior_retained = dict(prior_state.get("retained_labs", {})) if prior_state else {}
                 for rel, old, _ in kept:
-                    if exists(old):
+                    if old is not None and exists(old):
                         with regular(old) as src:
                             observed_sha = hashlib.file_digest(src, "sha256").hexdigest()
                             observed_size = os.fstat(src.fileno()).st_size
@@ -356,14 +377,17 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
                     unchanged = True
                 if unchanged:
                     for _rel, old, target in reversed(kept):
-                        if exists(old):
+                        if old is None:
+                            if exists(target):
+                                remove(target, prune_to=root)
+                        elif exists(old):
                             with directory(target.parent) as fd, directory(old.parent) as backup_fd:
                                 os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                                 sync(fd)
                                 sync(backup_fd)
                 else:
                     for _rel, old, _ in kept:
-                        if exists(old):
+                        if old is not None and exists(old):
                             remove(old)
                 for backup_dir in backup_groups:
                     if not _has_old_backups(backup_dir):
@@ -374,7 +398,7 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
         else:
             with _defer_signals():
                 for _rel, old, _ in kept:
-                    if exists(old):
+                    if old is not None and exists(old):
                         remove(old)
                 for backup_dir in backup_groups:
                     marker = backup_dir / ROLLBACK_MARKER

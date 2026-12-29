@@ -79,14 +79,20 @@ def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None)
         )
         expected_changes_sha = manifest["changes_sha256"]
         if (
-            info["generation"] == prev_gen + 1
+            info["generation"] > prev_gen
             and expected_changes_sha is not None
             and exists(changes_path)
         ):
             doc = decode_changes(read(changes_path, expected_changes_sha))
             if not (
                 doc["donor_id"] == donor_id
-                and matches_interval(
+                and doc["current"]["generation"] == info["generation"]
+                and doc["current"]["plan_sha256"] == info["plan_sha256"]
+                and doc["current"]["genome_duckdb_sha256"] == info["db_sha256"]
+            ):
+                raise Refused("changes.json current snapshot mismatch")
+            if doc["previous"]["generation"] == prev_gen:
+                if not matches_interval(
                     doc,
                     previous_generation=prev_gen,
                     previous_plan_sha256=prev_plan,
@@ -94,13 +100,15 @@ def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None)
                     current_generation=info["generation"],
                     current_plan_sha256=info["plan_sha256"],
                     current_db_sha256=info["db_sha256"],
-                    require_contiguous=True,
-                )
-            ):
-                raise Refused("changes.json interval mismatch")
-            md_path = gen_dir / "CHANGES.md"
-            shown = md_path if exists(md_path) else changes_path
-            print(f"  Changes: {shown}")
+                    require_contiguous=(info["generation"] == prev_gen + 1),
+                ):
+                    raise Refused("changes.json interval mismatch")
+                md_path = gen_dir / "CHANGES.md"
+                shown = md_path if exists(md_path) else changes_path
+                print(f"  Changes: {shown}")
+            else:
+                print("  No complete comparison for this interval. Recheck the current report.")
+                incomplete = True
         else:
             print("  No complete comparison for this interval. Recheck the current report.")
             incomplete = True

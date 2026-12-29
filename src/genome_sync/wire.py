@@ -10,8 +10,9 @@ import math
 import os
 import re
 import unicodedata
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -19,13 +20,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from .changes import CHANGES_FILE, decode_changes, matches_interval, validate_changes
 from .storage import (
     DB,
     REPORT,
     RESERVED_ASSAY_IDS,
-    RESERVED_ROOT_NAMES,
     Refused,
     alias,
     canonical,
@@ -36,6 +37,7 @@ from .storage import (
     hexdigest,
     instant,
     integer,
+    regular,
     require,
     sha,
 )
@@ -60,6 +62,7 @@ __all__ = [
     "SIGNED_EVIDENCE_TIERS",
     "canonical_table_digest",
     "check_current_transition",
+    "check_manifest_withdrawal_floor",
     "decode_changes",
     "matches_interval",
     "normalize_view_sql",
@@ -119,13 +122,23 @@ CORE_SIGNED_VIEWS = frozenset({
 })
 REQUIRED_DISABLED_OPTIMIZERS = frozenset({"statistics_propagation", "common_subplan"})
 
-# Pinned active + offline backup Ed25519 operator pubkeys (replace with production
-# operator public keys on release tag; private keys are never committed).
-PINNED_OPERATOR_KEYS: dict[str, str] = {
-    "op-ed25519-2026-active": "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
-    "op-ed25519-2026-backup": "4cb5abf6ad79fbf5abbccafcc269d85cd2651ed4b885b5869f241aedf0a5ba29",
-}
+# Production operator Ed25519 public keys are injected on release tags only.
+# Source checkouts fail closed unless explicit pubkeys, GENOME_SYNC_OPERATOR_KEYS,
+# or enrolled operator-keys.json are supplied (never ship publicly known test seeds!).
+PINNED_OPERATOR_KEYS: dict[str, str] = {}
 OPERATOR_KEYS_ENV = "GENOME_SYNC_OPERATOR_KEYS"
+OPERATOR_KEYS_FILE = "operator-keys.json"
+
+_TRIVIAL_PUBKEYS: frozenset[bytes] = frozenset(
+    Ed25519PrivateKey.from_private_bytes(seed)
+    .public_key()
+    .public_bytes(Encoding.Raw, PublicFormat.Raw)
+    for seed in (
+        *(bytes([b] * 32) for b in range(16)),
+        *(bytes([0] * 31 + [b]) for b in range(1, 16)),
+        bytes([0xFF] * 32),
+    )
+)
 
 _ED25519_P = (1 << 255) - 19
 _ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
@@ -180,6 +193,7 @@ def validate_ed25519_pubkey(pubkey_hex: object) -> bytes:
     """Validate a 64-hex canonical prime-order Ed25519 public key and return raw bytes."""
     raw = bytes.fromhex(hexdigest(pubkey_hex, 64))
     _check_canonical_ed25519_point(raw, "Ed25519 public key")
+    require(raw not in _TRIVIAL_PUBKEYS, "weak trivial Ed25519 public key rejected")
     try:
         Ed25519PublicKey.from_public_bytes(raw)
     except ValueError as exc:
@@ -201,8 +215,38 @@ def validate_pubkeys(pubkeys: object) -> dict[str, bytes]:
     return validated
 
 
+def _enrolled_pubkeys_path() -> Path | None:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    if base:
+        cfg_root = Path(base)
+    elif home := os.environ.get("HOME"):
+        cfg_root = Path(home) / ".config"
+    else:
+        return None
+    if not cfg_root.is_absolute():
+        return None
+    return cfg_root / "genome-sync" / OPERATOR_KEYS_FILE
+
+
+def _load_enrolled_pubkeys() -> dict[str, str] | None:
+    path = _enrolled_pubkeys_path()
+    if path is None:
+        return None
+    try:
+        with regular(path) as stream:
+            st = os.fstat(stream.fileno())
+            require(st.st_mode & 0o077 == 0, "operator-keys.json must be private (chmod 600)")
+            raw = stream.read(CONTROL_LIMIT + 1)
+    except FileNotFoundError:
+        return None
+    require(0 < len(raw) <= CONTROL_LIMIT, "invalid operator-keys.json size")
+    parsed = decode(raw)
+    validate_pubkeys(parsed)
+    return dict(parsed)
+
+
 def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
-    """Return pinned operator pubkeys (explicit arg > env override > wheel pins)."""
+    """Return pinned operator pubkeys (explicit > env override > release wheel pins > enrolled file)."""
     if pubkeys is not None:
         validate_pubkeys(pubkeys)
         return dict(pubkeys)
@@ -211,7 +255,16 @@ def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
         parsed = decode(override)
         validate_pubkeys(parsed)
         return dict(parsed)
-    return dict(PINNED_OPERATOR_KEYS)
+    if PINNED_OPERATOR_KEYS:
+        validate_pubkeys(PINNED_OPERATOR_KEYS)
+        return dict(PINNED_OPERATOR_KEYS)
+    enrolled = _load_enrolled_pubkeys()
+    if enrolled is not None:
+        return enrolled
+    raise Refused(
+        "no pinned operator keys configured; pass pubkeys, set GENOME_SYNC_OPERATOR_KEYS, "
+        "or enroll with a pinned invitation"
+    )
 
 
 def sign_envelope(
@@ -500,10 +553,34 @@ def _safe_rel_path(path: object, *, allow_nested: bool = True) -> str:
     return value
 
 
+def check_manifest_withdrawal_floor(
+    manifest: dict[str, Any],
+    floor: dict[str, Any] | None = None,
+) -> None:
+    """Enforce monotonic withdrawal_epoch and immutable applied_ledger_sha256 at equal epoch."""
+    if floor is None:
+        return
+    floor_epoch = floor.get("highest_withdrawal_epoch")
+    if floor_epoch is None:
+        return
+    integer(floor_epoch, 0)
+    epoch = integer(manifest["withdrawal_epoch"], 0)
+    require(
+        epoch >= floor_epoch,
+        f"withdrawal_epoch rollback: manifest {epoch} < floor {floor_epoch}",
+    )
+    floor_ledger = floor.get("highest_withdrawal_ledger_sha256")
+    if epoch == floor_epoch and floor_ledger is not None:
+        require(
+            manifest["applied_ledger_sha256"] == hexdigest(floor_ledger),
+            f"applied_ledger_sha256 mismatch at withdrawal_epoch {epoch}",
+        )
+
+
 def normalize_view_sql(sql: str) -> str:
     """Canonical single-line view DDL normalization matching v6/sync/wire.py."""
     require(type(sql) is str and bool(sql.strip()) and "\0" not in sql, "invalid view SQL")
-    return re.sub(r"\s+", " ", sql.strip()).rstrip(";")
+    return re.sub(r"\s+", " ", sql.strip()).rstrip(";").strip()
 
 
 def _validate_guard_sql(normalized_sql: str, view_name: str) -> None:
@@ -816,7 +893,9 @@ def _normalize_cell(value: Any) -> Any:
         return digits.rstrip("0").rstrip(".") if "." in digits else digits
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value).hex()
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat() if value.tzinfo is not None else value.isoformat()
+    if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, (list, tuple)):
         return [_normalize_cell(item) for item in value]
@@ -949,6 +1028,30 @@ def _strip_catalog_table_ref(table_ref: str, target_catalog: str, view_name: str
     return tbl
 
 
+def _verify_guard_definition_branch(node: dict[str, Any], view_name: str) -> None:
+    """Prove the `_guard` CTE definition is strictly a PROJECTION chain ending in a literal DUMMY_SCAN."""
+    cur: Any = node
+    saw_projection = False
+    while True:
+        require(isinstance(cur, dict), f"malformed _guard CTE for {view_name}")
+        name = cur.get("name")
+        extra = cur.get("extra_info") or {}
+        children = cur.get("children") or []
+        require("Function" not in extra, f"disallowed table function inside _guard CTE of {view_name}")
+        if name == "PROJECTION":
+            require(len(children) == 1, f"malformed PROJECTION inside _guard CTE of {view_name}")
+            saw_projection = True
+            cur = children[0]
+            continue
+        if name == "DUMMY_SCAN":
+            require(
+                saw_projection and len(children) == 0 and extra == {},
+                f"unverified _guard CTE leaf in view {view_name}",
+            )
+            return
+        raise Refused(f"unexpected operator {name!r} inside _guard CTE of {view_name}")
+
+
 def verify_signed_view_explain_plan(
     plan: list[dict[str, Any]],
     *,
@@ -956,14 +1059,24 @@ def verify_signed_view_explain_plan(
     view_name: str,
     signed_names: frozenset[str],
 ) -> None:
-    """Structurally prove a signed view's EXPLAIN JSON plan uses `_guard` CTEs and derives rows ONLY from signed tables."""
+    """Structurally prove a signed view's EXPLAIN JSON plan uses `_guard` CTEs and derives rows ONLY from signed tables.
+
+    Aligned with `genome-engine/v6/sync/wire.py:verify_signed_view_plan`:
+    - Allows helper materialized CTEs iff their definition is grounded in verified signed base tables.
+    - Allows `_guard` CTE to be scanned one or more times (`guard_scans > 0`, e.g., UNION ALL branches).
+    - Rejects ungrounded sides of POSITIONAL_JOIN, FULL/OUTER, LEFT/SEMI/ANTI/MARK/SINGLE, and RIGHT joins.
+    """
     require(isinstance(plan, list) and len(plan) > 0, f"unverified signed view {view_name}")
-    guard_counts: dict[str, int] = {}
+    guard_scans = 0
     table_scans = 0
 
-    def walk(node: dict[str, Any], active_guards: set[str]) -> bool:
+    def walk(
+        node: dict[str, Any],
+        guard_ctes: frozenset[str],
+        verified_ctes: frozenset[str],
+    ) -> bool:
         """Return True iff every output row of this subtree is derived from a verified signed base table."""
-        nonlocal table_scans
+        nonlocal guard_scans, table_scans
         require(isinstance(node, dict), f"unverified signed view {view_name}")
         name = node.get("name")
         extra = node.get("extra_info") or {}
@@ -971,39 +1084,31 @@ def verify_signed_view_explain_plan(
 
         if name == "CTE":
             require(
-                extra.get("CTE Name") == "_guard"
-                and len(children) == 2
-                and extra.get("Table Index") is not None,
-                f"unverified signed view {view_name}: unexpected CTE {extra.get('CTE Name')!r}",
+                len(children) == 2 and extra.get("Table Index") is not None,
+                f"unverified signed view {view_name}: malformed CTE",
             )
+            cte_name = extra.get("CTE Name")
             tid = str(extra["Table Index"])
-            require(tid not in guard_counts, f"unverified signed view {view_name}: duplicate _guard index")
-            guard_counts[tid] = 0
-            # Guard CTE definition (`children[0]`): only PROJECTION and DUMMY_SCAN.
-            guard_nodes = list(_walk_nodes(children[0]))
-            require(bool(guard_nodes), f"malformed _guard CTE for {view_name}")
-            for gnode in guard_nodes:
-                gname = gnode.get("name")
-                gextra = gnode.get("extra_info") or {}
-                require(
-                    gname in {"PROJECTION", "DUMMY_SCAN"} and "Function" not in gextra,
-                    f"unexpected operator {gname!r} inside _guard CTE of {view_name}",
-                )
-            return walk(children[1], active_guards | {tid})
+            require(bool(tid), f"unverified signed view {view_name}: empty CTE Table Index")
+            if cte_name == "_guard":
+                _verify_guard_definition_branch(children[0], view_name)
+                return walk(children[1], guard_ctes | {tid}, verified_ctes)
+            cte_grounded = walk(children[0], guard_ctes, verified_ctes)
+            require(cte_grounded, f"unverified signed view {view_name}: ungrounded CTE {cte_name!r}")
+            return walk(children[1], guard_ctes, verified_ctes | {tid})
 
         if name == "DUMMY_SCAN":
             raise Refused(f"unverified signed view {view_name}: literal DUMMY_SCAN outside _guard")
 
-        if name == "CTE_SCAN":
-            tid = str(extra.get("CTE Index"))
-            require(
-                tid in active_guards,
-                f"unverified signed view {view_name}: unexpected CTE_SCAN",
-            )
-            guard_counts[tid] += 1
-            return False  # `_guard` is NEVER an independent row source!
-
         if not children:
+            if name == "CTE_SCAN":
+                tid = str(extra.get("CTE Index"))
+                if tid in guard_ctes:
+                    guard_scans += 1
+                    return False  # `_guard` is NEVER an independent row source!
+                if tid in verified_ctes:
+                    return True
+                raise Refused(f"unverified signed view {view_name}: unexpected CTE_SCAN")
             require(
                 name in {"SEQ_SCAN", "INDEX_SCAN"}
                 and "Function" not in extra
@@ -1022,51 +1127,50 @@ def verify_signed_view_explain_plan(
             "Function" not in extra,
             f"unverified signed view {view_name}: disallowed table function",
         )
-        child_grounded = [walk(child, active_guards) for child in children]
 
         if name in {"UNION", "UNION_ALL", "EXCEPT", "INTERSECT"}:
-            require(
-                bool(child_grounded) and all(child_grounded),
-                f"unverified signed view {view_name}: set-op branch without signed table scan",
-            )
+            require(len(children) >= 2, f"unverified signed view {view_name}: malformed {name}")
+            results = [walk(child, guard_ctes, verified_ctes) for child in children]
+            require(all(results), f"unverified signed view {view_name}: set-op branch without signed table scan")
             return True
 
         if name == "CROSS_PRODUCT":
-            return any(child_grounded)
+            require(len(children) == 2, f"unverified signed view {view_name}: malformed CROSS_PRODUCT")
+            left = walk(children[0], guard_ctes, verified_ctes)
+            right = walk(children[1], guard_ctes, verified_ctes)
+            return left or right
 
-        if isinstance(name, str) and "JOIN" in name:
+        if isinstance(name, str) and ("JOIN" in name or "Join Type" in extra):
+            require(len(children) == 2, f"unverified signed view {view_name}: malformed join")
+            left = walk(children[0], guard_ctes, verified_ctes)
+            right = walk(children[1], guard_ctes, verified_ctes)
+            if name == "POSITIONAL_JOIN":
+                require(left and right, f"unverified signed view {view_name}: ungrounded side of POSITIONAL_JOIN")
+                return True
             join_type = str(extra.get("Join Type", "")).upper()
-            require(len(child_grounded) == 2, f"unverified signed view {view_name}: malformed join")
-            if "FULL" in join_type or join_type == "OUTER":
-                require(
-                    child_grounded[0] and child_grounded[1],
-                    f"unverified signed view {view_name}: FULL JOIN with non-table side",
-                )
+            if join_type == "INNER":
+                return left or right
+            if join_type in {"LEFT", "SEMI", "ANTI", "MARK", "SINGLE"}:
+                require(left, f"unverified signed view {view_name}: ungrounded left side of {join_type} JOIN")
                 return True
-            if "LEFT" in join_type:
-                require(
-                    child_grounded[0],
-                    f"unverified signed view {view_name}: LEFT JOIN preserved side is not a signed table",
-                )
+            if join_type in {"RIGHT", "RIGHT_SEMI", "RIGHT_ANTI"}:
+                require(right, f"unverified signed view {view_name}: ungrounded right side of {join_type} JOIN")
                 return True
-            if "RIGHT" in join_type:
-                require(
-                    child_grounded[1],
-                    f"unverified signed view {view_name}: RIGHT JOIN preserved side is not a signed table",
-                )
+            if join_type in {"FULL", "OUTER"}:
+                require(left and right, f"unverified signed view {view_name}: FULL JOIN with non-table side")
                 return True
-            if join_type in {"SEMI", "ANTI", "MARK"}:
-                return child_grounded[0]
-            return any(child_grounded)
+            raise Refused(f"unverified signed view {view_name}: unsupported join type {join_type!r}")
 
-        return any(child_grounded)
+        if len(children) == 1:
+            return walk(children[0], guard_ctes, verified_ctes)
+        results = [walk(child, guard_ctes, verified_ctes) for child in children]
+        require(all(results), f"unverified signed view {view_name}: ungrounded branch in {name!r}")
+        return True
 
-    all_grounded = all(walk(root_node, set()) for root_node in plan)
+    all_grounded = all(walk(root_node, frozenset(), frozenset()) for root_node in plan)
     require(all_grounded, f"signed view {view_name} output is not grounded in signed base tables")
-    require(bool(guard_counts), f"signed view {view_name} missing _guard CTE in plan")
-    for tid, count in guard_counts.items():
-        require(count == 1, f"signed view {view_name} must evaluate _guard CTE {tid} exactly once")
     require(table_scans >= 1, f"signed view {view_name} scans no signed base table")
+    require(guard_scans >= 1, f"signed view {view_name} missing _guard CTE in plan")
 
 
 def _verify_signed_view_plan(
@@ -1255,7 +1359,3 @@ def verify_report_items(
         "legacy report items forbidden",
     )
     return doc
-
-
-def reserved_root_path(name: str) -> bool:
-    return alias(name) in RESERVED_ROOT_NAMES or alias(name).startswith(".genome-")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -1156,3 +1157,653 @@ def test_s21_summary_rejects_corrupt_cursor_and_ignores_same_gen_control_bump(
     (store.state_dir(client.destination) / summary.INTERACTIVE_CURSOR).write_bytes(b"{}")
     with pytest.raises(Refused, match="corrupt interactive summary cursor"):
         summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)
+
+
+# ---------------------------------------------------------------------------
+# Audit BLOCK positive controls: B2, B3, B4, B5, B6, B9, B11, B12, B13, B14, B15
+# ---------------------------------------------------------------------------
+
+def test_b2_key_revocation_recovery_uses_external_floor_and_fails_closed_without_it(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """B2: dropping revoked key lets backup-signed Gen 2 activate iff external floor exists."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _run_sync(client)
+
+    backup_only = {TEST_BACKUP_KEY_ID: TEST_PUBKEYS[TEST_BACKUP_KEY_ID]}
+    # verify_local remains strict against local CURRENT.json signed by dropped active key
+    with pytest.raises(Refused, match="unknown signing key_id"):
+        store.verify_local(client.destination, pubkeys=backup_only)
+
+    # Publish Gen 2 signed by backup key and sync with backup-only keys -> succeeds via external floor!
+    publish_generation(
+        remote_root,
+        donor=client.donor,
+        generation=2,
+        control_seq=2,
+        key_id=TEST_BACKUP_KEY_ID,
+        seed=TEST_BACKUP_SEED,
+    )
+    _run_sync(
+        client,
+        "--only",
+        "results",
+        env_extra={"GENOME_SYNC_OPERATOR_KEYS": json.dumps(backup_only, sort_keys=True)},
+    )
+    assert store.load_local_state(client.destination)["active_generation"] == 2
+    assert store.verify_local(client.destination, pubkeys=backup_only)["generation"] == 2
+
+    # If local CURRENT.json is untrusted AND external floor is missing -> MUST fail closed!
+    store.floor_path(client.donor).unlink()
+    active_only = {TEST_ACTIVE_KEY_ID: TEST_PUBKEYS[TEST_ACTIVE_KEY_ID]}
+    with pytest.raises(Refused, match="no external anti-rollback floor"):
+        store.load_local_current(
+            client.destination,
+            pubkeys=active_only,
+            expected_donor_id=client.donor,
+            allow_untrusted_prior=True,
+        )
+
+
+def test_b3_orphan_generation_reclaimed_and_mid_download_staging_deleted(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """B3: crash-orphan generations/g*-* dir is reclaimed; mid-download withdrawal deletes .staging-* immediately."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _run_sync(client)
+
+    # Plant an untracked crash-orphan generation directory inside generations/
+    orphan = client.destination / GENERATIONS_DIR / "g99-deadbeefcafe"
+    orphan.mkdir(parents=True)
+    (orphan / DB).write_bytes(b"ORPHAN-DB")
+    store._chmod_readonly_tree(orphan)
+    assert orphan.is_dir()
+
+    reclaimed = store.reclaim_generations(client.destination)
+    assert "g99-deadbeefcafe" in reclaimed
+    assert not orphan.exists()
+
+    # Mid-download withdrawal deletes .staging-* immediately (not left behind until next sync!)
+    state1 = store.load_local_state(client.destination)
+    publish_generation(remote_root, donor=client.donor, generation=2, control_seq=2)
+    wd_file = tmp_path / "b3-wd.json"
+    wd_file.write_bytes(
+        wire.sign_envelope(
+            {
+                "schema_version": wire.CURRENT_SCHEMA,
+                "donor_id": client.donor,
+                "control_seq": 3,
+                "active_generation": None,
+                "active_manifest_sha256": None,
+                "manifest_prefix": None,
+                "minimum_generation": 3,
+                "withdrawn_generations": [{
+                    "generation": 1,
+                    "manifest_sha256": state1["active_manifest_sha256"],
+                    "reason": "mid-flight recall",
+                    "withdrawn_at": "2026-12-29T14:00:00Z",
+                }],
+                "notices": [{"notice_id": "n-b3", "severity": "withdrawn", "text": "recalled"}],
+                "published_at": "2026-12-29T14:00:00Z",
+            },
+            domain=wire.CURRENT_DOMAIN,
+            key_id=TEST_BACKUP_KEY_ID,
+            private_key=TEST_BACKUP_SEED,
+        )
+    )
+    _run_sync(
+        client,
+        "--only",
+        "results",
+        env_extra={"FAKE_B2_SWAP_CURRENT_ON_DB_DOWNLOAD": str(wd_file)},
+        expect_ok=False,
+    )
+    assert not list((client.destination / GENERATIONS_DIR).glob(".staging-*"))
+
+
+def test_b4_offline_query_warning_start_here_wording_and_max_age_hours(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """B4: honest offline START_HERE wording, stderr warning + freshness.warning, and --max-age-hours gate."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+
+    guide = (client.destination / GUIDE).read_text(encoding="utf-8")
+    assert "offline — checks local withdrawals" in guide
+
+    # Normal offline query succeeds, emits stderr warning, and sets freshness.warning
+    res = _run_query_cli(client, "SELECT 1 AS ok")
+    assert res.returncode == 0, res.stderr
+    assert "offline query" in res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["freshness"]["offline"] is True
+    assert "offline" in payload["freshness"]["warning"]
+
+    # Fresh snapshot passes --max-age-hours 24
+    ok_fresh = _run_query_cli(client, "SELECT 1 AS ok", "--max-age-hours", "24")
+    assert ok_fresh.returncode == 0, ok_fresh.stderr
+
+    # Backdate state.json checked_at by 48h -> --max-age-hours 12 refuses with exit 3!
+    st = store.load_local_state(client.destination)
+    st["checked_at"] = "2020-01-01T00:00:00Z"
+    store.put(store.state_path(client.destination), encode(st))
+    stale = _run_query_cli(client, "SELECT 1 AS ok", "--max-age-hours", "12")
+    assert stale.returncode == 3 and "QUERY WITHHELD" in stale.stderr and "offline snapshot" in stale.stderr
+
+
+def test_b5_withdrawal_epoch_rollback_and_ledger_mismatch_refused_in_store(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """B5: activate_generation and verify_local enforce monotonic withdrawal_epoch & ledger digest."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = tmp_path / "b5_remote"
+    dest = tmp_path / "b5_dest"
+
+    pub1 = publish_generation(
+        remote_root,
+        donor="b5-donor",
+        generation=1,
+        control_seq=1,
+        withdrawal_epoch=7,
+        applied_ledger_sha256="c" * 64,
+        compress_db=False,
+    )
+    store.activate_generation(
+        dest,
+        pub1["raw_current"],
+        pub1["raw_manifest"],
+        remote_root / "b5-donor" / pub1["manifest_prefix"],
+        pubkeys=TEST_PUBKEYS,
+        expected_donor_id="b5-donor",
+    )
+    floor = store.load_floor("b5-donor")
+    assert floor["highest_withdrawal_epoch"] == 7
+    assert floor["highest_withdrawal_ledger_sha256"] == "c" * 64
+
+    # Gen 2 with rolled-back withdrawal_epoch=3 MUST be refused!
+    pub_rollback = publish_generation(
+        remote_root / "_rb",
+        donor="b5-donor",
+        generation=2,
+        control_seq=2,
+        withdrawal_epoch=3,
+        applied_ledger_sha256="d" * 64,
+        compress_db=False,
+    )
+    with pytest.raises(Refused, match="withdrawal_epoch rollback"):
+        store.activate_generation(
+            dest,
+            pub_rollback["raw_current"],
+            pub_rollback["raw_manifest"],
+            remote_root / "_rb" / "b5-donor" / pub_rollback["manifest_prefix"],
+            pubkeys=TEST_PUBKEYS,
+            expected_donor_id="b5-donor",
+        )
+
+    # Gen 2 with equal epoch=7 but different ledger digest MUST be refused!
+    pub_mismatch = publish_generation(
+        remote_root / "_mm",
+        donor="b5-donor",
+        generation=2,
+        control_seq=2,
+        withdrawal_epoch=7,
+        applied_ledger_sha256="e" * 64,
+        compress_db=False,
+    )
+    with pytest.raises(Refused, match="applied_ledger_sha256 mismatch"):
+        store.activate_generation(
+            dest,
+            pub_mismatch["raw_current"],
+            pub_mismatch["raw_manifest"],
+            remote_root / "_mm" / "b5-donor" / pub_mismatch["manifest_prefix"],
+            pubkeys=TEST_PUBKEYS,
+            expected_donor_id="b5-donor",
+        )
+
+    # Gen 2 advancing epoch=8 with new ledger succeeds!
+    pub_ok = publish_generation(
+        remote_root / "_ok",
+        donor="b5-donor",
+        generation=2,
+        control_seq=2,
+        withdrawal_epoch=8,
+        applied_ledger_sha256="f" * 64,
+        compress_db=False,
+    )
+    st2 = store.activate_generation(
+        dest,
+        pub_ok["raw_current"],
+        pub_ok["raw_manifest"],
+        remote_root / "_ok" / "b5-donor" / pub_ok["manifest_prefix"],
+        pubkeys=TEST_PUBKEYS,
+        expected_donor_id="b5-donor",
+    )
+    assert st2["active_generation"] == 2
+    assert store.load_floor("b5-donor")["highest_withdrawal_epoch"] == 8
+
+
+def test_b6_active_notices_rendered_and_withdrawn_notice_severity_enforced(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """B6: ACTIVE renders info/warning notices in START_HERE.md; severity=='withdrawn' forces WITHDRAWN."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+    state1 = store.load_local_state(client.destination)
+
+    # Info/warning notice while ACTIVE is rendered in START_HERE.md within 2048 B
+    warn_cur = wire.sign_envelope(
+        {
+            "schema_version": wire.CURRENT_SCHEMA,
+            "donor_id": client.donor,
+            "control_seq": 2,
+            "active_generation": 1,
+            "active_manifest_sha256": state1["active_manifest_sha256"],
+            "manifest_prefix": state1["active_prefix"],
+            "minimum_generation": 1,
+            "withdrawn_generations": [],
+            "notices": [{"notice_id": "n-warn", "severity": "warning", "text": "Review PGx addendum"}],
+            "published_at": "2026-12-29T13:10:00Z",
+        },
+        domain=wire.CURRENT_DOMAIN,
+        key_id=TEST_ACTIVE_KEY_ID,
+        private_key=TEST_ACTIVE_SEED,
+    )
+    st_warn = store.accept_control(client.destination, warn_cur, pubkeys=TEST_PUBKEYS)
+    assert st_warn["status"] == "ACTIVE"
+    guide_bytes = (client.destination / GUIDE).read_bytes()
+    assert len(guide_bytes) <= store.START_HERE_MAX_BYTES
+    assert b"Review PGx addendum" in guide_bytes
+
+    # severity == 'withdrawn' notice while active_generation is still 1 forces WITHDRAWN and unlinks report!
+    wd_notice_cur = wire.sign_envelope(
+        {
+            "schema_version": wire.CURRENT_SCHEMA,
+            "donor_id": client.donor,
+            "control_seq": 3,
+            "active_generation": 1,
+            "active_manifest_sha256": state1["active_manifest_sha256"],
+            "manifest_prefix": state1["active_prefix"],
+            "minimum_generation": 1,
+            "withdrawn_generations": [],
+            "notices": [{"notice_id": "n-wd", "severity": "withdrawn", "text": "Hold pending review"}],
+            "published_at": "2026-12-29T13:15:00Z",
+        },
+        domain=wire.CURRENT_DOMAIN,
+        key_id=TEST_ACTIVE_KEY_ID,
+        private_key=TEST_ACTIVE_SEED,
+    )
+    st_wd = store.accept_control(client.destination, wd_notice_cur, pubkeys=TEST_PUBKEYS)
+    assert st_wd["status"] == "WITHDRAWN"
+    assert not (client.destination / REPORT).exists()
+
+    # activate_generation also refuses activating when a withdrawn notice is present!
+    pub2 = publish_generation(
+        tmp_path / "b6_remote",
+        donor="b6-donor",
+        generation=1,
+        control_seq=1,
+        notices=[{"notice_id": "n-wd2", "severity": "withdrawn", "text": "withdrawn notice"}],
+        compress_db=False,
+    )
+    with pytest.raises(Refused, match="withdrawn notice"):
+        store.activate_generation(
+            tmp_path / "b6_dest",
+            pub2["raw_current"],
+            pub2["raw_manifest"],
+            tmp_path / "b6_remote" / "b6-donor" / pub2["manifest_prefix"],
+            pubkeys=TEST_PUBKEYS,
+            expected_donor_id="b6-donor",
+        )
+
+
+def test_b9_replacement_after_withdrawn_gen_with_earlier_changes_base_succeeds(
+    fake_genome_sync: FakeGenomeSync, monkeypatch, capsys
+) -> None:
+    """B9: Gen 1 -> Gen 2 -> Gen 2 withdrawn -> Gen 3 comparing Gen 1 -> Gen 3 activates & summarizes cleanly."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+
+    # Activate Gen 1, then Gen 2
+    _run_sync(client, "--only", "results")
+    st1 = store.load_local_state(client.destination)
+    publish_generation(remote_root, donor=client.donor, generation=2, control_seq=2)
+    _run_sync(client, "--only", "results")
+    st2 = store.load_local_state(client.destination)
+    summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)
+    capsys.readouterr()
+
+    # Withdraw Gen 2
+    wd_entries = [{
+        "generation": 2,
+        "manifest_sha256": st2["active_manifest_sha256"],
+        "reason": "gen2 recalled",
+        "withdrawn_at": "2026-12-29T13:30:00Z",
+    }]
+    publish_withdrawal(
+        remote_root,
+        donor=client.donor,
+        control_seq=3,
+        minimum_generation=3,
+        withdrawn_generations=wd_entries,
+    )
+    _run_sync(client, "--only", "results")
+    assert store.load_local_state(client.destination)["status"] == "WITHDRAWN"
+
+    # Publish replacement Gen 3 whose changes.json diffs Gen 1 -> Gen 3 (skipping withdrawn Gen 2!)
+    probe3 = publish_generation(remote_root / "_probe3", donor=client.donor, generation=3, control_seq=4)
+    prebuilt3 = (
+        probe3["db_raw"],
+        probe3["manifest"]["manifest_signed_tables"],
+        probe3["manifest"]["manifest_signed_views"],
+    )
+    changes_1_to_3 = build_changes_doc(
+        donor_id=client.donor,
+        prev_gen=1,
+        prev_plan_sha=st1["active_plan_sha256"],
+        prev_db_sha=st1["active_db_sha256"],
+        curr_gen=3,
+        curr_plan_sha=probe3["plan_sha256"],
+        curr_db_sha=probe3["db_sha256"],
+    )
+    publish_generation(
+        remote_root,
+        donor=client.donor,
+        generation=3,
+        control_seq=4,
+        minimum_generation=3,
+        withdrawn_generations=wd_entries,
+        prebuilt_db=prebuilt3,
+        changes_bytes=changes_1_to_3,
+        changes_md=b"# Changes Gen 1 -> Gen 3\n",
+    )
+    _run_sync(client, "--only", "results")
+    st3 = store.load_local_state(client.destination)
+    assert st3["status"] == "ACTIVE" and st3["active_generation"] == 3
+
+    # Interactive summary notes incomplete comparison for Gen 2 -> Gen 3 without crashing!
+    summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)
+    out = capsys.readouterr().out
+    assert "Report:" in out and "No complete comparison" in out
+
+
+def test_b11_tampered_state_json_owned_generations_traversal_rejected(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """B11: tampered state.json with external/traversal owned_generations is refused and external dir untouched."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+
+    victim = tmp_path / "do_not_delete"
+    victim.mkdir()
+    (victim / "precious.txt").write_text("keep", encoding="utf-8")
+
+    for bad_prefix in (str(victim), f"../../{victim.name}", "../escape"):
+        st = store.load_local_state(client.destination)
+        bad_state = dict(st, owned_generations=[st["active_prefix"], bad_prefix])
+        store.put(store.state_path(client.destination), encode(bad_state))
+        with pytest.raises(Refused, match="invalid generation prefix"):
+            store.load_local_state(client.destination)
+        with pytest.raises(Refused, match="invalid generation prefix"):
+            store.reclaim_generations(client.destination)
+        assert (victim / "precious.txt").read_text(encoding="utf-8") == "keep"
+        # Restore valid state for next iteration
+        store.put(store.state_path(client.destination), encode(st))
+
+
+def test_b12_explain_analyze_copy_to_file_blocked(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """B12: EXPLAIN ANALYZE COPY (...) TO '<allowed>/pwned.txt' is refused with zero files written."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    out_file = allowed_dir / "pwned.txt"
+    with pytest.raises(query.SQLQueryError, match="read-only SELECT"):
+        query.run_query(
+            client.destination,
+            f"EXPLAIN ANALYZE COPY (SELECT 1) TO '{out_file}'",
+            pubkeys=TEST_PUBKEYS,
+            allowed_directories=[allowed_dir],
+        )
+    assert not out_file.exists()
+
+
+def test_b13_concurrent_sync_blocked_without_sweeping_active_staging(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """B13: a second sync on the same destination fails immediately and leaves in-flight temp/staging untouched."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+
+    # Plant in-flight temp and staging directories simulating an active sync holding sync.lock
+    inflight_tmp = client.destination / ".genome-download-tmp.active99"
+    inflight_tmp.mkdir(mode=0o700)
+    (inflight_tmp / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
+    inflight_stage = client.destination / GENERATIONS_DIR / ".staging-g2-abcdef012345"
+    inflight_stage.mkdir(parents=True)
+    (inflight_stage / "partial").write_bytes(b"in-flight")
+
+    with store.sync_lock(client.destination):
+        res = _run_sync(client, expect_ok=False)
+        assert "already running" in (res.stdout + res.stderr)
+        assert inflight_tmp.is_dir() and inflight_stage.is_dir()
+
+
+def test_b14_new_lab_atomic_rollback_and_precommit_enospc_preserves_retired_lab(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """B14: new lab rolled back on publish failure/SIGKILL; retired lab untouched if state.json write fails."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _run_sync(client)
+
+    # 1. New lab installed via transaction.replacing() is deleted on rollback when state.json is unchanged
+    work = tmp_path / "work_new"
+    work.mkdir()
+    temp_dir = client.destination / ".genome-download-tmp.newlab01"
+    temp_dir.mkdir(mode=0o700)
+    (temp_dir / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
+    staged_new = temp_dir / "new.bam"
+    staged_new.write_bytes(b"NEW-LAB-PAYLOAD")
+    (work / "replacements.tsv").write_text(f"labs/lr_new/reads.bam\t{staged_new}\n", encoding="utf-8")
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        transaction.replacing(client.destination, work),
+    ):
+        assert (client.destination / "labs/lr_new/reads.bam").read_bytes() == b"NEW-LAB-PAYLOAD"
+        raise RuntimeError("boom")
+    assert not (client.destination / "labs/lr_new/reads.bam").exists()
+
+    # 2. SIGKILL recovery removes newly created lab recorded with created=True
+    (client.destination / "labs/lr_kill").mkdir(parents=True)
+    (client.destination / "labs/lr_kill/reads.bam").write_bytes(b"KILL-LAB")
+    kill_tmp = client.destination / ".genome-download-tmp.killlab1"
+    kill_tmp.mkdir(mode=0o700)
+    (kill_tmp / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
+    (kill_tmp / transaction.ROLLBACK_MARKER).write_bytes(
+        encode({
+            "schema": transaction.ROLLBACK_SCHEMA,
+            "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
+            "entries": [{"rel": "labs/lr_kill/reads.bam", "created": True}],
+        })
+    )
+    assert transaction.sweep_temp_dirs(client.destination) is True
+    assert not (client.destination / "labs/lr_kill/reads.bam").exists()
+
+    # 3. Simulated ENOSPC on state.json commit leaves retired lab file untouched in labs/!
+    pub2 = publish_generation(
+        remote_root / "_b14_drop",
+        donor=client.donor,
+        generation=2,
+        control_seq=2,
+        labs={},
+        compress_db=False,
+    )
+    src_stage = remote_root / "_b14_drop" / client.donor / pub2["manifest_prefix"]
+    stage_try1 = tmp_path / "b14_stage1"
+    stage_try2 = tmp_path / "b14_stage2"
+    shutil.copytree(src_stage, stage_try1)
+    shutil.copytree(src_stage, stage_try2)
+    orig_put = store.put
+
+    def fail_state_put(path: Path, data: bytes, *args, **kwargs):
+        if path == store.state_path(client.destination):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_put(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(store, "put", fail_state_put)
+    with pytest.raises(OSError, match="No space left"):
+        store.activate_generation(
+            client.destination,
+            pub2["raw_current"],
+            pub2["raw_manifest"],
+            stage_try1,
+            pubkeys=TEST_PUBKEYS,
+            expected_donor_id=client.donor,
+            labs_synced=True,
+            prune_labs=True,
+        )
+    # Retired lab MUST still be intact because state.json never committed!
+    assert (client.destination / "labs/sr_1/reads.cram").read_bytes() == client.payloads["labs/sr_1/reads.cram"]
+
+    # After space is restored, activate_generation commits state and runs post-commit lab cleanup!
+    monkeypatch.setattr(store, "put", orig_put)
+    store.activate_generation(
+        client.destination,
+        pub2["raw_current"],
+        pub2["raw_manifest"],
+        stage_try2,
+        pubkeys=TEST_PUBKEYS,
+        expected_donor_id=client.donor,
+        labs_synced=True,
+        prune_labs=True,
+    )
+    assert not (client.destination / "labs/sr_1/reads.cram").exists()
+    assert store.load_local_state(client.destination).get("pending_lab_cleanup") is None
+
+
+def test_b15_damaged_active_generation_repaired_atomically_on_resync(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """B15: corrupting active 0o555 generations/<prefix>/genome.duckdb is detected and atomically repaired on resync."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+
+    st = store.load_local_state(client.destination)
+    gen_dir = store.generation_dir(client.destination, st["active_prefix"])
+    db_file = gen_dir / DB
+    os.chmod(gen_dir, 0o700)
+    os.chmod(db_file, 0o600)
+    db_file.write_bytes(b"CORRUPTED-DUCKDB")
+    os.chmod(db_file, 0o444)
+    os.chmod(gen_dir, 0o555)
+
+    # Confirm damaged generation fails verify_local
+    with pytest.raises(Refused):
+        store.verify_local(client.destination, pubkeys=TEST_PUBKEYS)
+
+    # Re-running genome-sync detects damage, re-downloads, atomically swaps .damaged-*, and restores clean state!
+    _run_sync(client, "--only", "results")
+    info = store.verify_local(client.destination, pubkeys=TEST_PUBKEYS)
+    assert info["generation"] == 1
+    assert not list((client.destination / GENERATIONS_DIR).glob(".damaged-*"))
+    res = _run_query_cli(client, "SELECT claim_id FROM clinical_findings")
+    assert res.returncode == 0 and json.loads(res.stdout)["rows"] == [{"claim_id": "acmg/sf/BRCA1"}]
+
+
+def test_r2_resumable_staged_labs_reclaim_order_and_e2e_withdrawn_notice(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """R2 controls: interrupted multi-lab sync resumes without redownloading; reclaim deletes withdrawn DB before lab cleanup; E2E withdrawn notice sync."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+
+    # 1. R2 BLOCK 1: Interrupt first sync on the 2nd lab file (.crai) -> 1st lab (.cram) is staged durably,
+    # NOT exposed in live labs/, and NEVER re-downloaded on resume!
+    log1 = tmp_path / "dl1.log"
+    _run_sync(
+        client,
+        "--jobs",
+        "1",
+        env_extra={
+            "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "reads.cram.crai",
+            "FAKE_B2_DOWNLOAD_LOG": str(log1),
+        },
+        expect_ok=False,
+    )
+    assert not (client.destination / "labs/sr_1/reads.cram").exists()
+    assert list((client.destination / ".genome-sync/staged-labs").iterdir())
+
+    log2 = tmp_path / "dl2.log"
+    _run_sync(client, "--jobs", "1", env_extra={"FAKE_B2_DOWNLOAD_LOG": str(log2)})
+    assert (client.destination / "labs/sr_1/reads.cram").read_bytes() == client.payloads["labs/sr_1/reads.cram"]
+    assert (client.destination / "labs/sr_1/reads.cram.crai").read_bytes() == client.payloads["labs/sr_1/reads.cram.crai"]
+    assert not (client.destination / ".genome-sync/staged-labs").exists()
+    # reads.cram was reused from .genome-sync/staged-labs/ with ZERO B2 re-download!
+    downloaded_on_resume = log2.read_text(encoding="utf-8")
+    assert "reads.cram.crai" in downloaded_on_resume
+    assert not any(line.endswith("reads.cram") for line in downloaded_on_resume.splitlines())
+
+    # 2. R2 BLOCK 3: Failing lab cleanup NEVER prevents reclaim_generations from deleting a withdrawn generation!
+    state1 = store.load_local_state(client.destination)
+    gen1_dir = store.generation_dir(client.destination, state1["active_prefix"])
+    assert gen1_dir.is_dir()
+
+    # E2E sync of severity=='withdrawn' notice while active_generation is still 1 transitions cleanly to WITHDRAWN!
+    wd_notice = wire.sign_envelope(
+        {
+            "schema_version": wire.CURRENT_SCHEMA,
+            "donor_id": client.donor,
+            "control_seq": 2,
+            "active_generation": 1,
+            "active_manifest_sha256": state1["active_manifest_sha256"],
+            "manifest_prefix": state1["active_prefix"],
+            "minimum_generation": 1,
+            "withdrawn_generations": [],
+            "notices": [{"notice_id": "n-e2e-wd", "severity": "withdrawn", "text": "Withdrawn notice E2E"}],
+            "published_at": "2026-12-29T14:30:00Z",
+        },
+        domain=wire.CURRENT_DOMAIN,
+        key_id=TEST_ACTIVE_KEY_ID,
+        private_key=TEST_ACTIVE_SEED,
+    )
+    (remote_root / client.donor / "CURRENT.json").write_bytes(wd_notice)
+
+    # Plant a pending lab cleanup that raises OSError during _apply_pending_lab_cleanup, and prove
+    # reclaim_generations STILL deletes the withdrawn generation directory first!
+    st_with_pending = dict(
+        state1,
+        pending_lab_cleanup={"retire": {"labs/sr_1/reads.cram": state1["owned_labs"]["labs/sr_1/reads.cram"]}, "prune": False},
+    )
+    store.put(store.state_path(client.destination), encode(st_with_pending, wire=True))
+    orig_apply = store._apply_pending_lab_cleanup
+    monkeypatch.setattr(store, "_apply_pending_lab_cleanup", lambda _r: (_ for _ in ()).throw(OSError("simulated ENOSPC")))
+    with pytest.raises(OSError, match="simulated ENOSPC"):
+        store.accept_control(client.destination, wd_notice, pubkeys=TEST_PUBKEYS)
+    # Withdrawn generation DB MUST ALREADY BE DELETED even though lab cleanup threw!
+    assert not gen1_dir.exists()
+    assert not (client.destination / REPORT).exists()
+    monkeypatch.setattr(store, "_apply_pending_lab_cleanup", orig_apply)
+
+    # Clean E2E sync on severity='withdrawn' notice exits cleanly with WITHDRAWN status (does not attempt activation!)
+    sync_wd = _run_sync(client, "--only", "results")
+    assert sync_wd.returncode == 0
+    assert store.load_local_state(client.destination)["status"] == "WITHDRAWN"
+    assert not (client.destination / REPORT).exists()

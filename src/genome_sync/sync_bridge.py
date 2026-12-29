@@ -14,6 +14,7 @@ from . import store, transaction, wire
 from .storage import (
     CURRENT_FILE,
     GENERATIONS_DIR,
+    STATE_DIR,
     Refused,
     SnapshotStaleWithdrawn,
     encode,
@@ -127,6 +128,20 @@ def _emit_local_index(root: Path, index_path: Path, managed_path: Path) -> None:
             p = root / rel
             if exists(p) and not rec.get("damaged"):
                 lines.append(f"{rec['bytes']}\tunverified\t{rec['observed_sha256']}\t{rel}\n")
+    # Index durable verified staged lab files for zero-redownload resume across interruptions.
+    staged_labs = root / STATE_DIR / "staged-labs"
+    if staged_labs.is_dir() and not staged_labs.is_symlink():
+        for entry in sorted(staged_labs.iterdir()):
+            name = entry.name
+            digest_part = name.split(".", 1)[0]
+            if len(digest_part) != 64 or any(c not in "0123456789abcdef" for c in digest_part):
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                lines.append(f"{st.st_size}\tunverified\t{digest_part}\t{STATE_DIR}/staged-labs/{name}\n")
     index_path.write_text("".join(lines), encoding="utf-8")
     managed_path.write_text("".join(managed), encoding="utf-8")
 
@@ -168,7 +183,9 @@ def plan(args: list[str]) -> None:
     _, current, _ = wire.verify_current(raw_current, expected_donor_id=donor)
 
     # Validate transition against local CURRENT.json and external anti-rollback floor.
-    prior_raw, prior_current = store.load_local_current(root, expected_donor_id=donor)
+    prior_raw, prior_current = store.load_local_current(
+        root, expected_donor_id=donor, allow_untrusted_prior=True
+    )
     floor = store.load_floor(donor)
     wire.check_current_transition(
         current,
@@ -186,7 +203,8 @@ def plan(args: list[str]) -> None:
     (control_dir / "CURRENT.json").write_bytes(raw_current)
     _emit_local_index(root, control_dir / "local-content-index.tsv", control_dir / "managed.txt")
 
-    if current["active_generation"] is None:
+    has_withdrawn_notice = any(n["severity"] == "withdrawn" for n in current["notices"])
+    if current["active_generation"] is None or has_withdrawn_notice:
         prior_state = store.load_local_state(root)
         status, _ = store._effective_status(current, prior_state)
         (control_dir / "inactive").write_text(status, encoding="utf-8")
@@ -210,6 +228,7 @@ def plan(args: list[str]) -> None:
         expected_generation=active_gen,
         expected_manifest_sha256=active_sha,
     )
+    wire.check_manifest_withdrawal_floor(manifest, floor)
     (control_dir / "manifest.json").write_bytes(raw_manifest)
 
     state = store.load_local_state(root)
@@ -218,7 +237,7 @@ def plan(args: list[str]) -> None:
         and state.get("status") == "ACTIVE"
         and state.get("active_generation") == active_gen
         and state.get("active_manifest_sha256") == active_sha
-        and (root / GENERATIONS_DIR / prefix / "manifest.json").is_file()
+        and store.is_generation_intact(root, prefix, manifest, active_sha)
     )
     stage_rel_prefix = f"{GENERATIONS_DIR}/{prefix}" if already_active else f"{GENERATIONS_DIR}/.staging-{prefix}"
     meta = {
@@ -324,8 +343,14 @@ def activate(args: list[str]) -> None:
         label="CURRENT.json (recheck)",
     )
     if raw_current_recheck != raw_current_initial:
-        # Accept the newer control (e.g. mid-download withdrawal) before refusing activation!
+        # Accept the newer control (e.g. mid-download withdrawal) FIRST so a cleanup error never blocks it!
         store.accept_control(root, raw_current_recheck, expected_donor_id=donor)
+        # Best-effort immediate removal of staged generation directory so withdrawn data does not linger.
+        staged_rel = meta.get("stage_rel_prefix", "")
+        if isinstance(staged_rel, str) and staged_rel.startswith(f"{GENERATIONS_DIR}/.staging-"):
+            staged_path = root / staged_rel
+            if staged_path.is_dir() and not staged_path.is_symlink():
+                store._remove_readonly_tree(staged_path)
         raise Refused("remote CURRENT.json changed during download; run genome-sync again")
 
     with transaction.replacing(root, control_dir, retain_replaced=not prune_labs) as extra_retained:
@@ -350,7 +375,7 @@ def activate(args: list[str]) -> None:
             )
             with store.control_lock(root):
                 prior_state = store.load_local_state(root)
-                owned_labs, retained_labs = store._sync_lab_records(
+                owned_labs, retained_labs, pending_cleanup = store._plan_lab_records(
                     root,
                     manifest,
                     prior_state,
@@ -361,7 +386,13 @@ def activate(args: list[str]) -> None:
                 if prior_state is not None:
                     prior_state["owned_labs"] = owned_labs
                     prior_state["retained_labs"] = retained_labs
+                    prior_state["pending_lab_cleanup"] = pending_cleanup
                     put(store.state_path(root), encode(prior_state, wire=True), mode=0o600)
+            store._apply_pending_lab_cleanup(root)
+    # Clean up any leftover staged-labs directory after clean activation.
+    staged_labs = root / STATE_DIR / "staged-labs"
+    if staged_labs.is_dir() and not staged_labs.is_symlink():
+        store._remove_readonly_tree(staged_labs)
 
 
 def donor_of(root: Path) -> str:
@@ -369,6 +400,16 @@ def donor_of(root: Path) -> str:
     if state is not None and isinstance(state.get("donor_id"), str):
         return state["donor_id"]
     return ""
+
+
+def hold_sync_lock(root: Path) -> None:
+    """Acquire non-blocking exclusive sync.lock, signal LOCKED on stdout, and hold until stdin closes."""
+    try:
+        with store.sync_lock(root.resolve(), nonblocking=True):
+            print("LOCKED", flush=True)
+            sys.stdin.read()
+    except BlockingIOError:
+        raise Refused("another genome-sync is already running on this folder") from None
 
 
 def main() -> None:
@@ -385,6 +426,8 @@ def main() -> None:
             transaction.reuse_files(Path(rest[0]).resolve(), Path(rest[1]).resolve())
         elif op == "donor":
             print(donor_of(Path(rest[0])))
+        elif op == "lock":
+            hold_sync_lock(Path(rest[0]))
         else:
             raise Refused(f"unsupported sync_bridge operation: {op}")
 

@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
 import subprocess
 import sys
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import pytest
 from conftest import (
     GUARD_CTE,
     TEST_ACTIVE_KEY_ID,
+    TEST_PUBKEYS,
     build_changes_doc,
     build_valid_duckdb,
     publish_generation,
@@ -634,3 +636,109 @@ def test_storage_module_has_zero_heavy_imports() -> None:
         "assert 'duckdb' not in sys.modules and 'cryptography' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit BLOCK positive controls: B1, B5, B7, B8, B10
+# ---------------------------------------------------------------------------
+
+def test_b1_no_weak_builtin_keys_and_trivial_pubkey_rejected(tmp_path: Path, monkeypatch) -> None:
+    """B1: PINNED_OPERATOR_KEYS ships empty (fails closed); trivial zero/one seeds rejected."""
+    assert wire.PINNED_OPERATOR_KEYS == {}
+    monkeypatch.delenv(wire.OPERATOR_KEYS_ENV, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-cfg"))
+    with pytest.raises(Refused, match="no pinned operator keys configured"):
+        wire.resolve_pubkeys()
+
+    # Exact public keys derived from 0x00*32 and 0x00*31+0x01 (old placeholder keys) MUST fail.
+    for weak_hex in (
+        "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
+        "4cb5abf6ad79fbf5abbccafcc269d85cd2651ed4b885b5869f241aedf0a5ba29",
+    ):
+        with pytest.raises(Refused, match="weak trivial Ed25519"):
+            wire.validate_ed25519_pubkey(weak_hex)
+
+    # Private 0o600 operator-keys.json in XDG_CONFIG_HOME resolves cleanly; 0o644 is refused!
+    cfg_dir = tmp_path / "cfg" / "genome-sync"
+    cfg_dir.mkdir(parents=True)
+    key_file = cfg_dir / wire.OPERATOR_KEYS_FILE
+    key_file.write_bytes(encode(TEST_PUBKEYS, wire=True))
+    os.chmod(key_file, 0o644)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    with pytest.raises(Refused, match="chmod 600"):
+        wire.resolve_pubkeys()
+    os.chmod(key_file, 0o600)
+    assert wire.resolve_pubkeys() == TEST_PUBKEYS
+
+    # R2 BLOCK 2: release wheel PINNED_OPERATOR_KEYS overrides stale enrolled operator-keys.json!
+    newer_pins = {"op-ed25519-2027-new": TEST_PUBKEYS[TEST_ACTIVE_KEY_ID]}
+    monkeypatch.setattr(wire, "PINNED_OPERATOR_KEYS", newer_pins)
+    assert wire.resolve_pubkeys() == newer_pins
+
+
+def test_b5_manifest_withdrawal_epoch_and_ledger_floor() -> None:
+    """B5: withdrawal_epoch is monotonic and equal epoch must match applied_ledger_sha256."""
+    floor = {
+        "highest_withdrawal_epoch": 5,
+        "highest_withdrawal_ledger_sha256": "a" * 64,
+    }
+    wire.check_manifest_withdrawal_floor({"withdrawal_epoch": 5, "applied_ledger_sha256": "a" * 64}, floor)
+    wire.check_manifest_withdrawal_floor({"withdrawal_epoch": 6, "applied_ledger_sha256": "b" * 64}, floor)
+    with pytest.raises(Refused, match="withdrawal_epoch rollback"):
+        wire.check_manifest_withdrawal_floor({"withdrawal_epoch": 4, "applied_ledger_sha256": "b" * 64}, floor)
+    with pytest.raises(Refused, match="applied_ledger_sha256 mismatch"):
+        wire.check_manifest_withdrawal_floor({"withdrawal_epoch": 5, "applied_ledger_sha256": "b" * 64}, floor)
+
+
+def test_b7_explain_plan_helper_cte_union_all_and_positional_single_joins(tmp_path: Path) -> None:
+    """B7: helper CTE + UNION ALL dual _guard accepted; ungrounded POSITIONAL/SINGLE joins rejected."""
+    db_src = tmp_path / "b7.duckdb"
+    build_valid_duckdb(db_src)
+    with duckdb.connect(
+        str(db_src),
+        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
+    ) as db:
+        cat = db.execute("SELECT current_database()").fetchone()[0]
+        # Helper materialized CTE grounded on signed table + CROSS JOIN _guard -> ACCEPTED
+        db.execute(
+            f"CREATE VIEW good_helper_cte AS {GUARD_CTE.rstrip()}, "
+            "_filtered AS MATERIALIZED (SELECT claim_id, status FROM main._internal_claims WHERE status = 'value') "
+            "SELECT f.claim_id, f.status FROM _filtered AS f CROSS JOIN _guard"
+        )
+        wire._verify_signed_view_plan(db, cat, "main", "good_helper_cte", wire.REQUIRED_SIGNED_TABLES)
+
+        # UNION ALL scanning _guard twice (once per branch) -> ACCEPTED
+        db.execute(
+            f"CREATE VIEW good_union_all AS {GUARD_CTE}"
+            "SELECT c.claim_id FROM main._internal_claims AS c CROSS JOIN _guard "
+            "UNION ALL "
+            "SELECT w.claim_id FROM main._internal_withdrawals AS w CROSS JOIN _guard"
+        )
+        wire._verify_signed_view_plan(db, cat, "main", "good_union_all", wire.REQUIRED_SIGNED_TABLES)
+
+        # POSITIONAL JOIN with ungrounded side (donor_notes or _guard) -> REJECTED
+        db.execute(
+            f"CREATE VIEW bad_positional AS {GUARD_CTE}"
+            "SELECT c.claim_id FROM main._internal_claims AS c POSITIONAL JOIN _guard"
+        )
+        with pytest.raises(Refused, match="POSITIONAL_JOIN"):
+            wire._verify_signed_view_plan(db, cat, "main", "bad_positional", wire.REQUIRED_SIGNED_TABLES)
+
+        # Correlated scalar subquery (SINGLE join) with ungrounded outer _guard -> REJECTED
+        db.execute(
+            f"CREATE VIEW bad_single AS {GUARD_CTE}"
+            "SELECT (SELECT max(c.claim_id) FROM main._internal_claims AS c "
+            "WHERE length(c.claim_id) = _guard._ok) AS cid FROM _guard"
+        )
+        with pytest.raises(Refused, match="SINGLE|LEFT"):
+            wire._verify_signed_view_plan(db, cat, "main", "bad_single", wire.REQUIRED_SIGNED_TABLES)
+
+
+def test_b8_b10_canonical_json_view_sql_and_aware_datetime_utc_parity() -> None:
+    """B8 & B10: normalize_view_sql trims before semicolon; -0.0 -> 0.0; aware datetimes normalize to UTC."""
+    assert wire.normalize_view_sql("SELECT 1 ;  ") == "SELECT 1"
+    assert encode({"z": -0.0, "nested": [-0.0, {"k": -0.0}]}, wire=True) == b'{"nested":[0.0,{"k":0.0}],"z":0.0}'
+
+    dt_utc = datetime(2026, 12, 29, 20, 30, 0, tzinfo=UTC)
+    dt_pst = dt_utc.astimezone(timezone(timedelta(hours=-8)))
+    assert wire.canonical_table_digest(["ts"], [(dt_utc,)]) == wire.canonical_table_digest(["ts"], [(dt_pst,)])

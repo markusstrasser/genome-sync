@@ -167,11 +167,31 @@ def _query(arguments: list[str]) -> NoReturn:
         metavar="DIR",
         help="permit read-only CSV/Parquet access inside local donor directory DIR",
     )
+    parser.add_argument(
+        "--max-age-hours",
+        dest="max_age_hours",
+        type=float,
+        default=None,
+        metavar="HOURS",
+        help="refuse offline query if local sync checked_at is older than HOURS",
+    )
     args = parser.parse_args(arguments)
 
     try:
         sql = sys.stdin.read()
-        result = run_query(args.destination, sql, allowed_directories=args.allowed_dirs)
+        result = run_query(
+            args.destination,
+            sql,
+            allowed_directories=args.allowed_dirs,
+            max_age_hours=args.max_age_hours,
+        )
+        if result.freshness.get("offline"):
+            print(
+                f"genome-sync: offline query (last synced {result.freshness['checked_at']}; "
+                "run 'genome-sync sync --only results' to check remote withdrawals).",
+                file=sys.stderr,
+                flush=True,
+            )
         payload = json.dumps(
             {"freshness": result.freshness, "rows": result.rows},
             default=str,
