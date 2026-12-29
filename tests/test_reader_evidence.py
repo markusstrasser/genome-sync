@@ -66,7 +66,7 @@ def report(tmp_path, *, defect="", withdrawals: dict[str, Any] = EMPTY, mode="SR
             )
             if defect == "duplicate":
                 db.execute("INSERT INTO catalog_provenance FROM catalog_provenance")
-    files = {"donor.duckdb": path.read_bytes(), "living_summary.json": b"{}"}
+    files = {"donor.duckdb": path.read_bytes()}
     index = encode(
         {
             "schema": "genome-engine/agent-index/2" if defect == "old" else "genome-engine/agent-index/3",
@@ -81,13 +81,14 @@ def report(tmp_path, *, defect="", withdrawals: dict[str, Any] = EMPTY, mode="SR
             "tables": {},
         }
     )
+    files.update({name: b"{}" for name in ("claim_manifest.json", "claim_manifest.sig.json", "report_items.json")})
     files["agent_index.json"] = index
     digest = sha(b"another") if defect == "index" else sha(index)
     files["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {digest}\n".encode()
     if defect == "missing":
         del files["donor.duckdb"]
     if defect == "digest":
-        files["living_summary.json"] = b"[]"
+        files["donor.duckdb"] = b"[]"
     return [_plain(name, data) for name, data in files.items()]
 
 

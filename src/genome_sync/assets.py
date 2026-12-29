@@ -15,9 +15,8 @@ from .storage import (
     source_path,
 )
 
-_REPORT = {"agent_index.json", "donor_report.txt"}
+_REPORT = {"agent_index.json", "donor_report.txt", "report_items.json", "claim_manifest.json", "claim_manifest.sig.json"}
 _SOURCES = {
-    "living_summary.json",
     "donor.duckdb",
     "qualification_research.json",
     "stage6.json",
@@ -32,7 +31,7 @@ _COLUMNS = [
 ]
 
 _COMBINED_DOMAIN = b"genome-engine/v6/combined/2\x00"
-_COMBINED_FILES = {"answers.duckdb", "donor_report.txt"}
+_COMBINED_FILES = {"answers.duckdb", "donor_report.txt", "report_items.json"}
 # The combined report names each of its two releases by these three files.
 _RELEASE = {"manifest_sha256": "v6/manifest.json", "catalog_sha256": "donor.duckdb", "report_sha256": "donor_report.txt"}
 
@@ -156,7 +155,6 @@ def validate_assets(source, pins, manifest, *, verify=True):
     files, tables = index.get("files"), index.get("tables")
     require(
         isinstance(files, dict)
-        and "living_summary.json" in files
         and files.keys() <= _SOURCES
         and isinstance(tables, dict)
         and (not tables or "unsealed/manifest.json" in files),

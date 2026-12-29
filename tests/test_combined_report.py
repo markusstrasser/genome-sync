@@ -55,7 +55,7 @@ def combine(client, tmp_path, change=lambda files, document: None, *, key=KEY, h
     marker, inventory = load(folder / MARKER), load(folder / "manifest.json")
     entries = [_plain(name, (folder.parents[1] if name.startswith("sources/") else folder).joinpath(name).read_bytes())
                for name in (entry["path"] for entry in inventory["objects"])]
-    files = {"answers.duckdb": table(tmp_path / "answers.duckdb"), "donor_report.txt": TEXT}
+    files = {"answers.duckdb": table(tmp_path / "answers.duckdb"), "donor_report.txt": TEXT, "report_items.json": b"{}"}
     document = {
         "schema": "genome-engine/v6-combined/2",
         "sources": {mode: {field: sha((remote(client, name) / path).read_bytes()) for field, path in FILES.items()}

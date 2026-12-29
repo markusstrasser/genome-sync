@@ -804,7 +804,7 @@ def test_guide_links_only_the_current_report_and_evidence(fake_genome_sync, deli
     report_path.write_bytes(body)
     with pytest.raises(Refused, match="current report mismatch"):
         verify(client.destination, ASSAY)
-    assets = ("agent_index.json", "living_summary.json", "sources.tsv", "donor.duckdb")
+    assets = ("agent_index.json", "claim_manifest.json", "claim_manifest.sig.json", "report_items.json", "sources.tsv", "donor.duckdb")
     for asset in assets:
         assert f"]({base}/{asset})" in guide
         assert (client.destination / base / asset).is_file()

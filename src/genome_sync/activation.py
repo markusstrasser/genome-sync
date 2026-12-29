@@ -1013,7 +1013,9 @@ Stop if the reader withholds it.
             ("Change table", "changes.tsv"),
             ("Manifest", "v6/manifest.json"),
             ("Evidence index", "agent_index.json"),
-            ("Summary", "living_summary.json"),
+            ("Claim manifest", "claim_manifest.json"),
+            ("Auditor signature", "claim_manifest.sig.json"),
+            ("Report items", "report_items.json"),
             ("Sources", "sources.tsv"),
             ("Unsigned catalog", "donor.duckdb"),
         ):
@@ -1304,8 +1306,8 @@ Links show snapshots. Never cite _retained/ or an older install as current evide
 Read local_file in sources.tsv relative to this store's root.
 Check the latest withdrawal notices before using a snapshot. Check the current assay with genome_sync.reader.Reader(destination, assay).
 The default database, answers.duckdb, contains the signed results.
-Match each report [claim …] or [gap …] by full claim_id in living_summary.json
-under what_was_found or what_remains_uncertain, respectively. Cite the assay, full ID
+Match each report [claim …] or [gap …] by full claim_id in answers.duckdb
+under clinical_findings or uncertain_items, respectively. Cite the assay, full ID
 and active manifest SHA-256 from `genome_sync.reader.verify(destination, assay)["manifest_sha256"]`.
 Check evidence_kind, evidence_key and scope in the reader.
 Quote values only for status = 'value' and is_withdrawn = false, each with its caveat. Give the reason for a gap.
