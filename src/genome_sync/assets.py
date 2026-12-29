@@ -15,7 +15,8 @@ from .storage import (
     source_path,
 )
 
-_REPORT = {"agent_index.json", "donor_report.txt", "report_items.json", "claim_manifest.json", "claim_manifest.sig.json"}
+REPORT_RECORDS = {"report_items.json", "claim_manifest.json", "claim_manifest.sig.json"}
+_REPORT = {"agent_index.json", "donor_report.txt"} | REPORT_RECORDS
 _SOURCES = {
     "donor.duckdb",
     "qualification_research.json",

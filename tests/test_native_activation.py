@@ -1779,6 +1779,23 @@ def _sources_with_evidence(files, evidence_bytes=None):
     return companions, path
 
 
+def test_start_page_links_evidence_without_lab_files(fake_genome_sync, delivery_bytes, tmp_path):
+    from test_reader_evidence import report
+
+    client = fake_genome_sync
+    files = report(tmp_path)
+    companions, path = _sources_with_evidence(files, b"# Evidence\n")
+    package(client, delivery_bytes, 1, extra=files + [_encoded(k, v) for k, v in companions.items()])
+    sync(client)
+    guide = (client.destination / "START_HERE.md").read_text()
+    assert not (client.destination / "labs").exists()
+    assert f"[EVIDENCE.md]({path})" in guide and "Lab files for" not in guide
+    assert "## What this folder leaves open for every person" in guide
+    assert "small changes in coding and splice regions" in guide
+    assert "Only the listed genes" in guide and "Family history keeps its weight" in guide
+    assert "single-assay reports for HLA types, marker gaps and repeat sizes" in guide
+
+
 def test_start_page_links_verified_evidence_guide_and_notes_missing_labs(fake_genome_sync, tmp_path):
     from test_reader_evidence import report
 

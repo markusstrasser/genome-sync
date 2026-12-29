@@ -185,6 +185,9 @@ def ask(client, sql, *args):
 
 def test_the_query_of_the_guide_gives_both_signed_answers(client):
     guide = text(client, "START_HERE.md")
+    assert "4 one assay alone" in guide and "better answer" not in guide
+    assert "6 covered together, 7 both the same, including when neither read it" in guide
+    assert "single-assay reports for HLA types, marker gaps and repeat sizes" in guide
     assert "genome-sync query . combined" in guide and "## Compare short reads and HiFi" not in guide
     first = guide.index("    SELECT")
     assert guide.startswith("    SELECT * FROM gene_dossier(", first)
@@ -310,7 +313,7 @@ def test_a_folder_without_such_a_report_says_so(client, tmp_path):
     assert OUTDATED not in text(client) and SEVERAL not in text(client)
 
 
-@pytest.mark.parametrize("name", ["answers.duckdb", "manifest.json", "donor_report.txt"])
+@pytest.mark.parametrize("name", ["answers.duckdb", "manifest.json", "donor_report.txt", "report_items.json"])
 def test_a_damaged_file_withholds_every_answer(client, name):
     path = client.destination / _manifest(client)["active_results"][LR]["local_path"] / "combined" / name
     path.chmod(0o600)

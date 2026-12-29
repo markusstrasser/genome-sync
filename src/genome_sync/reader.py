@@ -57,6 +57,10 @@ class InvalidSQL(QueryRefused):
     """DuckDB rejected the submitted SELECT or its input values."""
 
 
+class InternalReaderError(QueryRefused):
+    """The reader failed while building or executing a query on a current snapshot."""
+
+
 class NotCombined(SnapshotStaleWithdrawn):
     """No single report speaks for both assays. The query CLI may show this text."""
 
@@ -295,9 +299,9 @@ class _Snapshot:
         require(type(hifi_genes) is bool, "hifi_genes requires a boolean")
         require(type(hifi_tables) is bool, "hifi_tables requires a boolean")
         self._resources = ExitStack()
+        self._lab_files = []
         try:
             self._open(destination, assays, database)
-            self._lab_files = []
             if hifi_windows is not None or hifi_genes or hifi_tables:
                 from .hifi_lab import install
                 self._lab_files, hifi_windows = install(
@@ -407,8 +411,14 @@ class _Snapshot:
             db.execute("USE donor" if database == CATALOG else "USE answers")
         else:
             db.execute("USE hifi")
-        install(db, sources, {alias: self._pins[name].context for alias, name in assays.items()},
-                catalog_error=self._pins[assays["single"]].catalog_error if database == DB else None)
+        try:
+            install(db, sources, {alias: self._pins[name].context for alias, name in assays.items()},
+                    catalog_error=self._pins[assays["single"]].catalog_error if database == DB else None)
+        except (Refused, OSError, duckdb.IOException):
+            raise
+        except Exception:  # noqa: BLE001 — sanitize errors in reader-generated SQL after rechecking the pins.
+            self._check()
+            raise InternalReaderError("macro installation failed") from None
 
     def _load_caveats(self, assay, schema):
         try:
@@ -575,8 +585,10 @@ class _Reader(_Snapshot):
             failure = InvalidSQL("invalid SQL (value or range error)")
         except Refused as exc:
             failure = QueryRefused(str(exc))
-        except Exception:  # noqa: BLE001 — DuckDB can include result values and paths in SQL errors.
+        except (OSError, duckdb.IOException):
             failure = QueryRefused("SELECT failed")
+        except Exception:  # noqa: BLE001 — DuckDB can include result values and paths in SQL errors.
+            failure = InternalReaderError("SELECT failed")
         # Leave the exception handler before checking currency. A withdrawal
         # must take priority without chaining any SQL exception to its traceback.
         if failure is None:

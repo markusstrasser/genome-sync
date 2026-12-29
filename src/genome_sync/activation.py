@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 from . import updates
 from .assets import _COLUMNS as _SOURCES_COLUMNS
-from .assets import names_release, validate_assets, validate_combined
+from .assets import REPORT_RECORDS, names_release, validate_assets, validate_combined
 from .controls import check_codec
 from .journal import (
     COUNTERS,
@@ -306,7 +306,8 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
                 and "transport" not in row,
                 "unbound file",
             )
-        if verify or rel in {"CHANGES.md", "changes.tsv"}:
+        # Freshness checks also bind the report records whose bytes the reader doesn't parse.
+        if verify or rel in {"CHANGES.md", "changes.tsv"} or rel.removeprefix(f"{COMBINED}/") in REPORT_RECORDS:
             check(root / key, h, size)
     require(members(source) == bundled, "bundle membership")
     data = read(source / "v6" / MANIFEST, pins["v6/manifest.json"][1])
@@ -974,14 +975,23 @@ Give `genome-sync query . {COMBINED if both else min(active)}` one SELECT on sta
     SELECT * FROM medication_dossier('clopidogrel')
     SELECT * FROM coverage_at('chr6', 26092913, 26092913)
 
-Medication names use a case-insensitive literal substring. Both input positions are 1-based and inclusive.
+Medication names use a case-insensitive literal substring. Try the generic name.
+Both input positions are 1-based and inclusive.
 Read assay, layer, status, reason, refusal, coverage_state, caveat and trap_warning with the evidence JSON.
 Only live value claims from the answers layer give signed values. Catalog and unsealed rows are exploratory.
+Where available, `key_positions` summarizes which listed positions have a signed site call in each assay.
 Missing, uncovered, refused and withdrawn never mean negative.
 Run `SELECT * FROM unavailable_sources()` for the full list of unavailable inputs and reasons.
 
 Include freshness.changes and any freshness.warning with every answer. {OFFLINE}
 Stop if the reader withholds it.
+
+## What this folder leaves open for every person
+
+- Gene screens look for small changes in coding and splice regions. They can miss exon or whole-gene deletions, duplications and changes deep in introns.
+- Only the listed genes were screened. A mention elsewhere does not mean a gene was screened.
+- Family history keeps its weight even when a screen finds nothing.
+- Look in the single-assay reports for HLA types, marker gaps and repeat sizes.
 """)
     if exists(root / REPORT):
         index.append(f"[Current donor report]({REPORT})")
@@ -991,8 +1001,11 @@ Stop if the reader withholds it.
         index.append("No genome results are active in this store.")
     sv_tables = set()
     catalog_inspection_failed = []
+    evidence_guides = {}
     for name, record in sorted(active.items()):
         base = record["local_path"]
+        if guide_path := _evidence_guide(root, files, base):
+            evidence_guides.setdefault(guide_path, []).append(name)
         links = [f"- Active assay `{name}`"]
         has_catalog = available(f"{base}/donor.duckdb")
         if has_catalog:
@@ -1039,19 +1052,15 @@ Stop if the reader withholds it.
         if available(path) and available(f"labs/{name}/{MARKER}"):
             lab_assays.append(name)
             index.append(f"- [Lab files for {name}](labs/{name}/)")
+    if len(evidence_guides) == 1:
+        (guide_path,) = evidence_guides
+        guide_ref = f"[EVIDENCE.md]({guide_path}) (listed as `{_EVIDENCE_GUIDE}` in `sources.tsv`)"
+    elif evidence_guides:
+        parts = [f"[EVIDENCE.md ({', '.join(assays)})]({path})" for path, assays in evidence_guides.items()]
+        guide_ref = f"{', '.join(parts[:-1])} and {parts[-1]} (listed as `{_EVIDENCE_GUIDE}` in `sources.tsv`)"
+    else:
+        guide_ref = f"the `{_EVIDENCE_GUIDE}` entry in `sources.tsv`"
     if lab_assays:
-        evidence_guides = {}
-        for name, record in sorted(active.items()):
-            if guide_path := _evidence_guide(root, files, record["local_path"]):
-                evidence_guides.setdefault(guide_path, []).append(name)
-        if len(evidence_guides) == 1:
-            (guide_path,) = evidence_guides
-            guide_ref = f"[EVIDENCE.md]({guide_path}) (listed as `{_EVIDENCE_GUIDE}` in `sources.tsv`)"
-        elif evidence_guides:
-            parts = [f"[EVIDENCE.md ({', '.join(assays)})]({path})" for path, assays in evidence_guides.items()]
-            guide_ref = f"{', '.join(parts[:-1])} and {parts[-1]} (listed as `{_EVIDENCE_GUIDE}` in `sources.tsv`)"
-        else:
-            guide_ref = f"the `{_EVIDENCE_GUIDE}` entry in `sources.tsv`"
         lab_note = (
             "Each `labs/ASSAY/` folder holds unsigned original reads and laboratory calls listed in `lab_manifest.json`. "
             f"See \"The original reads and the laboratory's calls\" in {guide_ref} for its contents and offline check."
@@ -1060,6 +1069,8 @@ Stop if the reader withholds it.
         if missing_labs:
             lab_note += f" No `labs/` folder is delivered here for: {', '.join(missing_labs)}."
         index.append(lab_note)
+    elif evidence_guides:
+        index.append(f"See {guide_ref} for the evidence tables, their columns and their limits.")
     provider_candidates = []
     reads_candidates = []
     blocked_hifi_labs = []
@@ -1234,8 +1245,9 @@ question. That also happens where the assays differ.
     LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
     WHERE a.question LIKE '%/CYP2D6'
 
-case_number is 0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay has the better
-answer, 5 each assay saw another change, 7 no difference. The case is no signed status. In case 7 one signed
+case_number is 0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay alone,
+5 each assay saw another change, 6 covered together, 7 both the same, including when neither read it.
+The case is no signed status. In case 7 one signed
 answer or both can be refused or missing. So read both statuses, reasons and withdrawn flags. Do not settle
 the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because. Two assays
 that agree are no confirmation. They share a reference genome and a caller and can make the same mistake,

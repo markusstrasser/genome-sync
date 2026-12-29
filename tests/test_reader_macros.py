@@ -1,5 +1,6 @@
 """The live reader keeps every source pinned, including optional evidence."""
 
+import io
 import json
 import os
 from contextlib import ExitStack
@@ -60,15 +61,42 @@ def test_cli_sanitizes_invalid_sql_values(client, sql):
     assert result.stderr == "genome-sync: invalid SQL (value or range error). No local data was disclosed.\n"
 
 
-def test_cli_withholds_damaged_snapshot_even_for_invalid_sql(client):
+@pytest.mark.parametrize("name", [DB, "claim_manifest.json", "claim_manifest.sig.json", "report_items.json"])
+def test_cli_withholds_damaged_snapshot_even_for_invalid_sql(client, name):
     active = _manifest(client)["active_results"][ASSAY]
-    damage(target(client.destination, ASSAY, active) / DB)
+    folder = target(client.destination, ASSAY, active) if name == DB else client.destination / active["local_path"]
+    damage(folder / name)
     with pytest.raises(Refused, match="SHA-256"):
         Reader(client.destination, ASSAY)
     result = combined.ask(client, "SELECT refusal FROM claims", ASSAY)
     assert result.returncode == 1 and not result.stdout
-    assert "query withheld" in result.stderr and "invalid SQL" not in result.stderr
+    assert "query withheld. Check sync and local verification" in result.stderr
+    assert "invalid SQL" not in result.stderr and "internal reader error" not in result.stderr
     assert str(client.destination) not in result.stderr
+
+
+@pytest.mark.parametrize("stage", ["install", "select", "select_and_damage"])
+def test_cli_macro_error_preserves_pin_failure_priority(client, monkeypatch, capsys, stage):
+    from genome_sync import cli, dossiers
+
+    def broken(*args, **kwargs):
+        if stage == "select_and_damage":
+            active = _manifest(client)["active_results"][ASSAY]
+            damage(target(client.destination, ASSAY, active) / DB)
+        raise duckdb.InternalException("private path and result")
+
+    if stage == "install":
+        monkeypatch.setattr(dossiers, "install", broken)
+    else:
+        monkeypatch.setattr(Reader, "_select", broken)
+    monkeypatch.setattr("sys.stdin", io.StringIO("FROM gene_dossier('GENE')"))
+    with pytest.raises(SystemExit) as stopped:
+        cli._query([str(client.destination), ASSAY])
+    out, err = capsys.readouterr()
+    assert stopped.value.code == 1 and not out and "private" not in err
+    assert "query withheld" in err
+    assert ("internal reader error" in err) == (stage != "select_and_damage")
+    assert ("Check sync" in err) == (stage == "select_and_damage")
 
 
 def test_pin_rechecks_first_file_after_copying_second(client, tmp_path):
@@ -221,7 +249,8 @@ def release(tmp_path_factory):
                 ('pgx_private_lof/CYP2C19', 'refused', 'class_unmeasured', false, NULL, NULL, [], []),
                 ('pgx_diplotype/CYP2B6', 'value', NULL, false, NULL, '{}', [], [])
             ) t(claim_id, status, reason, is_withdrawn, caveat, payload_json, inputs, refused_by);
-            CREATE VIEW assessed_scope AS FROM claims;
+            CREATE VIEW assessed_scope AS SELECT *, 0.75 AS measured_coverage_fraction,
+                ['limited scope'] AS assay_limits FROM claims;
             CREATE VIEW clinical_findings AS FROM claims WHERE status='value';
             CREATE VIEW uncertain_items AS FROM claims WHERE status<>'value';
             CREATE TABLE _internal_claims AS SELECT 'acmg/carrier/digest/condition' claim_id,
@@ -325,9 +354,10 @@ def test_single_all_sources_readonly(release):
 def test_medication_follows_refused_dependencies_without_other_drugs(release):
     with DonorView(release.destination, ASSAY) as view:
         rows = view.query("FROM medication_dossier(?)", [" PiDoG "])
-        assert [r["source_table"] for r in rows[:3]] == ["claims", "caller_pgx_guidance", "medication_genetic_evidence"]
-        assert json.loads(rows[1]["evidence"])["listed"] is None
-        assert [r["source_table"] for r in rows[3:]] == ["claims", "claims", "claims", "caller_starphase_pgx"]
+        assert rows[0]["claim_id"] == "pgx_polypharmacy/clopidogrel"
+        assert [r["source_table"] for r in rows] == ["claims"] * 4 + [
+            "medication_genetic_evidence", "caller_pgx_guidance", "caller_starphase_pgx"]
+        assert json.loads(rows[5]["evidence"])["listed"] is None
         assert {r["claim_id"] for r in rows if r["claim_id"]} == {
             "pgx_diplotype/CYP2C19", "pgx_polypharmacy/clopidogrel", "pgx_private_lof/CYP2C19",
             "pgx_phenotype/CYP2C19"}
@@ -341,6 +371,10 @@ def test_medication_follows_refused_dependencies_without_other_drugs(release):
         assert med["status"] == "conflict" and json.loads(med["evidence"])["activity_score"] == 1.5
         assert med["reason"] == "conflicting_methods" and med["trap_warning"] == "check both"
         assert view.query("FROM medication_dossier('%') WHERE layer='reader'")[0]["status"] == "missing"
+        unknown, = view.query("FROM medication_dossier('Plavix')")
+        assert unknown["status"] == "missing" and unknown["reason"] == "No drug name matches. Try the generic name."
+        assert view.query("SELECT reason FROM gene_dossier('UNKNOWN') WHERE status='missing'") == [
+            {"reason": "No matching evidence."}]
         assert view.query("SELECT claim_id FROM gene_dossier('CYP2C19') WHERE claim_id LIKE 'acmg/%'") == [
             {"claim_id": "acmg/PP3/digest"}]
 
@@ -414,6 +448,14 @@ def test_coverage_boundaries_gaps_and_withdrawal(release):
         assert (research["start0"], research["end0"]) == (99, 100)
         assert not view.query("FROM coverage_at('chr6',101,101) WHERE source_table='research'")
         states = {(r["start0"], r["coverage_state"]) for r in rows}
+        calls = [r for r in rows if (r["claim_id"] or "").startswith("site_call/")]
+        assert len(calls) == 3 and {r["source_table"] for r in calls} == {"claims"}
+        by_start = {r["start0"]: r["evidence"] for r in calls}
+        finding = json.loads(by_start[103])
+        assert finding["also_in"] == ["assessed_scope", "clinical_findings"]
+        assert finding["measured_coverage_fraction"] == 0.75 and finding["assay_limits"] == ["limited scope"]
+        assert json.loads(by_start[101])["also_in"] == ["assessed_scope", "uncertain_items"]
+        assert by_start[102] is None
         assert {(99, "covered_ref"), (100, "uncovered"), (101, "refused"),
                 (102, "withdrawn"), (103, "covered_ref")} <= states
         assert [r["source_table"] for r in rows if r["status"] == "unplaced"] == ["caller_sawfish"]
