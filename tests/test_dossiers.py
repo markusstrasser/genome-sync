@@ -52,6 +52,41 @@ def test_large_gene_starts_with_the_screen_and_keeps_criteria_and_controls(db):
     assert len(ids[4:]) == 35 and all(key.startswith(("acmg/BA1/", "acmg/criteria/", "controls.")) for key in ids[4:])
 
 
+def test_combined_screens_precede_site_and_structural_comparisons(db):
+    db.execute("""
+        ATTACH ':memory:' AS hifi_answers;
+        ATTACH ':memory:' AS combined;
+        INSERT INTO answers.claims VALUES
+            ('acmg/sf.truncating_only/TTN','refused','qualification_unresolved',false,NULL,[]),
+            ('sv_str_roh.dark_paralogs/TTN','value',NULL,false,'2',[]);
+        INSERT INTO answers.claims SELECT 'site_call/chr2:' || i || ':A:C', 'value', NULL, false, '0', [] FROM range(40) r(i);
+        CREATE TABLE hifi_answers.claims AS FROM answers.claims;
+        CREATE TABLE donor.k_clinvar AS SELECT 'TTN' gene, 'chr2:' || (i+1) || ':A:C' allele_key FROM range(40) r(i);
+        CREATE TABLE combined.answers AS SELECT claim_id question, 7 case_number, claim_id sr_claim, claim_id hifi_claim
+            FROM answers.claims UNION ALL SELECT 'acmg/carrier/TTN/condition', 2, NULL, NULL;
+        CREATE TABLE combined.sv_comparison AS SELECT 'TTN' gene, 'DEL' svtype, 'chr2' contig, 5 start0, 9 end0,
+            'only long reads' status FROM range(1)
+    """)
+    install(db, {"sr": ("answers", "donor", "unsealed"), "hifi": ("hifi_answers", "hifi", "hifi_unsealed")})
+    rows = db.sql("""SELECT assay, source_table, coalesce(claim_id, evidence->>'question')
+                     FROM gene_dossier('TTN') WHERE source_table<>'key_positions'""").fetchall()
+    screen, copies = "acmg/sf.truncating_only/TTN", "sv_str_roh.dark_paralogs/TTN"
+    assert rows[:7] == [
+        ("combined", "answers", screen), ("combined", "answers", "acmg/carrier/TTN/condition"),
+        ("combined", "answers", copies), ("hifi", "claims", screen), ("sr", "claims", screen),
+        ("hifi", "claims", copies), ("sr", "claims", copies)]
+    assert [r[:2] for r in rows[7:48]] == [("combined", "answers")] * 40 + [("combined", "sv_comparison")]
+    assert [r[:2] for r in rows[48:]] == [("hifi", "claims")] * 40 + [("sr", "claims")] * 40
+
+
+def test_rows_without_a_claim_keep_one_order(db):
+    db.execute("""CREATE TABLE donor.splice_leads AS
+        SELECT 'SYN' gene, 'refused' status, format('{:05d}', i) lead FROM range(5000) r(i) ORDER BY hash(i)""")
+    single(db)
+    leads = [row[0] for row in db.sql("SELECT evidence->>'lead' FROM gene_dossier('SYN')").fetchall()]
+    assert leads == [f"{i:05d}" for i in range(5000)]
+
+
 def test_coverage_words_respect_counts_and_withdrawals(db):
     db.execute("""
         INSERT INTO answers.claims VALUES
@@ -128,13 +163,15 @@ def test_combined_gaps_use_signed_status_and_keep_position_summaries_separate(db
 def test_optional_lab_modifiers_are_unsigned_and_gene_specific(db, supplied):
     if supplied:
         db.execute("""
-            CREATE TABLE donor.lab_range_modifiers AS SELECT unnest(['G6PD','UGT1A1','HBB']) gene,
-                 'observed' status, 'lab caveat' caveat;
+            CREATE TABLE donor.lab_range_modifiers AS SELECT 'unsealed' layer, false signed, gene, allele_key,
+                 'observed' status, NULL::VARCHAR reason, ['HbA1c'] lab_analytes, 'lab caveat' caveat
+            FROM (VALUES ('G6PD','chrX:154536002:C:T'), ('UGT1A1','chr2:233760498:G:A'), ('HBB','chr11:5227002:T:A'),
+                         ('FUT2','chr19:48703417:G:A'), ('HBA1,HBA2',NULL)) t(gene,allele_key);
             CREATE TABLE donor.lpa_kiv2_splice_modifiers AS SELECT 'splice' variant_id, 'unresolved' status,
                  '{"gene":"LPA","signed":false}'::JSON result_json
         """)
     single(db)
-    for gene in ("G6PD", "UGT1A1", "HBB", "LPA"):
+    for gene in ("G6PD", "UGT1A1", "HBB", "FUT2", "HBA1", "HBA2", "LPA"):
         rows = db.execute("SELECT layer, source_table, status, caveat FROM gene_dossier(?)", [gene]).fetchall()
         if not supplied:
             assert rows == [("reader", None, "missing", None)]

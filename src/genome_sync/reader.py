@@ -202,7 +202,8 @@ class _Pin:
         install = self.manifest["e_kernel"]["install"]
         pins = {"k_ref_sha256": install["k_ref_digest"], "journal_sha256": install["journal_sha256"]}
         if alias or (provenance and isinstance(self.context, dict) and "manifest_sha256" in self.context):
-            require(isinstance(self.context, dict), "native catalog context required")
+            if not isinstance(self.context, dict):
+                raise Refused("native catalog context required")
             pins["manifest_sha256"] = hexdigest(self.context.get("manifest_sha256"))
         if corrected:
             pins["store_sha256"] = install["store_digest"]

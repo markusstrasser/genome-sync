@@ -641,21 +641,26 @@ def install(db, sources, contexts=None, *, catalog_error=None):
         ANTI JOIN positions USING (assay)
         {availability}"""
 
+    # A combined row gives only a case number. Keep the signed screens behind it
+    # ahead of site and structural comparisons. The whole row breaks any tie.
+    key = "coalesce(claim_id, evidence->>'question')"
     order = f"""CASE
-                    WHEN regexp_matches(coalesce(claim_id, evidence->>'question'),
+                    WHEN regexp_matches({key},
                         '^(acmg/(criteria|[A-Z]+[0-9]+)/|controls[.](fingerprint|sample_qc)(/|$))')
-                         OR evidence->>'criterion' IS NOT NULL THEN 12
+                         OR evidence->>'criterion' IS NOT NULL THEN 13
+                    WHEN source_table='sv_comparison' OR (layer='combined' AND starts_with({key},'site_call/')) THEN 6
                     WHEN layer='combined' THEN 0
                     WHEN layer='limit' OR evidence->>'row_kind' IN ('limit','method_limit') THEN 1
                     WHEN source_table='key_positions' THEN 2
                     WHEN starts_with(claim_id,'acmg/sf.') OR starts_with(claim_id,'pgx_polypharmacy/') THEN 3
                     WHEN starts_with(claim_id,'scope_coverage/') THEN 5
-                    WHEN starts_with(claim_id,'site_call/') THEN 11
+                    WHEN starts_with(claim_id,'site_call/') THEN 12
                     WHEN layer='answers' THEN 4
-                    WHEN source_table IN {_DRUG_TABLES} THEN 6
-                    WHEN starts_with(source_table,'caller_') THEN 7 WHEN layer='unsealed' THEN 8
-                    WHEN source_table='callable_spans' THEN 10 ELSE 9 END,
-               trap_warning IS NULL, assay, source_table, coalesce(claim_id, evidence->>'question')"""
+                    WHEN source_table IN {_DRUG_TABLES} THEN 7
+                    WHEN starts_with(source_table,'caller_') THEN 8 WHEN layer='unsealed' THEN 9
+                    WHEN source_table='callable_spans' THEN 11 ELSE 10 END,
+               regexp_matches({key}, '^(acmg/sf[.]|pgx_polypharmacy/)') IS NOT TRUE,
+               trap_warning IS NULL, assay, source_table, {key}, COLUMNS(*)"""
     # Summarize only after masking. Disjoint spans don't imply a continuous
     # covered interval, so the summary has no start or end coordinates.
     db.execute(f"""
