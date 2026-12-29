@@ -1,0 +1,577 @@
+"""Comprehensive `delivery-wire-v1` contract, golden-vector parity, cryptography, and DuckDB tests."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import subprocess
+import sys
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import duckdb
+import pytest
+from conftest import (
+    GUARD_CTE,
+    TEST_ACTIVE_KEY_ID,
+    build_changes_doc,
+    build_valid_duckdb,
+    publish_generation,
+)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from genome_sync import wire
+from genome_sync.changes import decode_changes, matches_interval
+from genome_sync.storage import Refused, decode, encode, sha
+
+GOLDEN_PATH = Path(__file__).with_name("golden_wire_v1.json")
+
+
+def _golden() -> dict:
+    return json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# 1. Cross-repo byte-for-byte golden vector parity with genome-engine v6/sync
+# ---------------------------------------------------------------------------
+
+def test_golden_vectors_byte_for_byte_parity() -> None:
+    gv = _golden()
+    pubkeys = {k: v["pubkey_hex"] for k, v in gv["keys"].items()}
+
+    # CURRENT gen 1
+    cur1_raw = gv["current_gen1"]["envelope_raw"].encode("utf-8")
+    assert sha(cur1_raw) == gv["current_gen1"]["envelope_sha256"]
+    _, cur1, _ = wire.verify_current(cur1_raw, pubkeys=pubkeys, expected_donor_id="donor-golden")
+    assert cur1 == gv["current_gen1"]["payload"]
+    assert (
+        wire.sign_envelope(
+            gv["current_gen1"]["payload"],
+            domain=wire.CURRENT_DOMAIN,
+            key_id="op-ed25519-2026-active",
+            private_key=bytes.fromhex(gv["keys"]["op-ed25519-2026-active"]["seed_hex"]),
+        )
+        == cur1_raw
+    )
+
+    # CURRENT withdrawn (signed with backup key, published_at earlier than gen 1 -> informational only!)
+    cur2_raw = gv["current_withdrawn"]["envelope_raw"].encode("utf-8")
+    assert sha(cur2_raw) == gv["current_withdrawn"]["envelope_sha256"]
+    _, cur2, _ = wire.verify_current(cur2_raw, pubkeys=pubkeys, expected_donor_id="donor-golden")
+    assert cur2 == gv["current_withdrawn"]["payload"]
+    wire.check_current_transition(cur2, cur2_raw, prior_current=cur1, prior_raw=cur1_raw)
+
+    # Manifest gen 1
+    man1_raw = gv["manifest_gen1"]["envelope_raw"].encode("utf-8")
+    assert sha(man1_raw) == gv["manifest_gen1"]["envelope_sha256"]
+    _, man1, _ = wire.verify_manifest(
+        man1_raw,
+        pubkeys=pubkeys,
+        expected_donor_id="donor-golden",
+        expected_generation=1,
+        expected_manifest_sha256=cur1["active_manifest_sha256"],
+    )
+    assert man1 == gv["manifest_gen1"]["payload"]
+    assert (
+        wire.sign_envelope(
+            gv["manifest_gen1"]["payload"],
+            domain=wire.MANIFEST_DOMAIN,
+            key_id="op-ed25519-2026-active",
+            private_key=bytes.fromhex(gv["keys"]["op-ed25519-2026-active"]["seed_hex"]),
+        )
+        == man1_raw
+    )
+
+    # canonical_table_digest vector (-0.0, Decimal, bytes/bytearray/memoryview, NFD->NFC, row-order invariant)
+    vec = gv["canonical_table_digest_vector"]
+    rows = [
+        [
+            "r2",
+            True,
+            -0.0,
+            Decimal("1.500"),
+            memoryview(b"\xde\xad"),
+            date(2026, 12, 29),
+            datetime(2026, 12, 29, 12, 0, tzinfo=UTC),
+            "cafe\u0301",
+            {"k": [1, bytearray(b"\x00\xff")]},
+        ],
+        [
+            "r1",
+            False,
+            0.0,
+            Decimal("-0.00"),
+            b"\x01\x02",
+            date(2026, 1, 1),
+            datetime(2026, 1, 1, 0, 0, tzinfo=UTC),
+            "caf\u00e9",
+            None,
+        ],
+    ]
+    assert wire.canonical_table_digest(vec["columns"], rows) == (
+        vec["row_count"],
+        vec["canonical_rows_sha256"],
+    )
+
+    # changes.json vector
+    cvec = gv["changes_v1_vector"]
+    craw = cvec["raw"].encode("utf-8")
+    assert sha(craw) == cvec["sha256"]
+    assert decode_changes(craw) == cvec["document"]
+
+    # Signed view EXPLAIN plans (valid claims + nested clinical_findings PASS; rogue UNION REJECTED)
+    sv = gv["signed_view_vectors"]
+    signed = frozenset(sv["signed_tables"])
+    for vname, plan in sv["valid_explain_plans"].items():
+        wire.verify_signed_view_explain_plan(
+            plan, target_catalog=sv["target_catalog"], view_name=vname, signed_names=signed
+        )
+    with pytest.raises(Refused, match="DUMMY_SCAN|UNION"):
+        wire.verify_signed_view_explain_plan(
+            sv["rogue_union_explain_plan"],
+            target_catalog=sv["target_catalog"],
+            view_name="rogue",
+            signed_names=signed,
+        )
+
+    # Negative vectors: domain swap & small-order pubkeys
+    with pytest.raises(Refused, match="signature"):
+        wire.verify_current(
+            gv["negative_vectors"]["domain_swapped_current_envelope"].encode("utf-8"),
+            pubkeys=pubkeys,
+        )
+    for bad_pk in gv["small_order_pubkeys_hex"]:
+        with pytest.raises(Refused, match="small-order|noncanonical|off-curve"):
+            wire.validate_ed25519_pubkey(bad_pk)
+
+
+# ---------------------------------------------------------------------------
+# 2. Envelope cryptography, key pinning, small-order & strict JSON rejection
+# ---------------------------------------------------------------------------
+
+def test_envelope_tamper_unknown_key_self_supplied_and_domain_rejected() -> None:
+    gv = _golden()
+    pubkeys = {k: v["pubkey_hex"] for k, v in gv["keys"].items()}
+    valid_raw = gv["current_gen1"]["envelope_raw"].encode("utf-8")
+    env = decode(valid_raw)
+
+    # Wrong signature bit
+    tampered = dict(env)
+    tampered["sig_hex"] = ("0" if env["sig_hex"][0] != "0" else "1") + env["sig_hex"][1:]
+    with pytest.raises(Refused, match="signature|noncanonical|off-curve|small-order"):
+        wire.verify_current(encode(tampered, wire=True), pubkeys=pubkeys)
+
+    # Unknown key_id
+    unknown_key = dict(env, key_id="unpinned-key")
+    with pytest.raises(Refused, match="unknown signing key_id"):
+        wire.verify_current(encode(unknown_key, wire=True), pubkeys=pubkeys)
+
+    # Self-supplied public_key field in envelope rejected (closed fields)
+    rogue_priv = Ed25519PrivateKey.generate()
+    rogue_pub = rogue_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    self_supplied = dict(env, public_key=rogue_pub)
+    with pytest.raises(Refused, match="expected fields"):
+        wire.verify_current(encode(self_supplied, wire=True), pubkeys=pubkeys)
+
+    # Wrong domain
+    with pytest.raises(Refused, match="domain mismatch"):
+        wire.verify_manifest(valid_raw, pubkeys=pubkeys)
+
+    # Wrong donor_id
+    with pytest.raises(Refused, match="donor_id mismatch"):
+        wire.verify_current(valid_raw, pubkeys=pubkeys, expected_donor_id="other-donor")
+
+    # Non-canonical signature S >= L
+    bad_s = dict(env)
+    r_part = bytes.fromhex(env["sig_hex"][:64])
+    s_overflow = (wire._ED25519_L + 1).to_bytes(32, "little")
+    bad_s["sig_hex"] = (r_part + s_overflow).hex()
+    with pytest.raises(Refused, match="noncanonical Ed25519 signature S"):
+        wire.verify_current(encode(bad_s, wire=True), pubkeys=pubkeys)
+
+    # Small-order R in signature
+    bad_r = dict(env)
+    bad_r["sig_hex"] = ("00" * 32) + env["sig_hex"][64:]
+    with pytest.raises(Refused, match="small-order Ed25519 signature R"):
+        wire.verify_current(encode(bad_r, wire=True), pubkeys=pubkeys)
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        b'{"a":1,"a":2}',
+        b'{"a":NaN}',
+        b'{"a":Infinity}',
+        b'{"a":-Infinity}',
+    ],
+)
+def test_strict_json_rejects_duplicate_keys_and_nonfinite(bad_json: bytes) -> None:
+    with pytest.raises(Refused):
+        decode(bad_json)
+
+
+def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
+    gv = _golden()
+    pubkeys = {k: v["pubkey_hex"] for k, v in gv["keys"].items()}
+    seed = bytes.fromhex(gv["keys"]["op-ed25519-2026-active"]["seed_hex"])
+
+    # Unknown field in CURRENT.json
+    cur = copy.deepcopy(gv["current_gen1"]["payload"])
+    cur["extra_field"] = 123
+    raw = wire.sign_envelope(cur, domain=wire.CURRENT_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="expected fields"):
+        wire.verify_current(raw, pubkeys=pubkeys)
+
+    # Unknown notice severity enum
+    cur2 = copy.deepcopy(gv["current_gen1"]["payload"])
+    cur2["notices"] = [{"notice_id": "n1", "severity": "critical", "text": "x"}]
+    raw2 = wire.sign_envelope(cur2, domain=wire.CURRENT_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="severity"):
+        wire.verify_current(raw2, pubkeys=pubkeys)
+
+    # Path traversal in manifest files
+    man = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man["files"][0]["logical_path"] = "../escape.txt"
+    raw_man = wire.sign_envelope(man, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="noncanonical path"):
+        wire.verify_manifest(raw_man, pubkeys=pubkeys)
+
+    # Invalid compression enum
+    man2 = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man2["files"][0]["compression"] = "gzip"
+    raw_man2 = wire.sign_envelope(man2, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="compression"):
+        wire.verify_manifest(raw_man2, pubkeys=pubkeys)
+
+    # Invalid platform enum
+    man3 = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man3["assays"][0]["platform"] = "oxford_nanopore"
+    raw_man3 = wire.sign_envelope(man3, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="platform"):
+        wire.verify_manifest(raw_man3, pubkeys=pubkeys)
+
+    # Case-insensitive files[] collision (macOS APFS hazard) -> REFUSED
+    man4 = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    dup_file = copy.deepcopy(man4["files"][0])
+    dup_file["logical_path"] = dup_file["logical_path"].upper()
+    dup_file["remote_path"] = dup_file["remote_path"].upper()
+    man4["files"].append(dup_file)
+    raw_man4 = wire.sign_envelope(man4, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="duplicate file"):
+        wire.verify_manifest(raw_man4, pubkeys=pubkeys)
+
+    # Lab file & index path collision -> REFUSED
+    man5 = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man5["labs"][0]["index_local_path"] = man5["labs"][0]["local_path"]
+    man5["labs"][0]["index_remote_path"] = man5["labs"][0]["remote_path"]
+    man5["labs"][0]["index_sha256"] = man5["labs"][0]["sha256"]
+    man5["labs"][0]["index_bytes"] = man5["labs"][0]["bytes"]
+    raw_man5 = wire.sign_envelope(man5, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="colliding lab index"):
+        wire.verify_manifest(raw_man5, pubkeys=pubkeys)
+
+    # Noncanonical base64 padding / whitespace
+    env = decode(gv["current_gen1"]["envelope_raw"].encode("utf-8"))
+    env["payload_b64"] = base64.b64encode(b"{}").decode("ascii") + "\n"
+    with pytest.raises(Refused, match="base64"):
+        wire.verify_envelope(encode(env, wire=True), expected_domain=wire.CURRENT_DOMAIN, pubkeys=pubkeys)
+
+
+# ---------------------------------------------------------------------------
+# 3. CURRENT.json transition & monotonicity invariants
+# ---------------------------------------------------------------------------
+
+def test_current_transition_monotonicity_conflicts_and_rebinding() -> None:
+    gv = _golden()
+    pubkeys = {k: v["pubkey_hex"] for k, v in gv["keys"].items()}
+    seed = bytes.fromhex(gv["keys"]["op-ed25519-2026-active"]["seed_hex"])
+
+    cur1_raw = gv["current_gen1"]["envelope_raw"].encode("utf-8")
+    _, cur1, _ = wire.verify_current(cur1_raw, pubkeys=pubkeys)
+    cur2_raw = gv["current_withdrawn"]["envelope_raw"].encode("utf-8")
+    _, cur2, _ = wire.verify_current(cur2_raw, pubkeys=pubkeys)
+
+    # Idempotent replay of identical bytes passes
+    wire.check_current_transition(cur1, cur1_raw, prior_current=cur1, prior_raw=cur1_raw)
+
+    # Equal control_seq with differing raw bytes -> hard conflict REFUSED!
+    conflict = copy.deepcopy(cur1)
+    conflict["notices"] = [{"notice_id": "n-conflict", "severity": "info", "text": "tampered at seq 1"}]
+    conflict_raw = wire.sign_envelope(conflict, domain=wire.CURRENT_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="conflict"):
+        wire.check_current_transition(conflict, conflict_raw, prior_current=cur1, prior_raw=cur1_raw)
+
+    # control_seq rollback -> REFUSED!
+    with pytest.raises(Refused, match="rollback"):
+        wire.check_current_transition(cur1, cur1_raw, prior_current=cur2, prior_raw=cur2_raw)
+
+    # Resurrecting withdrawn generation at higher control_seq -> REFUSED!
+    resurrect = copy.deepcopy(cur1)
+    resurrect["control_seq"] = 3
+    resurrect["minimum_generation"] = 1
+    resurrect_raw = wire.sign_envelope(resurrect, domain=wire.CURRENT_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="minimum_generation|resurrected"):
+        wire.check_current_transition(resurrect, resurrect_raw, prior_current=cur2, prior_raw=cur2_raw)
+
+    # Rebinding generation 1 to a different manifest_sha256 at higher control_seq -> REFUSED!
+    other_sha = "1" * 64
+    rebind = copy.deepcopy(cur1)
+    rebind["control_seq"] = 2
+    rebind["active_manifest_sha256"] = other_sha
+    rebind["manifest_prefix"] = f"g1-{other_sha[:12]}"
+    rebind_raw = wire.sign_envelope(rebind, domain=wire.CURRENT_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+    with pytest.raises(Refused, match="rebound"):
+        wire.check_current_transition(rebind, rebind_raw, prior_current=cur1, prior_raw=cur1_raw)
+
+
+# ---------------------------------------------------------------------------
+# 4. canonical_table_digest & live DuckDB 2.0.1 verify_signed_database
+# ---------------------------------------------------------------------------
+
+def test_canonical_table_digest_rejects_nonfinite() -> None:
+    with pytest.raises(Refused, match="nonfinite"):
+        wire.canonical_table_digest(["x"], [[float("nan")]])
+    with pytest.raises(Refused, match="nonfinite"):
+        wire.canonical_table_digest(["x"], [[float("inf")]])
+    with pytest.raises(Refused, match="nonfinite"):
+        wire.canonical_table_digest(["x"], [[Decimal("NaN")]])
+
+
+def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path) -> None:
+    pub = publish_generation(tmp_path / "remote", donor="tester", generation=1, compress_db=False)
+    manifest = pub["manifest"]
+    db_src = tmp_path / "remote" / "tester" / pub["manifest_prefix"] / "genome.duckdb"
+
+    def _copy_db(name: str) -> Path:
+        dst = tmp_path / f"{name}.duckdb"
+        dst.write_bytes(db_src.read_bytes())
+        return dst
+
+    # Positive control: clean DB passes; unguarded direct open refuses even on 0-row views!
+    with duckdb.connect(
+        str(db_src),
+        read_only=True,
+        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
+    ) as db:
+        st, sv = wire.verify_signed_database(manifest, db)
+        assert st == wire.REQUIRED_SIGNED_TABLES
+        assert sv == frozenset({"claims", "clinical_findings"})
+
+    # 0-row guarded view refusal when disabled_optimizers unset
+    empty_db = tmp_path / "empty.duckdb"
+    build_valid_duckdb(empty_db, claim_rows=[])
+    with duckdb.connect(str(empty_db), read_only=True) as unguarded:
+        for q in (
+            "SELECT * FROM claims",
+            "SELECT COUNT(*) FROM claims",
+            "SELECT EXISTS (SELECT 1 FROM claims)",
+        ):
+            with pytest.raises(duckdb.InvalidInputException, match="REFUSED"):
+                unguarded.execute(q).fetchall()
+    with duckdb.connect(str(db_src), read_only=True) as unguarded_pop:
+        for q in (
+            "SELECT * FROM clinical_findings",
+            "SELECT EXISTS (SELECT 1 FROM clinical_findings)",
+        ):
+            with pytest.raises(duckdb.InvalidInputException, match="REFUSED"):
+                unguarded_pop.execute(q).fetchall()
+
+    # Missing optimizer guard (strip one optimizer) -> REFUSED
+    for opt in ("", "statistics_propagation", "common_subplan"):
+        with (
+            duckdb.connect(str(db_src), read_only=True, config={"disabled_optimizers": opt}) as db,
+            pytest.raises(Refused, match="optimizer guard"),
+        ):
+            wire.verify_signed_database(manifest, db)
+
+    # Non-main user schema -> REFUSED
+    d = _copy_db("extra_schema")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("CREATE SCHEMA sneaky")
+        with pytest.raises(Refused, match="unexpected schema"):
+            wire.verify_signed_database(manifest, db)
+
+    # Tampered signed row -> REFUSED
+    d = _copy_db("tamper_row")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("UPDATE _internal_claims SET status = 'refused'")
+        with pytest.raises(Refused, match="digest mismatch"):
+            wire.verify_signed_database(manifest, db)
+
+    # Unlisted base table with signed_claim row -> REFUSED
+    d = _copy_db("unlisted_signed")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("CREATE TABLE sneaky_claims (id VARCHAR, evidence_tier VARCHAR)")
+        db.execute("INSERT INTO sneaky_claims VALUES ('x', 'signed_claim')")
+        with pytest.raises(Refused, match="unlisted signed table"):
+            wire.verify_signed_database(manifest, db)
+
+    # 0-row unlisted base table with DEFAULT 'signed_claim' -> REFUSED
+    d = _copy_db("unlisted_signed_default")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("CREATE TABLE sneaky_empty (id VARCHAR, evidence_tier VARCHAR DEFAULT 'signed_claim')")
+        with pytest.raises(Refused, match="unlisted signed table default"):
+            wire.verify_signed_database(manifest, db)
+
+    # Missing evidence_tier column on unsigned table -> REFUSED
+    d = _copy_db("missing_tier")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("CREATE TABLE bare_table (id VARCHAR)")
+        with pytest.raises(Refused, match="missing evidence_tier"):
+            wire.verify_signed_database(manifest, db)
+
+    # Signed table replaced by VIEW -> REFUSED
+    d = _copy_db("table_as_view")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("DROP VIEW clinical_findings; DROP VIEW claims; DROP TABLE _internal_withdrawals")
+        db.execute("CREATE VIEW _internal_withdrawals AS SELECT 'x' AS claim_id, false AS is_withdrawn, '' AS reason, 'signed_claim' AS evidence_tier")
+        with pytest.raises(Refused, match="missing signed table|replaced by view"):
+            wire.verify_signed_database(manifest, db)
+
+    # Modified signed view DDL -> REFUSED
+    d = _copy_db("modified_view")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute(
+            f"CREATE OR REPLACE VIEW clinical_findings AS {GUARD_CTE}"
+            "SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier "
+            "FROM main.claims AS c CROSS JOIN _guard"
+        )
+        with pytest.raises(Refused, match="DDL mismatch"):
+            wire.verify_signed_database(manifest, db)
+
+    # Unlisted core signed view (present in DB, missing from manifest_signed_views) -> REFUSED
+    d = _copy_db("unlisted_core_view")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute(
+            f"CREATE VIEW personal_prs AS {GUARD_CTE}"
+            "SELECT p.pgs_id, p.z_score FROM main._internal_prs AS p CROSS JOIN _guard"
+        )
+        with pytest.raises(Refused, match="unlisted core signed view"):
+            wire.verify_signed_database(manifest, db)
+
+    # Positive control: hyphenated catalog name (`g1-abcdef123456.duckdb` quoted by DuckDB 2.0.1!) PASSES
+    hyphen_db = tmp_path / "g1-abcdef123456.duckdb"
+    hyphen_db.write_bytes(db_src.read_bytes())
+    with duckdb.connect(
+        str(hyphen_db),
+        read_only=True,
+        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
+    ) as db:
+        st_h, sv_h = wire.verify_signed_database(manifest, db)
+        assert st_h == wire.REQUIRED_SIGNED_TABLES and sv_h == frozenset({"claims", "clinical_findings"})
+
+    # 0-row unlisted base table with DEFAULT ('signed_claim'::VARCHAR) -> REFUSED
+    d = _copy_db("unlisted_signed_cast_default")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("CREATE TABLE sneaky_cast (id VARCHAR, evidence_tier VARCHAR DEFAULT ('signed_claim'::VARCHAR))")
+        with pytest.raises(Refused, match="unlisted signed table default"):
+            wire.verify_signed_database(manifest, db)
+
+    # Rogue LEFT / RIGHT / FULL JOIN with _guard on preserved side -> REFUSED
+    d = _copy_db("rogue_left_join_guard")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute(
+            f"CREATE VIEW rogue_left_guard AS {GUARD_CTE}"
+            "SELECT coalesce(c.claim_id, 'forged') AS claim_id "
+            "FROM _guard LEFT JOIN main._internal_claims AS c ON length(c.claim_id) = _guard._ok"
+        )
+        db.execute(
+            f"CREATE VIEW rogue_full_guard AS {GUARD_CTE}"
+            "SELECT coalesce(c.claim_id, 'forged') AS claim_id "
+            "FROM main._internal_claims AS c FULL OUTER JOIN _guard ON length(c.claim_id) = _guard._ok"
+        )
+        cat = db.execute("SELECT current_database()").fetchone()[0]
+        with pytest.raises(Refused, match="LEFT JOIN|RIGHT JOIN"):
+            wire._verify_signed_view_plan(db, cat, "main", "rogue_left_guard", wire.REQUIRED_SIGNED_TABLES)
+        with pytest.raises(Refused, match="FULL JOIN"):
+            wire._verify_signed_view_plan(db, cat, "main", "rogue_full_guard", wire.REQUIRED_SIGNED_TABLES)
+
+    # Rogue view scanning unsigned table / UNION literal / UNION FROM _guard -> REFUSED
+    d = _copy_db("rogue_views")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute(
+            f"CREATE VIEW rogue_unsigned AS {GUARD_CTE}"
+            "SELECT n.note_id FROM main.donor_notes AS n CROSS JOIN _guard"
+        )
+        db.execute(
+            f"CREATE VIEW rogue_union_guard AS {GUARD_CTE}"
+            "SELECT c.claim_id FROM main._internal_claims AS c CROSS JOIN _guard "
+            "UNION ALL SELECT 'forged' FROM _guard"
+        )
+        cat = db.execute("SELECT current_database()").fetchone()[0]
+        for bad in ("rogue_unsigned", "rogue_union_guard"):
+            with pytest.raises(Refused):
+                wire._verify_signed_view_plan(db, cat, "main", bad, wire.REQUIRED_SIGNED_TABLES)
+
+
+# ---------------------------------------------------------------------------
+# 5. report_items/v2, changes.json, and pure-stdlib storage isolation
+# ---------------------------------------------------------------------------
+
+def test_verify_report_items_rejects_legacy_and_mismatches() -> None:
+    layout = "a" * 64
+    good = encode(
+        {
+            "schema_version": "report-items/v2",
+            "assays": ["lr_1", "sr_1"],
+            "layout_sha256": layout,
+            "paragraphs": [{"section": "s1", "items": [{"kind": "finding", "gene": "BRCA1"}]}],
+        },
+        wire=True,
+    )
+    wire.verify_report_items(good, expected_assays=["sr_1", "lr_1"], expected_layout_sha256=layout)
+
+    legacy = encode(
+        {
+            "schema_version": "report-items/v2",
+            "assays": ["sr_1"],
+            "layout_sha256": layout,
+            "paragraphs": [{"section": "s1", "items": [{"nested": {"kind": "legacy"}}]}],
+        },
+        wire=True,
+    )
+    with pytest.raises(Refused, match="legacy"):
+        wire.verify_report_items(legacy, expected_assays=["sr_1"], expected_layout_sha256=layout)
+
+
+def test_changes_v1_interval_matching() -> None:
+    raw = build_changes_doc(
+        donor_id="tester",
+        prev_gen=1,
+        prev_plan_sha="1" * 64,
+        prev_db_sha="a" * 64,
+        curr_gen=2,
+        curr_plan_sha="2" * 64,
+        curr_db_sha="b" * 64,
+    )
+    doc = decode_changes(raw)
+    assert matches_interval(
+        doc,
+        previous_generation=1,
+        previous_plan_sha256="1" * 64,
+        previous_db_sha256="a" * 64,
+        current_generation=2,
+        current_plan_sha256="2" * 64,
+        current_db_sha256="b" * 64,
+    )
+    assert not matches_interval(
+        doc,
+        previous_generation=1,
+        previous_plan_sha256="1" * 64,
+        previous_db_sha256="c" * 64,
+        current_generation=2,
+        current_plan_sha256="2" * 64,
+        current_db_sha256="b" * 64,
+    )
+
+
+def test_storage_module_has_zero_heavy_imports() -> None:
+    """`storage.py` stays pure stdlib so missing-runtime paths never crash on import."""
+    code = (
+        "import sys; import genome_sync.storage; "
+        "assert 'duckdb' not in sys.modules and 'cryptography' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

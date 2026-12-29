@@ -1,8 +1,7 @@
-"""Shell handoff. Bash holds the payload writer lock on FD 7 after capture."""
+"""Shell handoff: atomic lab replacement, SIGKILL rollback recovery, and temp-dir sweeping."""
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import signal
@@ -12,12 +11,9 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import updates
-from .controls import ERRORS, initialize
-from .journal import Journal
+from . import store
 from .storage import (
-    BASE,
-    SELECTOR,
+    GENERATIONS_DIR,
     Corrupt,
     Refused,
     canonical,
@@ -29,7 +25,6 @@ from .storage import (
     load,
     put,
     read,
-    regular,
     remove,
     require,
     sha,
@@ -38,38 +33,6 @@ from .storage import (
 
 ROLLBACK_MARKER = ".genome-rollback-keep"
 ROLLBACK_SCHEMA = "genome-sync-rollback/v1"
-
-
-def reuse_bundles(root, work):
-    """Copy a batch of reusable objects before starting the B2 worker queue."""
-    queue = work / "todo.tsv"
-    remaining = []
-    with (work / "local-hashes.tsv").open("a", encoding="utf-8") as verified:
-        for line in queue.read_text().splitlines():
-            action, remote, _, _, _, rel, codec, size, digest, source = line.split("\t")
-            if action != "reused-local" or not rel.startswith("results/"):
-                remaining.append(line)
-                continue
-            require(not exists(root / rel), "immutable destination already exists")
-            if codec == "zstd":
-                remote = "unverified"
-            try:
-                copy(
-                    root / source,
-                    root / rel,
-                    digest,
-                    sha1=None if remote == "unverified" else remote,
-                )
-            except (FileNotFoundError, Corrupt) as error:
-                raise Corrupt("Local copy changed. Run genome-sync again for a new estimate.") from error
-            proof = (
-                "activated_plan_logical_sha256_verified"
-                if codec == "zstd"
-                else "activated_plan_sha256_verified"
-            )
-            print(rel, size, remote, digest, proof, sep="\t", file=verified)
-    queue.write_text("".join(line + "\n" for line in remaining))
-
 
 _TERMINATION_SIGNALS = tuple(
     sig for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if sig is not None
@@ -139,6 +102,11 @@ def _has_old_backups(folder: Path) -> bool:
         return True  # Fail safe: preserve directory if unreadable.
 
 
+def _state_digest(root: Path) -> str | None:
+    p = store.state_path(root)
+    return sha(read(p)) if exists(p) else None
+
+
 def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
     """Recover any interrupted lab replacement in temp_dir. Return True only if safe to sweep."""
     marker = temp_dir / ROLLBACK_MARKER
@@ -160,12 +128,9 @@ def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
             and isinstance(meta.get("entries"), list),
             "invalid rollback marker",
         )
-        prior_sha = meta.get("prior_selector_sha256")
-        require(
-            prior_sha is None or isinstance(prior_sha, str),
-            "invalid prior selector digest",
-        )
-        current_sha = sha(read(root / SELECTOR)) if exists(root / SELECTOR) else None
+        prior_sha = meta.get("prior_state_sha256")
+        require(prior_sha is None or isinstance(prior_sha, str), "invalid prior state digest")
+        current_sha = _state_digest(root)
     except Exception as exc:  # noqa: BLE001 — fail safe: preserve unresolved rollback dir.
         print(
             f"genome-sync: warning: could not inspect rollback state in {temp_dir.name}: {exc}",
@@ -236,20 +201,13 @@ def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
 
     try:
         remove(marker)
-    except Exception:  # noqa: BLE001 — leave temp dir if marker could not be removed.
+    except Exception:  # noqa: BLE001
         return False
     return True
 
 
 def sweep_temp_dirs(root: Path, *, require_rollback_recovery: bool = False) -> bool:
-    """Recover interrupted lab replacements and sweep safe client-owned temp dirs.
-
-    Caller must hold the writer lock (`.genome-state/.lock`). When
-    `require_rollback_recovery` is True (before rewriting the selector outside
-    normal sync), refuse if any owned temp dir still has an unresolved
-    `.genome-rollback-keep` marker so a selector digest change cannot cause a
-    later sweep to discard pending `.old` backups.
-    """
+    """Recover interrupted lab replacements and sweep safe client-owned temp/staging dirs."""
     removed = False
     with directory(root) as fd:
         try:
@@ -261,7 +219,7 @@ def sweep_temp_dirs(root: Path, *, require_rollback_recovery: bool = False) -> b
                 if not _recover_temp_rollback(root, temp_dir):
                     if require_rollback_recovery and had_rollback_marker:
                         raise Refused(
-                            f"unresolved lab rollback in {name}; resolve before updating manifest"
+                            f"unresolved lab rollback in {name}; resolve before updating state"
                         )
                     continue
                 shutil.rmtree(name, dir_fd=fd)
@@ -269,20 +227,64 @@ def sweep_temp_dirs(root: Path, *, require_rollback_recovery: bool = False) -> b
         finally:
             if removed:
                 sync(fd)
+
+    # Also sweep orphaned `.staging-*` directories inside `generations/`.
+    gens_root = root / GENERATIONS_DIR
+    if gens_root.is_dir() and not gens_root.is_symlink():
+        with directory(gens_root) as gfd:
+            for name in sorted(os.listdir(gfd)):
+                if name.startswith(".staging-"):
+                    st = os.stat(name, dir_fd=gfd, follow_symlinks=False)
+                    if stat.S_ISDIR(st.st_mode):
+                        shutil.rmtree(name, dir_fd=gfd)
+                        removed = True
+            if removed:
+                sync(gfd)
     return removed
 
 
+def reuse_files(root: Path, work: Path) -> None:
+    """Copy a batch of reusable local files before starting the B2 worker queue."""
+    queue = work / "todo.tsv"
+    remaining = []
+    with (work / "local-hashes.tsv").open("a", encoding="utf-8") as verified:
+        for line in queue.read_text(encoding="utf-8").splitlines():
+            action, remote, _, _, _, rel, codec, size, digest, source = line.split("\t")
+            if action != "reused-local" or not rel.startswith("generations/"):
+                remaining.append(line)
+                continue
+            require(not exists(root / rel), "staging destination already exists")
+            if codec == "zstd":
+                remote = "unverified"
+            try:
+                copy(
+                    root / source,
+                    root / rel,
+                    digest,
+                    sha1=None if remote == "unverified" else remote,
+                )
+            except (FileNotFoundError, Corrupt) as error:
+                raise Corrupt("Local copy changed. Run genome-sync again for a new estimate.") from error
+            proof = (
+                "activated_plan_logical_sha256_verified"
+                if codec == "zstd"
+                else "activated_plan_sha256_verified"
+            )
+            print(rel, size, remote, digest, proof, sep="\t", file=verified)
+    queue.write_text("".join(line + "\n" for line in remaining), encoding="utf-8")
+
+
 @contextmanager
-def replacing(root, work, prior):
-    """Swap in the checked lab files. Put the old ones back unless the new selector was published."""
-    queue, kept = work / "replacements.tsv", []
-    rows = [line.split("\t") for line in queue.read_text().splitlines()] if queue.exists() else []
+def replacing(root: Path, work: Path):
+    """Atomically swap checked lab files; roll back unless `.genome-sync/state.json` advanced."""
+    queue = work / "replacements.tsv"
+    rows = [line.split("\t") for line in queue.read_text(encoding="utf-8").splitlines()] if queue.exists() else []
     if not rows:
         with _trap_termination():
             yield
         return
 
-    prior_selector_sha = sha(read(root / SELECTOR)) if exists(root / SELECTOR) else None
+    prior_state_sha = _state_digest(root)
     planned = []
     backup_groups: dict[Path, list[dict[str, str]]] = {}
     for rel, temporary_text in rows:
@@ -294,24 +296,20 @@ def replacing(root, work, prior):
         planned.append((target, temporary, old))
         backup_groups.setdefault(old.parent, []).append({"rel": rel, "backup": old.name})
 
-    # Record durable rollback metadata before moving any live lab file, so even
-    # SIGKILL prevents cleanup/sweep from destroying unresolved .old backups.
     for backup_dir, entries in backup_groups.items():
         put(
             backup_dir / ROLLBACK_MARKER,
             encode({
                 "schema": ROLLBACK_SCHEMA,
-                "prior_selector_sha256": prior_selector_sha,
+                "prior_state_sha256": prior_state_sha,
                 "entries": entries,
             }),
         )
 
+    kept = []
     with _trap_termination():
         try:
             for target, temporary, old in planned:
-                for path in (target, temporary):
-                    with regular(path) as source:
-                        sync(source.fileno())
                 with directory(target.parent) as fd, directory(old.parent) as backup_fd:
                     kept.append((old, target))
                     os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
@@ -322,183 +320,33 @@ def replacing(root, work, prior):
             yield
         except BaseException:
             with _defer_signals():
-                selector_indeterminate = False
                 try:
-                    unchanged = (load(root / SELECTOR) if exists(root / SELECTOR) else {}) == prior
-                except Exception as exc:  # noqa: BLE001 — fail-safe: attempt rollback if selector is unreadable.
-                    print(f"genome-sync: could not read selector during rollback: {exc}", file=sys.stderr)
+                    unchanged = _state_digest(root) == prior_state_sha
+                except Exception:  # noqa: BLE001
                     unchanged = True
-                    selector_indeterminate = True
-                failed_dirs: set[Path] = set()
                 if unchanged:
                     for old, target in reversed(kept):
-                        try:
-                            if not exists(old):
-                                continue
+                        if exists(old):
                             with directory(target.parent) as fd, directory(old.parent) as backup_fd:
                                 os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                                 sync(fd)
                                 sync(backup_fd)
-                        except Exception as exc:  # noqa: BLE001 — continue restoring remaining lab files.
-                            failed_dirs.add(old.parent)
-                            print(f"genome-sync: rollback failed for {target}: {exc}", file=sys.stderr)
                 else:
                     for old, _ in kept:
                         if exists(old):
-                            try:
-                                remove(old)
-                            except Exception as exc:  # noqa: BLE001 — shell cleanup can handle obsolete backups.
-                                print(
-                                    f"genome-sync: could not remove obsolete backup {old}: {exc}",
-                                    file=sys.stderr,
-                                )
+                            remove(old)
                 for backup_dir in backup_groups:
-                    keep_dir = (
-                        unchanged
-                        and (
-                            selector_indeterminate
-                            or backup_dir in failed_dirs
-                            or _has_old_backups(backup_dir)
-                        )
-                    )
-                    if not keep_dir:
+                    if not _has_old_backups(backup_dir):
                         marker = backup_dir / ROLLBACK_MARKER
                         if exists(marker):
-                            try:
-                                remove(marker)
-                            except Exception as exc:  # noqa: BLE001
-                                print(
-                                    f"genome-sync: could not clear rollback marker {marker}: {exc}",
-                                    file=sys.stderr,
-                                )
-                    else:
-                        print(
-                            f"genome-sync: preserving rollback backups in {backup_dir}",
-                            file=sys.stderr,
-                        )
+                            remove(marker)
             raise
         else:
             with _defer_signals():
                 for old, _ in kept:
                     if exists(old):
-                        try:
-                            remove(old)
-                        except Exception as exc:  # noqa: BLE001 — leave obsolete backup for sweep/cleanup.
-                            print(
-                                f"genome-sync: could not remove obsolete backup {old}: {exc}",
-                                file=sys.stderr,
-                            )
+                        remove(old)
                 for backup_dir in backup_groups:
                     marker = backup_dir / ROLLBACK_MARKER
                     if exists(marker):
-                        try:
-                            remove(marker)
-                        except Exception as exc:  # noqa: BLE001 — leave marker if unlink fails.
-                            print(
-                                f"genome-sync: could not clear rollback marker {marker}: {exc}",
-                                file=sys.stderr,
-                            )
-
-
-def run(action, destination, donor, scratch, only, exclude, dry, prune, *args):
-    root, work = Path(destination), Path(scratch)
-    results = only in ("", "results") and exclude != "results"
-    baseline = work / "prior.json"
-    if action in ("start", "initialize", "relist"):
-        if action == "initialize":
-            initialize(root, donor, dry=dry == "1")
-            print(root / BASE / ".lock")
-        if results and dry != "1":
-            # A damaged cursor cannot preempt recording new withdrawals.
-            try:
-                store = Journal(root, donor)
-                if action == "start":
-                    updates.start(store, work)
-                else:
-                    updates.begin(store, work, recapture=action == "relist")
-            except ERRORS as exc:
-                (work / "check-error").write_text(str(exc))
-        return
-    store = Journal(root, donor)
-    require(
-        os.path.samestat(os.fstat(7), (store.base / ".lock").lstat()),
-        "writer lock changed",
-    )
-    if action == "sweep":
-        # Writer lock FD 7 is held; recover any interrupted lab replacements and
-        # sweep only client-owned temp dirs with no unresolved rollback backups.
-        sweep_temp_dirs(root)
-        return
-    prior = load(baseline)
-    with store.visibility(exclusive=action == "unchanged"):
-        chain = store.replay()
-        if action == "unchanged":
-            require(load(store.selector) == prior and next(reversed(chain)) == (work / "anchor").read_text(),
-                    "local state changed")
-            state = updates.resolved(store, work, prior["active_results"], next(reversed(chain.values())))
-            if updates.unsettled(store):
-                from .activation import reopen
-                reopen(store, chain, prior)
-            updates.checked(store, state)
-            return
-    if action == "reuse":
-        reuse_bundles(root, work)
-        return
-    if action == "retain":
-        if prune != "1":
-            for rel in (work / "prunes.txt").read_text().splitlines():
-                if rel in prior["files"]:
-                    try:
-                        copy(
-                            root / rel,
-                            root / "_retained" / rel,
-                            prior["files"][rel]["sha256"],
-                        )
-                    except Corrupt:
-                        # Keep damaged bytes as well. The independent descriptor audit
-                        # compares against the original pin and marks them unavailable.
-                        with regular(root / rel) as source:
-                            observed = hashlib.file_digest(source, "sha256").hexdigest()
-                        copy(root / rel, root / "_retained" / rel, observed)
-                    except FileNotFoundError:
-                        continue
-        return
-    from .activation import garbage, prepare, publish
-
-    descriptor = load(Path(args[0]))
-    if action == "prepare":
-        if results:
-            for name, record in descriptor["active_results"].items():
-                old = prior.get("active_results", {}).get(name)
-                if old and old.get("install_id") == record["install_id"]:
-                    descriptor["active_results"][name] = old
-                else:
-                    prepare(root, descriptor, name, chain)
-        put(Path(args[0]), encode(descriptor))
-        return
-    require(action == "publish", "invalid transaction")
-    with replacing(root, work, prior):
-        publish(store, chain, prior, descriptor, results=results, work=work)
-    with store.visibility(True):
-        for rel in (work / "prunes.txt").read_text().splitlines():
-            if rel in prior.get("retained_files", {}) and (
-                prune == "1"
-                or rel.startswith("_retained/sources/")
-                and rel.removeprefix("_retained/") in descriptor["files"]
-                and rel not in descriptor["retained_files"]
-            ):
-                require(rel.startswith("_retained/"), "unsafe attic")
-            elif rel not in prior.get("files", {}) or rel.startswith("results/"):
-                continue
-            if exists(root / rel):
-                remove(root / rel, prune_to=root if rel.startswith("_retained/") else None)
-        if results:
-            garbage(store, descriptor, chain, warn_unowned=True)
-
-
-if __name__ == "__main__":
-    with _trap_termination():
-        try:
-            run(*sys.argv[1:])
-        except Exception as exc:
-            raise SystemExit(f"genome-sync: {exc}") from exc
+                        remove(marker)

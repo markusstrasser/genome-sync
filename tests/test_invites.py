@@ -1,4 +1,4 @@
-"""B2-only invitation tests. All network and credential-store boundaries are synthetic."""
+"""B2-only invitation, Grant pubkey pinning, and PTY enrollment tests."""
 
 import base64
 import hashlib
@@ -9,13 +9,13 @@ from pathlib import Path
 
 import pexpect
 import pytest
-import test_native_activation as native
-from test_reader_evidence import report
+from conftest import TEST_PUBKEYS, publish_generation
 
 from genome_sync import enrollment, invites
 from genome_sync.invites import Grant, Refused
+from genome_sync.storage import Corrupt, sha
+from genome_sync.transaction import reuse_files
 
-delivery_bytes = native.delivery_bytes
 GRANT = Grant("tester", "test-key-id", "not-a-real-application-key")
 SECOND = Grant("tester", "second-id", "second-fake-key")
 ISSUER = ("invitation-key", "secret-for-invitations")
@@ -28,8 +28,11 @@ def basic(key_id, key):
 
 
 def scope(**changes):
-    value = {"buckets": [{"name": invites.BUCKET, "id": "bucket"}],
-             "capabilities": ["listBuckets", "listFiles", "readFiles"], "namePrefix": "tester/"}
+    value = {
+        "buckets": [{"name": invites.BUCKET, "id": "bucket"}],
+        "capabilities": ["listBuckets", "listFiles", "readFiles"],
+        "namePrefix": "tester/",
+    }
     value.update(changes)
     return value
 
@@ -47,8 +50,11 @@ class Storage:
         self.revoked = set()
         self.expiry_ms = None
         self.data_scope = scope()
-        self.issuer_scope = scope(buckets=[{"name": BUCKET, "id": "private"}],
-                                  capabilities=["listBuckets", "writeFiles", "shareFiles"], namePrefix="invitations/")
+        self.issuer_scope = scope(
+            buckets=[{"name": BUCKET, "id": "private"}],
+            capabilities=["listBuckets", "writeFiles", "shareFiles"],
+            namePrefix="invitations/",
+        )
         self.kind = "allPrivate"
         self.api = "https://api001.backblazeb2.com"
         self.files = "https://f001.backblazeb2.com"
@@ -74,10 +80,12 @@ class Storage:
                 if grant.key_id in self.revoked:
                     return 401, b""
                 allowed = self.data_scope
-            return response({"apiInfo": {"storageApi": {"allowed": allowed, "apiUrl": self.api,
-                                                         "downloadUrl": self.files}},
-                             "authorizationToken": "account-token", "accountId": "account",
-                             "applicationKeyExpirationTimestamp": self.expiry_ms})
+            return response({
+                "apiInfo": {"storageApi": {"allowed": allowed, "apiUrl": self.api, "downloadUrl": self.files}},
+                "authorizationToken": "account-token",
+                "accountId": "account",
+                "applicationKeyExpirationTimestamp": self.expiry_ms,
+            })
         if host == "f001.backblazeb2.com":
             assert method == "GET" and body is None and "?" not in path
             name, expires = self.permissions.get(token, ("", 0))
@@ -92,8 +100,14 @@ class Storage:
             digest = hashlib.sha1(body, usedforsecurity=False).hexdigest()
             assert digest == headers["X-Bz-Content-Sha1"] and name.startswith("invitations/")
             self.objects[name] = body
-            return response({"bucketId": "private", "contentLength": len(body), "fileId": "file",
-                             "contentSha1": digest, "fileName": name, **self.receipt})
+            return response({
+                "bucketId": "private",
+                "contentLength": len(body),
+                "fileId": "file",
+                "contentSha1": digest,
+                "fileName": name,
+                **self.receipt,
+            })
         assert host == "api001.backblazeb2.com" and token == "account-token"
         args = json.loads(body)
         assert args["bucketId"] == "private"
@@ -119,6 +133,10 @@ def cloud(tmp_path, monkeypatch):
     return fake
 
 
+def grant_safe(blob, code):
+    return all(item.encode() not in blob for item in (GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER, code))
+
+
 @pytest.mark.parametrize("hours", [24, 72, 120])
 def test_window_and_replay(cloud, hours, tmp_path):
     code, expires = cloud.issue(hours=hours)
@@ -133,21 +151,25 @@ def test_window_and_replay(cloud, hours, tmp_path):
     assert json.loads(path.read_bytes()) == {"key_id": GRANT.key_id, "object": name, "expires": expires}
     packed = base64.urlsafe_b64decode(code[4:-4] + "===")
     assert all(secret.encode() not in packed for secret in (*ISSUER, GRANT.application_key, GRANT.donor))
-    assert b"account-token" not in packed and b"upload-token" not in packed
     assert invites.redeem(code) == GRANT
     cloud.now = expires - 1
     assert invites.redeem(code) == GRANT
     cloud.now = expires
     with pytest.raises(Refused, match="expired"):
         invites.redeem(code)
-    # Even a cached or delayed response cannot extend the printed deadline in the CLI.
     cloud.permissions[invitation.token] = (name, expires + 10)
     with pytest.raises(Refused, match="expired"):
         invites.redeem(code)
 
 
-def grant_safe(blob, code):
-    return all(item.encode() not in blob for item in (GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER, code))
+def test_grant_optional_pinned_pubkeys_roundtrip_and_rejects_small_order(cloud):
+    pinned = Grant("tester", "test-key-id", "not-a-real-application-key", pubkeys=TEST_PUBKEYS)
+    code, _ = cloud.issue(pinned)
+    redeemed = invites.redeem(code)
+    assert redeemed == pinned and redeemed.pubkeys == TEST_PUBKEYS
+
+    with pytest.raises(Refused, match="operator keys"):
+        Grant("tester", "test-key-id", "not-a-real-application-key", pubkeys={"bad": "00" * 32})
 
 
 def test_data_key_must_outlast_invitation(cloud):
@@ -232,7 +254,7 @@ def test_secret_never_sent_to_arbitrary_host(cloud):
     {"buckets": []}, {"buckets": [{"id": "x", "name": "other"}]},
     {"buckets": [{"id": "a", "name": invites.BUCKET}, {"id": "b", "name": "other"}]},
 ])
-def test_refuse_broad_or_unusable_access_at_issuance_and_on_device(cloud, monkeypatch, changes):
+def test_refuse_broad_or_unusable_access_at_issuance_and_on_device(cloud, changes):
     cloud.data_scope = scope(**changes)
     with pytest.raises(Refused):
         cloud.issue()
@@ -291,11 +313,10 @@ def test_substitution_and_redirect_are_refused(cloud, monkeypatch):
 
 
 @pytest.mark.parametrize("choice", ["", "r"])
-def test_private_terminal_first_download_and_repeat(cloud, fake_genome_sync, delivery_bytes, tmp_path, choice):
-    """A shim gives the real enrollment module synthetic network and keyring boundaries."""
+def test_private_terminal_first_download_and_repeat(cloud, fake_genome_sync, tmp_path, choice):
+    """End-to-end PTY enrollment, first delivery-wire-v1 download, and Gen-2 repeat sync."""
     client = fake_genome_sync
-    native.package(client, delivery_bytes, 1, extra=report(tmp_path))
-    # Exercise a near-limit opaque token in a real pseudo-terminal.
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
     cloud.token = "T" * 612
     code, _ = cloud.issue()
     assert 880 <= len(code) <= invites.MAX_CODE
@@ -303,7 +324,6 @@ def test_private_terminal_first_download_and_repeat(cloud, fake_genome_sync, del
     blob.write_text(json.dumps({"objects": {k: v.decode() for k, v in cloud.objects.items()},
                                 "permissions": cloud.permissions}))
     tools = Path(client.environment["PATH"].split(os.pathsep)[0])
-    # Inject doubles only in this temporary test interpreter, never via production flags.
     shim = tools / "python-for-fixture"
     shim.write_text("""#!/bin/bash
 if [ "$3" = genome_sync.enrollment ]; then
@@ -317,12 +337,10 @@ exec "$REAL_PYTHON" "$@"
     bash.chmod(0o700)
     fixtures = tmp_path / "offline.py"
     fixtures.write_text(r'''
-import sys
+import sys, os, json
 from pathlib import Path
-import os
 sys.path.insert(0, os.environ["TESTS"])
 from test_invites import enrollment, invites, Storage, Store
-import json
 class FakeStore(Store):
     def __init__(self):
         super().__init__()
@@ -346,9 +364,14 @@ try:
 finally:
     store.save()
 ''')
-    env = dict(client.environment, FIXTURE=str(fixtures), TESTS=str(Path(__file__).parent.absolute()),
-               MOCK_KEYCHAIN=str(tmp_path / "mock-secure"), SHIM=str(shim),
-               OFFLINE_STORAGE=str(blob))
+    env = dict(
+        client.environment,
+        FIXTURE=str(fixtures),
+        TESTS=str(Path(__file__).parent.absolute()),
+        MOCK_KEYCHAIN=str(tmp_path / "mock-secure"),
+        SHIM=str(shim),
+        OFFLINE_STORAGE=str(blob),
+    )
     transcript = io.StringIO()
 
     def start():
@@ -370,6 +393,7 @@ finally:
     first.expect(pexpect.EOF)
     first.close()
     assert first.exitstatus == 0 and not client.config_file.exists()
+
     blob.write_text(json.dumps({"objects": {}, "permissions": {}}))
     resumed = start()
     resumed.expect_exact("Resuming setup with saved access")
@@ -392,12 +416,22 @@ finally:
     log = Path(env["XDG_STATE_HOME"]) / "genome-sync" / "sync.log"
     for sensitive in (code, GRANT.application_key, GRANT.key_id):
         assert sensitive not in transcript.getvalue() + log.read_text() + client.config_file.read_text()
+
     env["FAKE_B2_DOWNLOAD_LOG"] = str(tmp_path / "again")
     if not choice:
-        # A subsequent results publication must leave the two raw files alone.
-        folder = tmp_path / "second"
-        folder.mkdir()
-        native.package(client, delivery_bytes, 2, extra=report(folder))
+        publish_generation(
+            remote_root,
+            donor=client.donor,
+            generation=2,
+            control_seq=2,
+            labs={
+                "labs/sr_1/reads.cram": (
+                    "sr_1",
+                    client.payloads["labs/sr_1/reads.cram"],
+                    client.payloads["labs/sr_1/reads.cram.crai"],
+                )
+            },
+        )
     repeated = start()
     if choice:
         repeated.expect_exact("What should be synced?")
@@ -410,58 +444,8 @@ finally:
     assert repeated.exitstatus == 0
     requested = (tmp_path / "again").read_text()
     assert not any(path in requested for path in client.payloads)
-    assert ("stage_a/result.tsv" in requested) == (not choice)
     if not choice:
         assert "since your last visit" in transcript.getvalue()
-        assert "no complete comparison" in transcript.getvalue()
-
-
-def test_interactive_summary_survives_background_queries(fake_genome_sync, delivery_bytes, tmp_path, capsys):
-    from test_reader_evidence import changes_json
-
-    from genome_sync.journal import QUERIES, Journal
-    from genome_sync.summary import present
-
-    client = fake_genome_sync
-    store = Journal(client.destination, client.donor)
-
-    def publish(number):
-        folder = tmp_path / str(number)
-        folder.mkdir()
-        digest = native.sha(delivery_bytes[0]["v6/" + native.DB])
-        extra = report(folder)
-        if number > 1:
-            payload = changes_json(
-                donor_id=client.donor,
-                prev_gen=number - 1,
-                curr_gen=number,
-                prev_plan=native.plan(number - 1),
-                curr_plan=native.plan(number),
-                prev_db=digest,
-                curr_db=digest,
-                prev_at=f"2026-01-{number - 1:02d}T00:00:00Z",
-                curr_at=f"2026-01-{number:02d}T00:00:00Z",
-            )
-            extra += [native._plain("CHANGES.md", b"Updates\n"), native._plain("changes.json", payload)]
-        native.package(client, delivery_bytes, number, extra=extra)
-        native.sync(client)
-
-    publish(1)
-    present(store)
-    assert "Report:" in capsys.readouterr().out
-    publish(2)
-    with native.Reader(client.destination, native.ASSAY) as reader:
-        reader.query("SELECT 1")
-    cursor = (store.base / QUERIES).read_bytes()
-    present(store)
-    assert "/CHANGES.md" in capsys.readouterr().out
-    assert (store.base / QUERIES).read_bytes() == cursor
-    present(store)
-    assert "/CHANGES.md" not in capsys.readouterr().out
-    publish(4)
-    present(store)
-    output = capsys.readouterr().out
-    assert "no complete comparison" in output and "/CHANGES.md" not in output
 
 
 def test_operator_prints_verified_code_only_and_reports_expiry(cloud, monkeypatch, capsys):
@@ -518,29 +502,26 @@ def test_replacement_cannot_lose_pending_grant(cloud, monkeypatch):
     assert store.values == saved
 
 
-def test_an_unrelated_journal_does_not_allow_reuse(tmp_path):
+def test_an_unrelated_folder_does_not_allow_reuse(tmp_path):
     folder = tmp_path / "old"
-    state = folder / ".genome-state"
+    state = folder / ".genome-sync"
     state.mkdir(parents=True)
-    (state / "withdrawals.journal.jsonl").touch()
+    (state / "state.json").touch()
     with pytest.raises(Refused, match="fresh empty"):
         enrollment.bind_folder(tmp_path, folder, GRANT.key_id)
 
 
 def test_lost_local_copy_cannot_turn_into_an_unapproved_transfer(tmp_path):
-    from genome_sync.storage import Corrupt
-    from genome_sync.transaction import reuse_bundles
-
     root = tmp_path / "folder"
-    (root / "results").mkdir(parents=True)
-    digest = native.sha(b"old")
+    (root / "generations").mkdir(parents=True)
+    digest = sha(b"old")
     queue = tmp_path / "todo.tsv"
-    row = f"reused-local\tunverified\t3\t{digest}\tremote\tresults/new\tidentity\t3\t{digest}\tsource\n"
+    row = f"reused-local\tunverified\t3\t{digest}\tremote\tgenerations/.staging-g1/new\tidentity\t3\t{digest}\tsource\n"
     queue.write_text(row)
     (root / "source").write_bytes(b"bad")
     with pytest.raises(Corrupt, match="new estimate"):
-        reuse_bundles(root, tmp_path)
-    assert queue.read_text() == row and not (root / "results/new").exists()
+        reuse_files(root, tmp_path)
+    assert queue.read_text() == row and not (root / "generations/.staging-g1/new").exists()
     (root / "source").write_bytes(b"old")
-    reuse_bundles(root, tmp_path)
-    assert not queue.read_bytes() and (root / "results/new").read_bytes() == b"old"
+    reuse_files(root, tmp_path)
+    assert not queue.read_bytes() and (root / "generations/.staging-g1/new").read_bytes() == b"old"

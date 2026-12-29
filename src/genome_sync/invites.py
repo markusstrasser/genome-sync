@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .activation import BUCKET
+from .storage import BUCKET
 
 RIGHTS = {"listBuckets", "listFiles", "readFiles"}
 ISSUER_RIGHTS = {"listBuckets", "writeFiles", "shareFiles"}
@@ -54,11 +54,19 @@ class Grant:
     donor: str
     key_id: str
     application_key: str
+    pubkeys: dict[str, str] | None = None
 
     def __post_init__(self):
         if not (isinstance(self.donor, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", self.donor)):
             raise Refused("Invalid delivery identifier.")
         _credentials(self.key_id, self.application_key)
+        if self.pubkeys is not None:
+            from .wire import validate_pubkeys
+
+            try:
+                validate_pubkeys(self.pubkeys)
+            except Exception:  # noqa: BLE001
+                raise Refused("Invalid pinned operator keys in invitation.") from None
 
 
 def request(host, method, path, *, body=None, headers=None):
@@ -233,7 +241,10 @@ def issue(grant, issuer_id, issuer_key, hours=DEFAULT_HOURS):
     if data_expiry_ms is not None and data_expiry_ms <= expires * 1000:
         raise Refused("Use a data key valid beyond the invitation deadline.")
     _reserve(grant.key_id, name, expires)
-    data = json.dumps({"expires": expires, "grant": asdict(grant)}).encode()
+    grant_payload = asdict(grant)
+    if grant_payload.get("pubkeys") is None:
+        grant_payload.pop("pubkeys", None)
+    data = json.dumps({"expires": expires, "grant": grant_payload}).encode()
     sealed = Fernet(base64.urlsafe_b64encode(key)).encrypt(data)
     sha1 = hashlib.sha1(sealed, usedforsecurity=False).hexdigest()
     result = _json(url.netloc, "POST", url.path + ("?" + url.query if url.query else ""), body=sealed,

@@ -1,4 +1,4 @@
-"""Local POSIX primitives shared by the writer and leased readers."""
+"""Local POSIX primitives shared by sync, store, and stateless query."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 import unicodedata
@@ -17,14 +16,19 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-SELECTOR = ".genome-manifest.json"
-HISTORY = ".genome-withdrawals.json"
-# This directory owns the withdrawal journal and locks across delivery formats.
-BASE = ".genome-state"
+BUCKET = "computational-genomics"
+STATE_DIR = ".genome-sync"
+CURRENT_FILE = "CURRENT.json"
+STATE_FILE = "state.json"
+CONTROL_LOCK = "control.lock"
+GC_LOCK = "gc.lock"
+GENERATIONS_DIR = "generations"
+RETAINED_DIR = "_retained"
 DB = "genome.duckdb"
 GUIDE = "START_HERE.md"
-SCHEMA = 8
-REPORT = "results/donor_report.txt"
+REPORT = "donor_report.txt"
+EVIDENCE_GUIDE = "EVIDENCE.md"
+
 RESERVED_ASSAY_IDS = frozenset({
     "_retained",
     "activations",
@@ -35,28 +39,22 @@ RESERVED_ASSAY_IDS = frozenset({
     "results",
     "sources",
 })
+RESERVED_ROOT_NAMES = frozenset({
+    STATE_DIR.casefold(),
+    GENERATIONS_DIR.casefold(),
+    RETAINED_DIR.casefold(),
+    GUIDE.casefold(),
+    REPORT.casefold(),
+    EVIDENCE_GUIDE.casefold(),
+    "current",
+    ".ds_store",
+    ".genome-manifest.json",
+    ".genome-withdrawals.json",
+    ".genome-state",
+})
 TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
-LEGACY_TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9]{6}")
 TEMP_MARKER = ".genome-sync-temp"
 TEMP_MARKER_BYTES = b"genome-sync-temp/v1\n"
-PRIVATE = {
-    BASE,
-    HISTORY,
-    SELECTOR,
-    "_retained",
-    GUIDE.casefold(),
-    ".ds_store",
-    "current",
-    ".lock",
-    ".visibility",
-    "withdrawals.journal.jsonl",
-    "withdrawals.pending.json",
-    "generation.json",
-    "withdrawals.json",
-    "generations",
-    "install.json",
-    ".reader.lock",
-}
 
 
 class Refused(RuntimeError):
@@ -71,7 +69,7 @@ class Corrupt(Refused):
     """A regular file no longer has its recorded content."""
 
 
-def sync(fd):
+def sync(fd: int) -> None:
     if sys.platform == "darwin" and hasattr(fcntl, "F_FULLFSYNC"):
         try:
             fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
@@ -87,65 +85,73 @@ def sync(fd):
     os.fsync(fd)
 
 
-def require(ok, message):
+def require(ok: object, message: str) -> None:
     if not ok:
         raise Refused(message)
 
 
-def encode(obj, *, wire=False):
+def encode(obj: object, *, wire: bool = False) -> bytes:
     return json.dumps(
         obj,
         ensure_ascii=not wire,
         sort_keys=True,
         allow_nan=False,
         separators=(",", ":"),
-    ).encode()
+    ).encode("utf-8")
 
 
-def sha(data):
+def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def digest(obj):
+def digest(obj: object) -> str:
     return sha(encode(obj))
 
 
-def decode(data):
+def decode(data: bytes | str):
     def unique(items):
         obj = dict(items)
         require(len(items) == len(obj), "duplicate JSON key")
         return obj
 
+    def reject_constant(token: str):
+        raise ValueError(f"nonfinite JSON constant {token!r}")
+
     try:
-        obj = json.loads(data, object_pairs_hook=unique)
+        obj = json.loads(data, object_pairs_hook=unique, parse_constant=reject_constant)
         encode(obj, wire=True)  # reject nonfinite numbers and lone surrogates
         return obj
+    except Refused:
+        raise
     except (UnicodeError, ValueError) as exc:
         raise Refused("invalid JSON") from exc
 
 
-def fields(obj, keys):
+def fields(obj: object, keys: str) -> None:
     require(
         isinstance(obj, dict) and set(obj) == set(keys.split()),
         f"expected fields {keys}",
     )
 
 
-def integer(n, minimum=0):
+def integer(n: object, minimum: int = 0) -> int:
     require(type(n) is int and n >= minimum, "invalid integer")
+    assert isinstance(n, int)
     return n
 
 
-def hexdigest(text, length=64):
+def hexdigest(text: object, length: int = 64) -> str:
     require(
-        isinstance(text, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", text),
+        isinstance(text, str) and re.fullmatch(f"[0-9a-f]{{{length}}}", text) is not None,
         "invalid hex digest",
     )
+    assert isinstance(text, str)
     return text
 
 
-def instant(text):
+def instant(text: object) -> datetime:
     require(isinstance(text, str), "invalid timestamp")
+    assert isinstance(text, str)
     try:
         value = datetime.fromisoformat(text)
     except ValueError as exc:
@@ -154,70 +160,38 @@ def instant(text):
     return value
 
 
-def segment(value):
+def segment(value: object) -> str:
     require(
         isinstance(value, str)
-        and re.fullmatch(r"[A-Za-z0-9._-]+", value)
+        and re.fullmatch(r"[A-Za-z0-9._-]+", value) is not None
         and value not in (".", ".."),
         "noncanonical identifier",
     )
+    assert isinstance(value, str)
     return value
 
 
-def canonical(path, *, bound=True, selected=True):
+def canonical(path: object, *, bound: bool = True, selected: bool = True) -> str:
     require(
         isinstance(path, str)
+        and bool(path)
+        and "\0" not in path
         and (not selected or path.isprintable())
         and "\\" not in path
         and (not bound or not set(path) & set("*?[]{}"))
         and all(part and part not in (".", "..") for part in path.split("/")),
         f"noncanonical path {path!r}",
     )
+    assert isinstance(path, str)
     return path
 
 
-def alias(name):
+def alias(name: str) -> str:
     return unicodedata.normalize("NFD", name).casefold()
 
 
-def remote_path(path, *, bound=True, suffix=False, selected=True):
-    parts = canonical(path, bound=bound, selected=selected).split("/")
-    # Native signed sidecars have the same basenames as client state. Only
-    # exact leaves inside the verified inner inventory may take those names.
-    native = parts if suffix else parts[2:] if parts[0] == "results" else []
-    sidecar = native in (["v6", GUIDE], ["v6", "withdrawals.journal.jsonl"])
-    for index, part in enumerate(parts):
-        if sidecar and index == len(parts) - 1:
-            continue
-        if not bound and (index or suffix):
-            continue
-        require(
-            alias(part) not in PRIVATE and not alias(part).startswith(".genome-"),
-            f"reserved client path {path}",
-        )
-    return path
-
-
-def section_of(path):
-    section, sep, rest = path.partition("/")
-    require(sep and rest and section in {"labs", "results", "sources"}, f"unknown section in path {path!r}")
-    return "lab" if section == "labs" else "results"
-
-
-def source_path(logical_path, logical_sha256):
-    """A shared object name binds the decoded bytes across every installation."""
-    parts = remote_path(logical_path, suffix=True).split("/")
-    digest = hexdigest(logical_sha256)
-    require(
-        parts == ["sources", "papers", digest + ".pdf"]
-        or len(parts) == 4 and parts[:3] == ["sources", "documents", digest],
-        "invalid source path or digest",
-    )
-    return logical_path
-
-
-def distinct(paths, *, bound=True):
-    seen = {}
+def distinct(paths, *, bound: bool = True) -> None:
+    seen: dict[str, str] = {}
     for path in paths:
         prefix = ""
         for part in canonical(path, bound=bound).split("/"):
@@ -227,8 +201,17 @@ def distinct(paths, *, bound=True):
             )
 
 
+def section_of(path: str) -> str:
+    section, sep, rest = path.partition("/")
+    require(
+        bool(sep and rest and section in {"labs", "generations", "results"}),
+        f"unknown section in path {path!r}",
+    )
+    return "lab" if section == "labs" else "results"
+
+
 @contextmanager
-def directory(path: Path, create=False):
+def directory(path: Path, create: bool = False):
     """Walk from / without following even intermediate symlinks."""
     require(path.is_absolute() and ".." not in path.parts, "unsafe local path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -252,12 +235,12 @@ def directory(path: Path, create=False):
         os.close(fd)
 
 
-def mkdir(path):
+def mkdir(path: Path) -> None:
     with directory(path, True):
         pass
 
 
-def exists(path):
+def exists(path: Path) -> bool:
     try:
         with directory(path.parent) as fd:
             found = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
@@ -267,7 +250,7 @@ def exists(path):
         return False
 
 
-def regular(path, flags=os.O_RDONLY):
+def regular(path: Path, flags: int = os.O_RDONLY):
     with directory(path.parent) as fd:
         leaf = os.open(
             path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd
@@ -289,7 +272,7 @@ def regular(path, flags=os.O_RDONLY):
             raise
 
 
-def lock(path, mode):
+def lock(path: Path, mode: int):
     handle = regular(path)
     try:
         fcntl.flock(handle, mode)
@@ -302,18 +285,18 @@ def lock(path, mode):
         raise
 
 
-def read(path, expected=None):
+def read(path: Path, expected: str | None = None) -> bytes:
     with regular(path) as source:
         data = source.read()
     require(expected is None or sha(data) == expected, f"SHA-256 mismatch {path.name}")
     return data
 
 
-def load(path):
+def load(path: Path):
     return decode(read(path))
 
 
-def check(path, expected, size=None):
+def check(path: Path, expected: str, size: int | None = None) -> None:
     with regular(path) as source:
         require(
             size is None or os.fstat(source.fileno()).st_size == size,
@@ -325,7 +308,7 @@ def check(path, expected, size=None):
         )
 
 
-def remove(path, *, prune_to=None):
+def remove(path: Path, *, prune_to: Path | None = None) -> None:
     with directory(path.parent) as fd:
         os.unlink(path.name, dir_fd=fd)
         sync(fd)
@@ -345,7 +328,7 @@ def remove(path, *, prune_to=None):
 
 
 @contextmanager
-def atomic(path, mode=0o600):
+def atomic(path: Path, mode: int = 0o600):
     with directory(path.parent, True) as parent:
         name = ".genome-temp-" + uuid.uuid4().hex
         fd = os.open(
@@ -373,13 +356,13 @@ def atomic(path, mode=0o600):
             raise
 
 
-def put(path, data, mode=0o600):
+def put(path: Path, data: bytes, mode: int = 0o600) -> None:
     with atomic(path, mode) as output:
         output.write(data)
 
 
 @contextmanager
-def staged_put(path, data, mode=0o600):
+def staged_put(path: Path, data: bytes, mode: int = 0o600):
     """Write and fsync replacement bytes to a temp file, renaming only when committed."""
     with directory(path.parent, True) as parent:
         name = ".genome-temp-" + uuid.uuid4().hex
@@ -463,19 +446,7 @@ def is_owned_temp_path(path: Path) -> bool:
         return False
 
 
-def is_legacy_temp_path(path: Path) -> bool:
-    """True only for a non-symlink dir matching the legacy 6-alnum mktemp shape."""
-    if not LEGACY_TEMP_DIR_NAME.fullmatch(path.name):
-        return False
-    try:
-        with directory(path.parent) as parent_fd:
-            info = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-            return stat.S_ISDIR(info.st_mode)
-    except (OSError, Refused):
-        return False
-
-
-def copy(source, target, expected, mode=0o400, *, sha1=None):
+def copy(source: Path, target: Path, expected: str, mode: int = 0o400, *, sha1: str | None = None) -> None:
     with regular(source) as src, atomic(target, mode) as out:
         h = hashlib.sha256()
         transport = hashlib.sha1(usedforsecurity=False) if sha1 else None
@@ -490,44 +461,7 @@ def copy(source, target, expected, mode=0o400, *, sha1=None):
             raise Corrupt(f"SHA-1 mismatch {source.name}")
 
 
-def _clone(fd, parent, name):
-    if sys.platform != "darwin":
-        return False
-    import ctypes
-
-    # Darwin clonefile(2). Use the open source descriptor, never reopen its path.
-    clone = ctypes.CDLL(None, use_errno=True).fclonefileat
-    clone.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
-    if clone(fd, parent, os.fsencode(name), 0x0002) == 0:  # CLONE_NOOWNERCOPY
-        return True
-    error = ctypes.get_errno()
-    if error in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP):
-        return False
-    raise OSError(error, os.strerror(error))
-
-
-def private_copy(source, target, expected):
-    """One disposable reader snapshot in a fresh, private temporary directory."""
-    with regular(source) as src, directory(target.parent) as parent:
-        # A clone owns a separate inode. Neither path needs a durability barrier.
-        output = None
-        if not _clone(src.fileno(), parent, target.name):
-            output = regular(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        try:
-            if output is not None:
-                with output:
-                    shutil.copyfileobj(src, output, 1 << 20)
-            # Hash exactly the private file that DuckDB or tabix will read.
-            with regular(target) as captured:
-                os.fchmod(captured.fileno(), 0o400)
-                if hashlib.file_digest(captured, "sha256").hexdigest() != expected:
-                    raise Corrupt(f"SHA-256 mismatch {source.name}")
-        except BaseException:
-            os.unlink(target.name, dir_fd=parent)
-            raise
-
-
-def children(folder):
+def children(folder: Path):
     """Ignore Finder metadata only when it is a regular file."""
     with directory(folder) as fd:
         for name in os.listdir(fd):
@@ -536,8 +470,8 @@ def children(folder):
                 yield folder / name
 
 
-def members(path):
-    def walk(folder):
+def members(path: Path) -> set[str]:
+    def walk(folder: Path):
         with directory(folder) as fd:
             for name in os.listdir(fd):
                 item = os.stat(name, dir_fd=fd, follow_symlinks=False)

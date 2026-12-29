@@ -12,23 +12,62 @@ import shlex
 import shutil
 import stat
 import sys
+import tempfile
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
+import duckdb
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from genome_sync import wire
+from genome_sync.changes import CHANGES_SCHEMA_VERSION
+from genome_sync.storage import DB, REPORT, encode, sha
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 SETUP_KEYS = {
     "B2_APPLICATION_KEY_ID": "setup-key-id",
     "B2_APPLICATION_KEY": "setup-application-key",
 }
 
+TEST_ACTIVE_SEED = bytes.fromhex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+TEST_BACKUP_SEED = bytes.fromhex("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")
+TEST_ACTIVE_KEY_ID = "op-ed25519-2026-active"
+TEST_BACKUP_KEY_ID = "op-ed25519-2026-backup"
+TEST_PUBKEYS: dict[str, str] = {
+    TEST_ACTIVE_KEY_ID: Ed25519PrivateKey.from_private_bytes(TEST_ACTIVE_SEED)
+    .public_key()
+    .public_bytes(Encoding.Raw, PublicFormat.Raw)
+    .hex(),
+    TEST_BACKUP_KEY_ID: Ed25519PrivateKey.from_private_bytes(TEST_BACKUP_SEED)
+    .public_key()
+    .public_bytes(Encoding.Raw, PublicFormat.Raw)
+    .hex(),
+}
+
+GUARD_CTE = (
+    "WITH _guard AS MATERIALIZED ("
+    "SELECT CASE WHEN ("
+    "list_contains(string_split(current_setting('disabled_optimizers'), ','), 'statistics_propagation') "
+    "AND list_contains(string_split(current_setting('disabled_optimizers'), ','), 'common_subplan')"
+    ") THEN 1 ELSE error("
+    "'REFUSED: Run SET disabled_optimizers=''statistics_propagation,common_subplan''; "
+    "before querying genome.duckdb (prevents silent wrong rows in DuckDB #29456/#30706).'"
+    ") END AS _ok) "
+)
+
 SEEDS = pytest.StashKey[tuple[Path, str]]()
 WORKER_SEEDS = pytest.StashKey[Path]()
 FAKES = pytest.StashKey[Path]()
 CLEAN_EXIT = pytest.StashKey[bool]()
-
 _ACTIVE_CONFIG: pytest.Config | None = None
 
 
@@ -39,7 +78,6 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_configure_node(node) -> None:
-    """Give local popen xdist workers a per-run UUID seed directory under the controller's basetemp."""
     config = node.config
     if getattr(config.option, "collectonly", False):
         return
@@ -123,7 +161,6 @@ def parse_bucket_key(uri: str, *, allow_trailing_slash: bool) -> str:
         raise SystemExit("fake uvx received the wrong bucket")
     raw = uri.removeprefix(BUCKET_PREFIX)
     key = raw[:-1] if allow_trailing_slash and raw.endswith("/") else raw
-    # B2 compares keys as text. A folder would treat "a//b" and "a/./b" as "a/b".
     if not key or {"", ".", ".."} & set(key.split("/")):
         raise SystemExit(f"fake B2 has no object with the key {raw!r}")
     return key
@@ -170,15 +207,9 @@ if arguments[:3] == ["ls", "--recursive", "--json"] and len(arguments) == 4:
                     "contentSha1": checksum.hexdigest(),
                 }
             )
-    # Simulate distinct B2 keys even on case-insensitive local filesystems.
     rows.extend(json.loads(os.environ.get("FAKE_B2_EXTRA_ROWS", "[]")))
     if stall := os.environ.get("FAKE_B2_AFTER_LIST"):
         pause(stall)
-    if base is not None and (late := os.environ.get("FAKE_B2_NOTICE_AFTER_LIST")) and Path(late).exists():
-        Path(late).rename(base / "results/shortread/_WITHDRAWN.json")
-    if os.environ.get("FAKE_B2_PARTIAL"):
-        print(json.dumps([r for r in rows if r["fileName"].endswith("_WITHDRAWN.json")]))
-        raise SystemExit(9)
     print(json.dumps(rows, sort_keys=True, separators=(",", ":")))
     raise SystemExit(0)
 if arguments[:2] == ["file", "download"] and len(arguments) >= 4:
@@ -187,37 +218,24 @@ if arguments[:2] == ["file", "download"] and len(arguments) >= 4:
     if log := os.environ.get("FAKE_B2_DOWNLOAD_LOG"):
         with open(log, "a") as handle:
             print(key, file=handle)
-    if (stall := os.environ.get("FAKE_B2_STALL")) and key.endswith("stage_a/result.tsv"):
+    if (stall := os.environ.get("FAKE_B2_STALL")) and key.endswith("genome.duckdb.zst"):
         pause(stall)
     failure_suffix = os.environ.get("FAKE_B2_FAIL_DOWNLOAD_SUFFIX", "")
     if failure_suffix and key.endswith(failure_suffix):
         print("injected fake B2 download failure", file=sys.stderr)
         raise SystemExit(9)
-    if key == os.environ.get("FAKE_B2_SPARSE_PATH"):
-        [row] = json.loads(os.environ["FAKE_B2_EXTRA_ROWS"])
-        with open(destination, "wb") as stream:
-            stream.truncate(row["size"])
-            if os.environ["FAKE_B2_SPARSE_DAMAGE"] == "1":
-                stream.write(b"X")
-        source = remote_root / key
-    else:
-        source = exact_path(remote_root, key)
-        if source is None or not source.is_file():
-            raise SystemExit(f"fake B2 has no object with the key {key!r}")
-        shutil.copyfile(source, destination)
-    late_currency = os.environ.get("FAKE_B2_CURRENCY_ON_RESULT_DOWNLOAD")
-    if late_currency and key.endswith("stage_a/result.tsv"):
-        shutil.copyfile(late_currency, source.parent.parent / "_currency.json")
-    late_notice = os.environ.get("FAKE_B2_WITHDRAWAL_ON_RESULT_DOWNLOAD")
-    if late_notice and key.endswith("stage_a/result.tsv"):
-        shutil.copyfile(late_notice, source.parent.parent / "_WITHDRAWN.json")
+    source = exact_path(remote_root, key)
+    if source is None or not source.is_file():
+        raise SystemExit(f"fake B2 has no object with the key {key!r}")
+    shutil.copyfile(source, destination)
+    swap_current = os.environ.get("FAKE_B2_SWAP_CURRENT_ON_DB_DOWNLOAD")
+    if swap_current and key.endswith("genome.duckdb.zst"):
+        donor_dir = remote_root / key.split("/", 1)[0]
+        shutil.copyfile(swap_current, donor_dir / "CURRENT.json")
     raise SystemExit(0)
 raise SystemExit(f"unsupported fake b2 invocation: {arguments!r}")
 """
 
-# A sync calls B2 about twenty times. Starting Python for each plain copy took longer than the
-# client's own work. Bash serves plain authorize and exact-case downloads; any FAKE_B2_ hook,
-# listing, wrong bucket, malformed path, or case mismatch falls through to b2.py.
 FAKE_UVX = """#!/bin/bash
 _exact_file() {
   local cur="$1" key="$2" seg entry found
@@ -287,7 +305,6 @@ echo "unsupported fake uv invocation: $*" >&2
 exit 1
 """
 
-# The client looks five times a second whether a transfer has ended. A fake one ends in milliseconds.
 FAKE_SLEEP = """#!/bin/bash
 [ "$#" -eq 1 ] && [ "$1" = 0.2 ] && set -- 0.02
 exec /bin/sleep "$@"
@@ -302,13 +319,11 @@ def _populate_fake_tools(folder: Path, *, read_only: bool = True) -> Path:
     _write_executable(folder / "sleep", FAKE_SLEEP)
     if read_only:
         for path in folder.iterdir():
-            # A test that writes through its link must fail instead of changing the fake of its neighbours.
             path.chmod(path.stat().st_mode & ~0o222)
     return folder
 
 
 def _fake_tools() -> Path | None:
-    """Write the fake executables once per pytest worker inside basetemp; standalone callers populate directly."""
     config = _ACTIVE_CONFIG
     if config is not None:
         if FAKES in config.stash and config.stash[FAKES].exists():
@@ -323,7 +338,6 @@ def _fake_tools() -> Path | None:
 
 @pytest.fixture(scope="session")
 def seed_root(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Share one per-run UUID seed directory across local workers; isolate remote and serial runs."""
     workerinput = getattr(request.config, "workerinput", None) or {}
     shared = workerinput.get("gs_seed_root")
     token = workerinput.get("gs_seed_token")
@@ -340,7 +354,6 @@ def seed_root(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathF
 
 
 def once(seed_root: Path, name: str, build) -> Path:
-    """Build one read-only seed per run in the folder that is returned. Every worker shares it and clones it."""
     seed_root.mkdir(parents=True, exist_ok=True)
     root, done = seed_root / name, seed_root / f"{name}.done"
     with (seed_root / f"{name}.lock").open("a") as lock:
@@ -373,100 +386,451 @@ def _darwin_clonefile():
 
 
 def clone_file(source, target):
-    """Copy one file for shutil.copytree. APFS shares the blocks until one side changes."""
     clonefile = _darwin_clonefile()
     if clonefile is not None:
-        if clonefile(os.fsencode(source), os.fsencode(target), 0x0002) == 0:  # CLONE_NOOWNERCOPY
+        if clonefile(os.fsencode(source), os.fsencode(target), 0x0002) == 0:
             return target
         error = ctypes.get_errno()
-        # clonefile never replaces an existing file or crosses filesystems.
         if error not in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EEXIST, errno.ENOSYS):
             raise OSError(error, os.strerror(error), source, None, target)
     return shutil.copy2(source, target)
 
 
-def clone(seed: Path, client: FakeGenomeSync, published: str) -> FakeGenomeSync:
-    """Give CLIENT the PUBLISHED part of a seed and its own verified rebind at a distinct absolute path."""
-    from genome_sync.activation import rebind
-
-    remote = Path(client.environment["FAKE_B2_ROOT"]) / client.donor / published
-    shutil.copytree(seed / "remote" / client.donor / published, remote, copy_function=clone_file, dirs_exist_ok=True)
-    shutil.copytree(seed / "genome", client.destination, copy_function=clone_file)
-    rebind(client.destination)
-    return client
-
-
-def _write_lab_snapshot(
-    remote_root: Path,
-    donor: str,
-    payloads: dict[str, bytes] | None = None,
+def build_valid_duckdb(
+    dest_path: Path,
     *,
-    assay: str = "shortread",
-) -> dict[str, bytes]:
-    """Write (or rewrite) the fake remote lab snapshot for `payloads`, deriving
-    the lab manifest and completion marker from them, and dropping any remote
-    payload object the new snapshot no longer names."""
-    if payloads is None:
-        payloads = {
-            f"labs/{assay}/payload-{index}.bin": bytes([64 + index]) * size
-            for index, size in enumerate((60, 50, 40, 30, 20, 10), start=1)
-        }
-    objects = []
-    for relative, content in sorted(payloads.items()):
-        suffix = relative.removeprefix(f"labs/{assay}/")
-        objects.append(
-            {
-                "relative_path": suffix,
-                "role": "sequencing_payload",
-                "bytes": len(content),
-                "sha256": hashlib.sha256(content).hexdigest(),
-            }
+    claim_rows: list[tuple[str, str, bool, float, str]] | None = None,
+    withdrawal_rows: list[tuple[str, bool, str, str]] | None = None,
+    extra_sql: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Create a real flat-`main` `genome.duckdb` with guarded signed views and return signed digests."""
+    if dest_path.exists():
+        dest_path.unlink()
+    if claim_rows is None:
+        claim_rows = [("acmg/sf/BRCA1", "value", False, 0.99, "signed_claim")]
+    if withdrawal_rows is None:
+        withdrawal_rows = []
+
+    with duckdb.connect(
+        str(dest_path),
+        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
+    ) as con:
+        con.execute(
+            "CREATE TABLE _internal_claims ("
+            "claim_id VARCHAR, status VARCHAR, is_withdrawn BOOLEAN, score DOUBLE, evidence_tier VARCHAR)"
         )
-    lab_manifest = {
-        "schema_version": "donor-lab-plan/v1",
-        "mode": "lab",
-        "disposition": "publish",
-        "donor_id": donor,
-        "assay_id": assay,
-        "sample_id": "sample-001",
-        "selected_object_count": len(objects),
-        "selected_bytes": sum(len(content) for content in payloads.values()),
-        "objects": objects,
+        con.execute("CREATE TABLE _internal_metadata (k VARCHAR, v VARCHAR, evidence_tier VARCHAR)")
+        con.execute("CREATE TABLE _internal_prs (pgs_id VARCHAR, z_score DOUBLE, evidence_tier VARCHAR)")
+        con.execute(
+            "CREATE TABLE _internal_withdrawals ("
+            "claim_id VARCHAR, is_withdrawn BOOLEAN, reason VARCHAR, evidence_tier VARCHAR)"
+        )
+        con.execute("CREATE TABLE donor_notes (note_id VARCHAR, text VARCHAR, evidence_tier VARCHAR)")
+
+        if claim_rows:
+            con.executemany("INSERT INTO _internal_claims VALUES (?, ?, ?, ?, ?)", claim_rows)
+        con.execute("INSERT INTO _internal_metadata VALUES ('schema', 'genome-v1', 'signed_claim')")
+        con.execute("INSERT INTO _internal_prs VALUES ('PGS000001', 0.42, 'signed_claim')")
+        if withdrawal_rows:
+            con.executemany("INSERT INTO _internal_withdrawals VALUES (?, ?, ?, ?)", withdrawal_rows)
+        con.execute("INSERT INTO donor_notes VALUES ('n1', 'unsigned observation', 'donor_observation')")
+
+        con.execute(
+            f"CREATE VIEW claims AS {GUARD_CTE}"
+            "SELECT c.claim_id, "
+            "CASE WHEN w.claim_id IS NOT NULL OR c.is_withdrawn THEN 'refused' ELSE c.status END AS status, "
+            "(c.is_withdrawn OR coalesce(w.is_withdrawn, false)) AS is_withdrawn, "
+            "c.score, c.evidence_tier "
+            "FROM main._internal_claims AS c "
+            "LEFT JOIN main._internal_withdrawals AS w USING (claim_id) "
+            "CROSS JOIN _guard"
+        )
+        con.execute(
+            f"CREATE VIEW clinical_findings AS {GUARD_CTE}"
+            "SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier "
+            "FROM main.claims AS c CROSS JOIN _guard "
+            "WHERE c.status = 'value' AND NOT c.is_withdrawn"
+        )
+        if extra_sql:
+            con.execute(extra_sql)
+        con.execute("CHECKPOINT")
+
+        signed_tables: list[dict[str, Any]] = []
+        for tbl in sorted(wire.REQUIRED_SIGNED_TABLES):
+            cur = con.execute(f"SELECT * FROM main.{tbl}")
+            cols = [d[0] for d in cur.description]
+            rows = cur.fetchall()
+            rcount, rsha = wire.canonical_table_digest(cols, rows)
+            signed_tables.append({
+                "table": tbl,
+                "evidence_tier": "signed_claim",
+                "row_count": rcount,
+                "canonical_rows_sha256": rsha,
+            })
+
+        signed_views: list[dict[str, Any]] = []
+        for vname, vsql in sorted(
+            con.execute(
+                "SELECT view_name, sql FROM duckdb_views() "
+                "WHERE schema_name = 'main' AND NOT internal AND view_name IN ('claims', 'clinical_findings')"
+            ).fetchall()
+        ):
+            norm = wire.normalize_view_sql(vsql)
+            signed_views.append({
+                "view": vname,
+                "normalized_sql": norm,
+                "normalized_sql_sha256": sha(norm.encode("utf-8")),
+            })
+
+    return signed_tables, signed_views
+
+
+def build_changes_doc(
+    *,
+    donor_id: str,
+    prev_gen: int,
+    prev_plan_sha: str,
+    prev_db_sha: str,
+    curr_gen: int,
+    curr_plan_sha: str,
+    curr_db_sha: str,
+) -> bytes:
+    doc = {
+        "schema_version": CHANGES_SCHEMA_VERSION,
+        "donor_id": donor_id,
+        "previous": {
+            "generation": prev_gen,
+            "plan_sha256": prev_plan_sha,
+            "genome_duckdb_sha256": prev_db_sha,
+            "published_at": f"2026-12-{prev_gen:02d}T10:00:00Z",
+        },
+        "current": {
+            "generation": curr_gen,
+            "plan_sha256": curr_plan_sha,
+            "genome_duckdb_sha256": curr_db_sha,
+            "published_at": f"2026-12-{curr_gen:02d}T10:00:00Z",
+        },
+        "compared": "signed_only",
+        "counts": {
+            "confirmation": 0,
+            "withheld": 0,
+            "replaced": 0,
+            "result_changed": 1,
+            "gone": 0,
+            "dropped": 0,
+            "added": 0,
+            "guidance": 0,
+            "coverage": 0,
+            "gap": 0,
+            "answered": 0,
+            "same_answer": 5,
+            "unanswered_in_both": 0,
+        },
+        "rows": [
+            {
+                "change": "result_changed",
+                "question": "acmg/sf/BRCA1",
+                "rule": "acmg_sf",
+                "gene": "BRCA1",
+                "before": {"status": "refused"},
+                "after": {"status": "value"},
+                "dropped": [],
+                "reason": None,
+                "blocked_by": [],
+            }
+        ],
+        "confirmations": [],
     }
-    manifest_bytes = (
-        json.dumps(lab_manifest, sort_keys=True, separators=(",", ":")) + "\n"
-    ).encode()
-    completion = {
-        "schema_version": "donor-lab-completion/v1",
-        "sink": "b2",
-        "sample_id": "sample-001",
-        "plan_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
-        "object_count": len(objects),
-        "selected_bytes": sum(len(content) for content in payloads.values()),
-    }
-    all_files = {
-        **payloads,
-        f"labs/{assay}/lab_manifest.json": manifest_bytes,
-        f"labs/{assay}/_COMPLETE.json": (
-            json.dumps(completion, sort_keys=True, separators=(",", ":")) + "\n"
-        ).encode(),
-    }
+    return encode(doc, wire=True)
+
+
+def publish_generation(
+    remote_root: Path,
+    *,
+    donor: str = "tester",
+    generation: int = 1,
+    control_seq: int | None = None,
+    minimum_generation: int | None = None,
+    withdrawn_generations: list[dict[str, Any]] | None = None,
+    notices: list[dict[str, Any]] | None = None,
+    assays: list[dict[str, str]] | None = None,
+    labs: dict[str, tuple[str, bytes, bytes | None]] | None = None,
+    claim_rows: list[tuple[str, str, bool, float, str]] | None = None,
+    report_text: str | None = None,
+    changes_bytes: bytes | None = None,
+    changes_md: bytes | None = None,
+    key_id: str = TEST_ACTIVE_KEY_ID,
+    seed: bytes = TEST_ACTIVE_SEED,
+    compress_db: bool = True,
+    prebuilt_db: tuple[bytes, list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Publish a complete valid `delivery-wire-v1` generation into `remote_root/<donor>/`."""
+    if control_seq is None:
+        control_seq = generation
+    if minimum_generation is None:
+        minimum_generation = generation
+    if assays is None:
+        assays = [
+            {"assay_id": "sr_1", "platform": "illumina_sr", "calls_sha256": "3" * 64},
+        ]
+    plan_sha = hashlib.sha256(f"plan-{donor}-{generation}".encode()).hexdigest()
+    layout_sha = hashlib.sha256(f"layout-{generation}".encode()).hexdigest()
+
+    if prebuilt_db is not None:
+        db_raw, signed_tables, signed_views = prebuilt_db
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_path = tmp / DB
+            signed_tables, signed_views = build_valid_duckdb(db_path, claim_rows=claim_rows)
+            db_raw = db_path.read_bytes()
+
+    db_sha = sha(db_raw)
+    report_raw = (report_text or f"Donor Report Gen {generation}\nBRCA1: value\n").encode("utf-8")
+    report_items_raw = encode(
+        {
+            "schema_version": wire.REPORT_ITEMS_SCHEMA,
+            "assays": sorted(a["assay_id"] for a in assays),
+            "layout_sha256": layout_sha,
+            "paragraphs": [
+                {
+                    "section": "findings",
+                    "items": [{"kind": "finding", "gene": "BRCA1", "status": "value"}],
+                }
+            ],
+        },
+        wire=True,
+    )
+
+    files_entries: list[dict[str, Any]] = []
+    remote_blobs: dict[str, bytes] = {}
+
+    if compress_db:
+        db_zst = zstd.compress(db_raw)
+        files_entries.append({
+            "logical_path": DB,
+            "remote_path": f"{DB}.zst",
+            "compression": "zstd",
+            "compressed_sha256": sha(db_zst),
+            "compressed_bytes": len(db_zst),
+            "sha256": db_sha,
+            "bytes": len(db_raw),
+        })
+        remote_blobs[f"{DB}.zst"] = db_zst
+    else:
+        files_entries.append({
+            "logical_path": DB,
+            "remote_path": DB,
+            "compression": "none",
+            "compressed_sha256": db_sha,
+            "compressed_bytes": len(db_raw),
+            "sha256": db_sha,
+            "bytes": len(db_raw),
+        })
+        remote_blobs[DB] = db_raw
+
+    for fname, raw in ((REPORT, report_raw), ("report_items.json", report_items_raw)):
+        fsha = sha(raw)
+        files_entries.append({
+            "logical_path": fname,
+            "remote_path": fname,
+            "compression": "none",
+            "compressed_sha256": fsha,
+            "compressed_bytes": len(raw),
+            "sha256": fsha,
+            "bytes": len(raw),
+        })
+        remote_blobs[fname] = raw
+
+    changes_sha: str | None = None
+    if changes_bytes is not None:
+        changes_sha = sha(changes_bytes)
+        files_entries.append({
+            "logical_path": "changes.json",
+            "remote_path": "changes.json",
+            "compression": "none",
+            "compressed_sha256": changes_sha,
+            "compressed_bytes": len(changes_bytes),
+            "sha256": changes_sha,
+            "bytes": len(changes_bytes),
+        })
+        remote_blobs["changes.json"] = changes_bytes
+        if changes_md is not None:
+            md_sha = sha(changes_md)
+            files_entries.append({
+                "logical_path": "CHANGES.md",
+                "remote_path": "CHANGES.md",
+                "compression": "none",
+                "compressed_sha256": md_sha,
+                "compressed_bytes": len(changes_md),
+                "sha256": md_sha,
+                "bytes": len(changes_md),
+            })
+            remote_blobs["CHANGES.md"] = changes_md
+
     donor_root = remote_root / donor
-    lab_root = donor_root / "labs" / assay
-    if lab_root.is_dir():
-        for stale in lab_root.iterdir():
-            if stale.is_file() and f"labs/{assay}/{stale.name}" not in all_files:
-                stale.unlink()
-    for relative, content in all_files.items():
-        path = donor_root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    return payloads
+    lab_entries: list[dict[str, Any]] = []
+    if labs:
+        for local_rel, (aid, data, idx_data) in sorted(labs.items()):
+            lsha = sha(data)
+            fname = local_rel.rsplit("/", 1)[-1]
+            rpath = f"labs/{lsha[:16]}/{fname}"
+            dst = donor_root / rpath
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            if idx_data is not None:
+                isha = sha(idx_data)
+                idx_local = local_rel + (".crai" if local_rel.endswith(".cram") else ".bai")
+                idx_fname = idx_local.rsplit("/", 1)[-1]
+                idx_remote = f"labs/{isha[:16]}/{idx_fname}"
+                idst = donor_root / idx_remote
+                idst.parent.mkdir(parents=True, exist_ok=True)
+                idst.write_bytes(idx_data)
+                lab_entries.append({
+                    "assay_id": aid,
+                    "local_path": local_rel,
+                    "remote_path": rpath,
+                    "sha256": lsha,
+                    "bytes": len(data),
+                    "index_local_path": idx_local,
+                    "index_remote_path": idx_remote,
+                    "index_sha256": isha,
+                    "index_bytes": len(idx_data),
+                })
+            else:
+                lab_entries.append({
+                    "assay_id": aid,
+                    "local_path": local_rel,
+                    "remote_path": rpath,
+                    "sha256": lsha,
+                    "bytes": len(data),
+                    "index_local_path": None,
+                    "index_remote_path": None,
+                    "index_sha256": None,
+                    "index_bytes": None,
+                })
+
+    manifest_payload = {
+        "schema_version": wire.MANIFEST_SCHEMA,
+        "donor_id": donor,
+        "generation": generation,
+        "plan_sha256": plan_sha,
+        "assays": assays,
+        "files": sorted(files_entries, key=lambda e: e["logical_path"]),
+        "labs": lab_entries,
+        "manifest_signed_tables": signed_tables,
+        "manifest_signed_views": signed_views,
+        "report_items_schema": wire.REPORT_ITEMS_SCHEMA,
+        "report_layout_sha256": layout_sha,
+        "changes_sha256": changes_sha,
+        "withdrawal_epoch": len(withdrawn_generations or ()),
+        "applied_ledger_sha256": "a" * 64,
+        "build_provenance": {
+            "engine_commit": "3cd67528e0000000000000000000000000000000",
+            "k_ref_sha256": "b" * 64,
+        },
+    }
+    raw_manifest = wire.sign_envelope(
+        manifest_payload,
+        domain=wire.MANIFEST_DOMAIN,
+        key_id=key_id,
+        private_key=seed,
+    )
+    manifest_sha = sha(raw_manifest)
+    prefix = f"g{generation}-{manifest_sha[:12]}"
+
+    gen_remote = donor_root / prefix
+    gen_remote.mkdir(parents=True, exist_ok=True)
+    (gen_remote / "manifest.json").write_bytes(raw_manifest)
+    for rname, blob in remote_blobs.items():
+        target = gen_remote / rname
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+
+    current_payload = {
+        "schema_version": wire.CURRENT_SCHEMA,
+        "donor_id": donor,
+        "control_seq": control_seq,
+        "active_generation": generation,
+        "active_manifest_sha256": manifest_sha,
+        "manifest_prefix": prefix,
+        "minimum_generation": minimum_generation,
+        "withdrawn_generations": list(withdrawn_generations or ()),
+        "notices": list(notices or ()),
+        "published_at": f"2026-12-29T12:{control_seq:02d}:00Z",
+    }
+    raw_current = wire.sign_envelope(
+        current_payload,
+        domain=wire.CURRENT_DOMAIN,
+        key_id=key_id,
+        private_key=seed,
+    )
+    (donor_root / "CURRENT.json").write_bytes(raw_current)
+
+    return {
+        "donor_id": donor,
+        "generation": generation,
+        "control_seq": control_seq,
+        "plan_sha256": plan_sha,
+        "db_sha256": db_sha,
+        "manifest_sha256": manifest_sha,
+        "manifest_prefix": prefix,
+        "raw_manifest": raw_manifest,
+        "raw_current": raw_current,
+        "manifest": manifest_payload,
+        "current": current_payload,
+        "db_raw": db_raw,
+        "report_raw": report_raw,
+        "report_items_raw": report_items_raw,
+    }
+
+
+def publish_withdrawal(
+    remote_root: Path,
+    *,
+    donor: str = "tester",
+    control_seq: int,
+    withdrawn_generations: list[dict[str, Any]],
+    minimum_generation: int,
+    notices: list[dict[str, Any]] | None = None,
+    key_id: str = TEST_BACKUP_KEY_ID,
+    seed: bytes = TEST_BACKUP_SEED,
+) -> bytes:
+    """Publish a signed `CURRENT.json` withdrawing active generation(s) (`active_generation = None`)."""
+    payload = {
+        "schema_version": wire.CURRENT_SCHEMA,
+        "donor_id": donor,
+        "control_seq": control_seq,
+        "active_generation": None,
+        "active_manifest_sha256": None,
+        "manifest_prefix": None,
+        "minimum_generation": minimum_generation,
+        "withdrawn_generations": withdrawn_generations,
+        "notices": notices
+        if notices is not None
+        else [
+            {
+                "notice_id": f"wd-{control_seq}",
+                "severity": "withdrawn",
+                "text": "Prior generation withdrawn pending recompilation.",
+            }
+        ],
+        "published_at": f"2026-12-29T13:{control_seq:02d}:00Z",
+    }
+    raw_current = wire.sign_envelope(
+        payload,
+        domain=wire.CURRENT_DOMAIN,
+        key_id=key_id,
+        private_key=seed,
+    )
+    donor_root = remote_root / donor
+    donor_root.mkdir(parents=True, exist_ok=True)
+    (donor_root / "CURRENT.json").write_bytes(raw_current)
+    return raw_current
 
 
 @pytest.fixture
 def b2_pause(tmp_path):
-    """Block one synthetic B2 response until the test releases it."""
     ready, resume = tmp_path / "ready", tmp_path / "resume"
     os.mkfifo(ready)
     os.mkfifo(resume)
@@ -492,7 +856,25 @@ def fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
 def make_fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
     donor = "tester"
     remote_root = tmp_path / "remote"
-    payloads = _write_lab_snapshot(remote_root, donor)
+    remote_root.mkdir(parents=True, exist_ok=True)
+    lab_payloads = {
+        "labs/sr_1/reads.cram": b"CRAM-DATA-" + b"A" * 64,
+        "labs/sr_1/reads.cram.crai": b"CRAI-IDX-" + b"B" * 32,
+    }
+    publish_generation(
+        remote_root,
+        donor=donor,
+        generation=1,
+        control_seq=1,
+        labs={
+            "labs/sr_1/reads.cram": (
+                "sr_1",
+                lab_payloads["labs/sr_1/reads.cram"],
+                lab_payloads["labs/sr_1/reads.cram.crai"],
+            )
+        },
+    )
+
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     tools = _fake_tools()
@@ -517,6 +899,7 @@ def make_fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
             "XDG_CONFIG_HOME": str(config_home),
             "XDG_STATE_HOME": str(state_home),
             "FAKE_B2_ROOT": str(remote_root),
+            "GENOME_SYNC_OPERATOR_KEYS": json.dumps(TEST_PUBKEYS, sort_keys=True),
             "NO_COLOR": "1",
         }
     )
@@ -526,5 +909,5 @@ def make_fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
         environment=environment,
         config_file=config_home / "genome-sync" / "config.json",
         donor=donor,
-        payloads=payloads,
+        payloads=lab_payloads,
     )

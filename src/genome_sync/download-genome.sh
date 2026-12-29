@@ -17,7 +17,7 @@ case "$(uname -s)" in
 esac
 
 BUCKET="computational-genomics"
-MANIFEST=".genome-manifest.json"
+MANIFEST=".genome-sync/state.json"
 B2_VERSION="4.7.1"
 MAX_STREAMS_PER_FILE=8
 KEYRING_VERSION="25.7.0"
@@ -49,7 +49,7 @@ USAGE:
   genome-sync [sync] [options]
   genome-sync status
   genome-sync destination <directory>
-  genome-sync local {verify,rebind,recover,collect} --help
+  genome-sync local {verify,gc,status} --help
   genome-sync query --help
 
 ONE-OFF / RECOVERY:
@@ -74,22 +74,19 @@ OPTIONS:
   -n, --dry-run        show what would change, then stop
   -h, --help           show this help
 
-REMOTE LAYOUT:
-  labs/<assay>/                    verified raw files
-  results/<assay>/                 result snapshot and withdrawal controls
-  sources/                         shared papers and documents
+REMOTE LAYOUT (delivery-wire-v1):
+  CURRENT.json                      signed donor control envelope
+  g<N>-<sha12>/                     immutable signed generation & genome.duckdb
+  labs/<sha16>/<file>               content-addressed original read blobs
 
 LOCAL LAYOUT:
-  START_HERE.md                     active assays and available files
-  labs/<assay>/                     current verified raw files
-  results/<assay>/<install_id>/    immutable verified result files
-  sources/                          shared papers and documents
-  _retained/                        kept files no longer in the active snapshot
-  .genome-manifest.json             active plan map and verified local hashes
-
-Schema 8 selects native v6 bundles through donor-results-completion/v5 and
-donor-root-export-manifest/v5. Use genome_sync.reader.Reader for live answers.
-The journal records withdrawals and generation floors before activation.
+  START_HERE.md                     prescriptive guide (<2 KB)
+  donor_report.txt                  current verified report (unlinked if withdrawn)
+  EVIDENCE.md                       schema & evidence guide
+  generations/g<N>-<sha12>/         read-only active generation (genome.duckdb)
+  labs/<assay>/                     current verified original read files
+  _retained/                        kept removed/damaged original lab reads
+  .genome-sync/                     verbatim CURRENT.json, state.json, and locks
 
 SETUP AND UPDATES:
   Operator setup with environment credentials: genome-sync setup [options] <donor>
@@ -512,7 +509,7 @@ progress_subject() {
   local relative="$1"
   local filename="${relative##*/}"
   case "$relative" in
-    results/*) printf 'results · %s' "$filename" ;;
+    generations/*|results/*) printf 'results · %s' "$filename" ;;
     labs/*) printf 'lab · %s' "$filename" ;;
     sources/*) printf 'source · %s' "$filename" ;;
     *) printf '%s' "$relative" ;;
@@ -902,7 +899,7 @@ elif operation == "install":
     if stat.S_ISLNK(temp_stat.st_mode) or not stat.S_ISREG(temp_stat.st_mode):
         fail("temporary download is not a regular file")
     with os.fdopen(os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW), "rb") as staged:
-        if relative.startswith(("results/", "sources/")):
+        if relative.startswith(("generations/", "results/", "sources/")):
             os.fchmod(staged.fileno(), 0o400)
         sync(staged.fileno())
     parent_fd, name = open_parent(relative, create=True)
@@ -911,7 +908,7 @@ elif operation == "install":
             target_stat = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             target_stat = None
-        if target_stat is not None and relative.startswith("results/"):
+        if target_stat is not None and relative.startswith("generations/") and not relative.startswith("generations/.staging-"):
             fail(f"immutable destination already exists: {relative}")
         if target_stat is not None and not stat.S_ISREG(target_stat.st_mode):
             fail(f"replacement target is not regular: {relative}")
@@ -926,17 +923,7 @@ PYEOF
 
 manifest_donor() {
   [ -f "$1/$MANIFEST" ] || return 0
-  "${PY[@]}" -I -S - "$CLIENT_SRC" "$1/$MANIFEST" <<'PYEOF'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from genome_sync.storage import Refused, load
-try:
-    value = load(Path(sys.argv[2])).get("donor", "")
-except (OSError, Refused, AttributeError):
-    value = ""
-print(value if isinstance(value, str) else "")
-PYEOF
+  "${PY[@]}" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from genome_sync.sync_bridge import donor_of; from pathlib import Path; print(donor_of(Path(sys.argv[2])))' "$CLIENT_SRC" "$1" 2>/dev/null || true
 }
 
 say "\n${B}${BL}  Your genome data${X}"
@@ -1087,14 +1074,12 @@ VERIFIED="$CONTROL_DIR/verified.tsv"
 TODO="$CONTROL_DIR/todo.tsv"
 PRUNES="$CONTROL_DIR/prunes.txt"
 HASHES="$CONTROL_DIR/local-hashes.tsv"
-ACTIVE_RESULTS="$CONTROL_DIR/active-results.json"
-transaction() {
-  "${PY[@]}" -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("genome_sync.transaction",run_name="__main__")' "$CLIENT_SRC" "$1" "$DEST_ABS" "$DONOR" "$CONTROL_DIR" "$ONLY" "$EXCLUDE" "$DRYRUN" "$PRUNE" "${@:2}"
+sync_bridge() {
+  "${PY[@]}" -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("genome_sync.sync_bridge",run_name="__main__")' "$CLIENT_SRC" "$@"
 }
 LOCAL_INDEX="$CONTROL_DIR/local-content-index.tsv"
 SESSION_LOG="$CONTROL_DIR/sync.log"
-touch "$VERIFIED" "$TODO" "$PRUNES" "$HASHES" "$LOCAL_INDEX" || exit 1
-printf '{}\n' > "$ACTIVE_RESULTS" || exit 1
+touch "$VERIFIED" "$TODO" "$PRUNES" "$HASHES" "$LOCAL_INDEX" "$CONTROL_DIR/managed.txt" || exit 1
 # A lost line in a work list would end in a manifest that describes other files.
 append() {
   local list="$1"; shift
@@ -1163,7 +1148,7 @@ stop_prefetch() {
   fi
 }
 report_closed() {
-  [ -f "$DEST_ABS/$MANIFEST" ] && [ -f "$DEST_ABS/.genome-state/.updates.pending.json" ]
+  [ -f "$DEST_ABS/$MANIFEST" ] && [ ! -f "$DEST_ABS/donor_report.txt" ]
 }
 cleanup() {
   local exit_code=$?
@@ -1214,771 +1199,27 @@ B2_APPLICATION_KEY_ID="$KEY_ID" B2_APPLICATION_KEY="$APP_KEY" \
     say "\n${R}  Unable to confirm access. Check your connection and retry.${X}"
     exit 83
   }
-if [ "$DRYRUN" -eq 0 ] && [ "$ONLY" != "lab" ] && [ "$EXCLUDE" != "results" ]; then
-  transaction start || exit 1
-fi
 list_remote() {
   "${B2_RUN[@]}" ls --recursive --json "b2://${BUCKET}/${DONOR}/" > "$RAWJSON" && return 0
-  # Even an interrupted listing may already show a withdrawal.
-  if [ -s "$RAWJSON" ]; then
-    transaction relist || exit 1
-    [ ! -f "$CONTROL_DIR/check-error" ] || exit 1
-  fi
   return 1
 }
 list_remote || { say "\n${R}  Could not list your files.${X}"; unreachable; }
 
-# The verifier acquires the payload writer lock only after recording recalls.
-WRITER_LOCK="$(transaction initialize)" || exit 1
-if [ -n "${GENOME_SYNC_QUERY_ROOT:-}" ] && [ -f "$CONTROL_DIR/empty" ]; then exit 80; fi
-if [ "$DRYRUN" -eq 0 ]; then exec 7<"$WRITER_LOCK" || exit 1; fi
-
-cat > "$CONTROL_DIR/verify-snapshot.py" <<'PYEOF' || exit 1
-import hashlib
-import json
-import os
-import re
-import stat
-import subprocess
-import sys
-from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-
-(
-    _,
-    path,
-    donor,
-    only,
-    exclude,
-    bucket,
-    control_dir_text,
-    b2_version,
-    destination_text,
-    active_results_path_text,
-    client_src,
-    dry_run,
-) = sys.argv
-sys.path.insert(0, client_src)
-from genome_sync import controls, storage, updates
-
-def diagnostic(kind, error, traceback):
-    print(f"genome-sync: {error}", file=sys.stderr)
-
-sys.excepthook = diagnostic
-payload = storage.load(Path(path))
-if not isinstance(payload, list):
-    raise SystemExit("B2 listing is not a list")
-
-SHA1_RE = re.compile(r"[0-9a-f]{40}")
-SHA256_RE = re.compile(r"[0-9a-f]{64}")
-LAB_RE = re.compile(r"^labs/([^/]+)/(.+)$")
-RESULTS_RE = re.compile(r"^results/([^/]+)/(.+)$")
-control_dir = Path(control_dir_text)
-destination_root = Path(destination_text)
-active_results_path = Path(active_results_path_text)
-
-@dataclass(frozen=True)
-class RemoteObject:
-    key: str
-    relative: str
-    size: int
-    remote_sha1: str
-    section: str
-
-@dataclass(frozen=True)
-class ResultsActivation:
-    assay: str
-    identity: dict
-    expected_sha256: dict[str, str]
-    # Stored path -> (logical path, logical bytes, logical SHA-256) for each
-    # zstd transport object; the donor's tree holds only the decoded form.
-    encoded: dict[str, tuple[str, int, str]]
-    objects: dict[str, RemoteObject]
-
-def canonical_relative(value, *, bound=False):
-    return storage.remote_path(value, bound=bound, suffix=True)
-
-def canonical_segment(value, *, field):
-    if (
-        not isinstance(value, str)
-        or not value
-        or value in {".", ".."}
-        or re.fullmatch(r"[A-Za-z0-9._-]+", value) is None
-    ):
-        raise SystemExit(f"noncanonical {field}: {value!r}")
-    return value
-
-def strict_json(content, *, label):
-    value = storage.decode(content)
-    if not isinstance(value, dict):
-        raise SystemExit(f"{label} must be a JSON object")
-    return value
-
-def read_regular(source, *, label):
-    descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise SystemExit(f"{label} is not a regular file")
-        chunks = []
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            if len(chunks) * 1024 * 1024 + len(chunk) > controls.CONTROL_LIMIT:
-                raise SystemExit(f"{label} exceeds control size limit")
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-        identity = lambda value: (
-            value.st_dev,
-            value.st_ino,
-            value.st_mode,
-            value.st_size,
-            value.st_mtime_ns,
-            value.st_ctime_ns,
-        )
-        if identity(before) != identity(after):
-            raise SystemExit(f"{label} changed while being read")
-        return b"".join(chunks)
-    finally:
-        os.close(descriptor)
-
-def capture_control(remote, *, label):
-    name = hashlib.sha256(remote.key.encode()).hexdigest()
-    destination = control_dir / f"activation-{name}.json"
-    bundled = Path(client_src) / "genome_sync" / "revision"
-    tool = [str(Path(sys.executable).with_name("b2"))] if bundled.is_file() else [
-        "uvx", "--from", f"b2=={b2_version}", "b2",
-    ]
-    command = [
-        *tool,
-        "file",
-        "download",
-        f"b2://{bucket}/{remote.key}",
-        str(destination),
-    ]
-    if remote.size > controls.CONTROL_LIMIT:
-        raise SystemExit(f"{label} exceeds control size limit")
-    try:
-        completed = subprocess.run(command, text=True, capture_output=True, check=False, timeout=30)
-    except subprocess.TimeoutExpired:
-        raise SystemExit(f"timed out capturing {label}") from None
-    if completed.returncode != 0:
-        diagnostic = (completed.stderr or completed.stdout).strip()[-500:]
-        raise SystemExit(f"could not capture {label}: {diagnostic}")
-    content = read_regular(destination, label=label)
-    if len(content) != remote.size:
-        raise SystemExit(f"{label} size differs from the B2 listing")
-    observed_sha1 = hashlib.sha1(content, usedforsecurity=False).hexdigest()
-    if remote.remote_sha1 != "unverified" and observed_sha1 != remote.remote_sha1:
-        raise SystemExit(f"{label} SHA-1 differs from the B2 listing")
-    return content
-
-def require_nonnegative_integer(value, *, field):
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise SystemExit(f"{field} must be a non-negative integer")
-    return value
-
-def resolve_lab_activation(*, assay, group):
-    """Validate and bind one exact stable lab activation."""
-
-    prefix = f"labs/{assay}/"
-    by_suffix = {remote.relative[len(prefix):]: remote for remote in group}
-    marker = by_suffix.get("_COMPLETE.json")
-    manifest = by_suffix.get("lab_manifest.json")
-    if marker is None or manifest is None:
-        raise SystemExit(f"incomplete lab plan prefix: {prefix}")
-
-    marker_bytes = capture_control(marker, label=f"lab activation marker {prefix}")
-    manifest_bytes = capture_control(manifest, label=f"lab manifest {prefix}")
-    plan_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-
-    marker_payload = strict_json(marker_bytes, label=f"lab activation marker {prefix}")
-    required_marker_fields = {
-        "schema_version",
-        "sink",
-        "sample_id",
-        "plan_sha256",
-        "object_count",
-        "selected_bytes",
-    }
-    if set(marker_payload) != required_marker_fields:
-        raise SystemExit(f"lab activation marker has an unexpected schema: {prefix}")
-    if marker_payload["schema_version"] != "donor-lab-completion/v1" or marker_payload["sink"] != "b2":
-        raise SystemExit(f"lab activation marker has the wrong contract or sink: {prefix}")
-    canonical_segment(marker_payload["sample_id"], field="marker sample_id")
-    if marker_payload["plan_sha256"] != plan_sha256:
-        raise SystemExit(f"lab activation marker does not bind lab_manifest.json: {prefix}")
-    marker_count = require_nonnegative_integer(marker_payload["object_count"], field="marker object_count")
-    marker_selected_bytes = require_nonnegative_integer(marker_payload["selected_bytes"], field="marker selected_bytes")
-
-    plan = strict_json(manifest_bytes, label=f"lab manifest {prefix}")
-    if (
-        plan.get("schema_version") != "donor-lab-plan/v1"
-        or plan.get("mode") != "lab"
-        or plan.get("disposition") != "publish"
-    ):
-        raise SystemExit(f"lab manifest is not one publishable DonorLabPlanV1: {prefix}")
-    if plan.get("donor_id") != donor or plan.get("assay_id") != assay:
-        raise SystemExit(f"lab manifest identity differs from its donor/assay path: {prefix}")
-    if plan.get("sample_id") != marker_payload["sample_id"]:
-        raise SystemExit(f"lab marker and manifest sample identity disagree: {prefix}")
-    plan_count = require_nonnegative_integer(plan.get("selected_object_count"), field="plan selected_object_count")
-    plan_selected_bytes = require_nonnegative_integer(plan.get("selected_bytes"), field="plan selected_bytes")
-    objects = plan.get("objects")
-    if not isinstance(objects, list) or not objects:
-        raise SystemExit(f"publishable lab manifest requires a non-empty objects list: {prefix}")
-
-    expected = {}
-    selected_bytes = 0
-    for item in objects:
-        if not isinstance(item, dict) or set(item) != {"relative_path", "role", "bytes", "sha256"}:
-            raise SystemExit(f"lab manifest object has an unexpected schema: {prefix}")
-        relative_path = canonical_relative(item["relative_path"])
-        if relative_path in {"_COMPLETE.json", "lab_manifest.json"} or relative_path in expected:
-            raise SystemExit(f"lab manifest object paths are duplicate or reserved: {prefix}")
-        object_bytes = require_nonnegative_integer(item["bytes"], field=f"object bytes {relative_path}")
-        object_sha256 = item["sha256"]
-        if not isinstance(object_sha256, str) or SHA256_RE.fullmatch(object_sha256) is None:
-            raise SystemExit(f"lab manifest object SHA-256 is invalid: {relative_path}")
-        expected[relative_path] = (object_bytes, object_sha256)
-        selected_bytes += object_bytes
-    if list(expected) != sorted(expected):
-        raise SystemExit(f"lab manifest object paths are not canonical sorted order: {prefix}")
-    if plan_count != len(expected) or marker_count != len(expected):
-        raise SystemExit(f"lab object count differs across marker, manifest, and objects: {prefix}")
-    if plan_selected_bytes != selected_bytes or marker_selected_bytes != selected_bytes:
-        raise SystemExit(f"lab selected bytes differ across marker, manifest, and objects: {prefix}")
-
-    expected_suffixes = set(expected) | {"lab_manifest.json", "_COMPLETE.json"}
-    if set(by_suffix) != expected_suffixes:
-        missing = sorted(expected_suffixes - set(by_suffix))[:5]
-        extra = sorted(set(by_suffix) - expected_suffixes)[:5]
-        raise SystemExit(f"lab plan listing differs from its manifest: missing={missing} extra={extra}")
-    for relative_path, (object_bytes, _sha256) in expected.items():
-        if by_suffix[relative_path].size != object_bytes:
-            raise SystemExit(f"lab object size differs from manifest: {prefix}{relative_path}")
-
-    expected_sha256 = {
-        prefix + relative_path: object_sha256
-        for relative_path, (_object_bytes, object_sha256) in expected.items()
-    }
-    expected_sha256[prefix + "lab_manifest.json"] = plan_sha256
-    expected_sha256[prefix + "_COMPLETE.json"] = hashlib.sha256(marker_bytes).hexdigest()
-    return expected_sha256
-
-def require_sha256(value, *, field):
-    if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
-        raise SystemExit(f"{field} must be a lowercase SHA-256")
-    return value
-
-# Recognize controls by exact wire path even if a sibling listing row is bad.
-# Defer all listing errors until independently authenticated recalls are durable.
-requested_sections = {only} if only else {"lab", "results"}
-if exclude:
-    requested_sections.discard(exclude)
-
-def listing_item(item):
-    if not isinstance(item, dict):
-        raise SystemExit("B2 listing contains a non-object")
-    key = item.get("fileName")
-    prefix = donor + "/"
-    if not isinstance(key, str) or not key.startswith(prefix):
-        raise SystemExit(f"B2 key escaped exact donor prefix {prefix!r}: {key!r}")
-    relative = key[len(prefix):]
-    section = storage.section_of(relative)
-    if section not in requested_sections:
-        # Unselected names still cannot traverse or address client state.
-        storage.remote_path(relative, bound=False, selected=False)
-        return None
-    storage.remote_path(relative, bound=section == "results")
-    size = require_nonnegative_integer(item.get("size"), field="B2 size")
-    remote_sha1 = item.get("contentSha1")
-    if remote_sha1 in (None, "", "none"):
-        info = item.get("fileInfo") or {}
-        if not isinstance(info, dict):
-            raise SystemExit("invalid B2 fileInfo")
-        remote_sha1 = info.get("large_file_sha1") or "unverified"
-    if remote_sha1 != "unverified" and (not isinstance(remote_sha1, str) or not SHA1_RE.fullmatch(remote_sha1)):
-        raise SystemExit("invalid B2 contentSha1")
-    return RemoteObject(key, relative, size, remote_sha1, section)
-
-records_by_name = {}
-listing_errors = []
-for item in payload:
-    try:
-        obj = listing_item(item)
-        if obj is None:
-            continue
-        if obj.relative in records_by_name:
-            raise SystemExit(f"duplicate B2 key: {obj.key}")
-        records_by_name[obj.relative] = obj
-    except controls.ERRORS as exc:
-        listing_errors.append(str(exc))
-
-witness = {}
-def fetch_negative(relative):
-    data = capture_control(records_by_name[relative], label=f"withdrawal control {relative}")
-    witness[relative] = storage.sha(data)
-    return data
-
-recapture = (control_dir / "initial-verified.tsv").exists()
-results_selected = only in ("", "results") and exclude != "results"
-prior_path = control_dir / "prior.json"
-prior_descriptor = None
-try:
-    notices, currencies, control_state, chain, prior_descriptor = controls.observe(
-        destination_root, donor, bucket, records_by_name, fetch_negative,
-        writer_fd=7, dry=dry_run == "1", results=results_selected, recapture=recapture,
-    )
-finally:
-    # Read completions even on a rejected currency or a changed second listing.
-    # Otherwise a corrected publication could never replace those exact bytes.
-    markers = {}
-    signed_markers = {}
-    for rel, remote in records_by_name.items():
-        match = re.fullmatch(r"results/([^/]+)/_COMPLETE\.json", rel)
-        if not match:
-            continue
-        try:
-            markers[rel] = capture_control(remote, label=f"results activation marker {rel}")
-        except controls.ERRORS as exc:
-            listing_errors.append(str(exc))
-            continue
-        if dry_run != "1":
-            store = controls.Journal(destination_root, donor)
-            if prior_descriptor is not None:
-                assay = match[1]
-                prior = prior_descriptor.get("active_results", {}).get(assay, {}).get("identity")
-                try:
-                    stamp = strict_json(markers[rel], label=rel)["published_at"]
-                    published = storage.instant(stamp)
-                except controls.ERRORS:
-                    pass  # Full marker validation below reports the error.
-                else:
-                    if not prior or published > storage.instant(prior["authorized_at"]):
-                        signed_markers[assay] = updates.remember(store, assay, stamp)
-            with store.visibility(True):
-                updates.captured(store, rel, markers[rel])
-if (control_dir / "check-error").exists():
-    raise SystemExit((control_dir / "check-error").read_text())
-if listing_errors:
-    raise SystemExit(listing_errors[0])
-storage.distinct(records_by_name, bound=False)
-records = list(records_by_name.values())
-if not prior_path.exists():
-    prior_path.write_bytes(storage.encode(prior_descriptor))
-baseline = control_dir / "capture.json"
-observed = storage.encode([sorted((r.relative, r.size, r.remote_sha1) for r in records), witness])
-if baseline.exists() and baseline.read_bytes() != observed:
-    raise SystemExit("remote controls or listing changed during download")
-baseline.write_bytes(observed)
-
-from genome_sync.journal import COUNTERS, retired
-tombstones = retired(control_state)
-
-def refuse_withdrawal(notice):
-    raise SystemExit(
-        f"results package {notice['status']}: assay={notice['assay_id']} "
-        f"plan={notice['plan_sha256']}; {notice['reason']}"
-    )
-
-
-def resolve_results_activation(*, assay, group):
-    """Validate one completion marker, root inventory, and exact stable remote set."""
-
-    prefix = f"results/{assay}/"
-    by_suffix = {remote.relative[len(prefix):]: remote for remote in group}
-    by_suffix.pop("_WITHDRAWN.json", None)
-    by_suffix.pop("_currency.json", None)
-    if any(name.partition("/")[0].casefold() == "sources" for name in by_suffix):
-        raise SystemExit("shared sources must be stored at donor root")
-    withdrawal = notices.get(assay)
-    marker = by_suffix.get("_COMPLETE.json")
-    manifest = by_suffix.get("manifest.json")
-    if marker is None or manifest is None:
-        if assay in tombstones and len(result_groups) > 1:
-            return None
-        if withdrawal is not None:
-            refuse_withdrawal(withdrawal)
-        raise SystemExit(f"incomplete results plan prefix: {prefix}")
-
-    marker_bytes = markers[marker.relative]
-    marker_payload = strict_json(marker_bytes, label=f"results activation marker {prefix}")
-    marker_schema = marker_payload.get("schema_version")
-    required_marker_fields = {
-        "schema_version",
-        "sample_id",
-        "donor_id",
-        "assay_id",
-        "plan_sha256",
-        "destination",
-        "object_set_sha256",
-        "object_count",
-        "object_bytes",
-        "published_at",
-    }
-    if marker_schema != "donor-results-completion/v5":
-        raise SystemExit("v6 requires donor-results-completion/v5, refusing downgrade")
-    if set(marker_payload) != required_marker_fields:
-        raise SystemExit(f"results activation marker has an unexpected schema: {prefix}")
-    plan_sha256 = require_sha256(
-        marker_payload["plan_sha256"], field="results marker plan_sha256"
-    )
-    if (
-        marker_payload["donor_id"] != donor
-        or marker_payload["assay_id"] != assay
-    ):
-        raise SystemExit(f"results marker identity differs from its donor/sample path: {prefix}")
-    sample_id = canonical_segment(marker_payload["sample_id"], field="results marker sample_id")
-    if withdrawal is not None:
-        if withdrawal["sample_id"] != sample_id:
-            raise SystemExit("results withdrawal sample differs from the activated package")
-    if len(result_groups) > 1 and assay in tombstones and control_state["streams"][assay]["reserved"]["plan_sha256"] == plan_sha256:
-        return None
-    for notice in control_state["history"]["withdrawals"].values():
-        if notice["assay_id"] != assay or notice["plan_sha256"] != plan_sha256:
-            continue
-        if notice["sample_id"] != sample_id:
-            raise SystemExit("results withdrawal sample differs from the activated package")
-        refuse_withdrawal(notice)
-    if assay not in currencies:
-        raise SystemExit("v6 requires a valid _currency.json")
-    if currencies[assay]["sample_id"] != sample_id:
-        raise SystemExit("currency sample mismatch")
-    require_sha256(
-        marker_payload["object_set_sha256"],
-        field="results marker object_set_sha256",
-    )
-    marker_count = require_nonnegative_integer(
-        marker_payload["object_count"], field="results marker object_count"
-    )
-    marker_bytes_count = require_nonnegative_integer(
-        marker_payload["object_bytes"], field="results marker object_bytes"
-    )
-    destination = marker_payload["destination"]
-    expected_destination = {
-        "sink": "b2",
-        "bucket": bucket,
-        "prefix": f"{donor}/results/{assay}",
-        "representation": "flat",
-    }
-    if destination != expected_destination:
-        raise SystemExit(f"results marker destination differs from its B2 path: {prefix}")
-    signed = signed_markers.get(assay)
-    manifest_bytes = capture_control(manifest, label=f"results root manifest {prefix}")
-    root = strict_json(manifest_bytes, label=f"results root manifest {prefix}")
-    required_root_fields = {
-        "schema_version",
-        "sample_id",
-        "donor_id",
-        "assay_id",
-        "objects",
-        "object_count",
-        "object_bytes",
-        "transport_codec",
-    }
-    if set(root) != required_root_fields or root["schema_version"] != "donor-root-export-manifest/v5":
-        raise SystemExit(f"results root manifest has an unexpected schema: {prefix}")
-    controls.check_codec(root["transport_codec"])
-    if (
-        root["sample_id"] != sample_id
-        or root["donor_id"] != donor
-        or root["assay_id"] != assay
-    ):
-        raise SystemExit(f"results root manifest identity differs from its activation: {prefix}")
-    root_count = require_nonnegative_integer(root["object_count"], field="root object_count")
-    root_bytes_count = require_nonnegative_integer(root["object_bytes"], field="root object_bytes")
-    objects = root["objects"]
-    if not isinstance(objects, list) or not objects:
-        raise SystemExit(f"results root manifest requires a non-empty object list: {prefix}")
-
-    plain_object_fields = {"path", "bytes", "sha256"}
-    encoded_object_fields = plain_object_fields | {
-        "encoding",
-        "logical_path",
-        "logical_bytes",
-        "logical_sha256",
-    }
-    reserved_paths = {"_COMPLETE.json", "manifest.json", "_WITHDRAWN.json", "_currency.json"}
-    reserved_folded = {key.casefold() for key in reserved_paths}
-    expected = {}
-    encoded = {}
-    root_object_bytes = 0
-    object_set = []
-    for item in objects:
-        if not isinstance(item, dict) or not (
-            set(item) == plain_object_fields
-            or set(item) == encoded_object_fields
-        ):
-            raise SystemExit(f"results root manifest object has an unexpected schema: {prefix}")
-        relative_path = canonical_relative(item["path"], bound=True)
-        if relative_path.split("/")[0].casefold() in reserved_folded or relative_path in expected:
-            raise SystemExit(f"results root manifest paths are duplicate or reserved: {prefix}")
-        object_bytes = require_nonnegative_integer(
-            item["bytes"], field=f"results object bytes {relative_path}"
-        )
-        object_sha256 = require_sha256(
-            item["sha256"], field=f"results object SHA-256 {relative_path}"
-        )
-        if "encoding" in item:
-            # bytes/sha256 above describe the STORED zstd object; the logical
-            # triple describes the plain file the donor's tree must end up with.
-            if item["encoding"] != "zstd":
-                raise SystemExit(
-                    f"results object has an unsupported transport encoding: {prefix}{relative_path}"
-                )
-            logical_path = canonical_relative(item["logical_path"], bound=True)
-            if logical_path.split("/")[0].casefold() in reserved_folded:
-                raise SystemExit(f"results object encodes a reserved name: {prefix}{logical_path}")
-            if relative_path != logical_path + ".zst":
-                raise SystemExit(
-                    f"results transport path is not its logical path plus .zst: {prefix}{relative_path}"
-                )
-            encoded[relative_path] = (
-                logical_path,
-                require_nonnegative_integer(
-                    item["logical_bytes"], field=f"results object logical bytes {relative_path}"
-                ),
-                require_sha256(
-                    item["logical_sha256"], field=f"results object logical SHA-256 {relative_path}"
-                ),
-            )
-        expected[relative_path] = (object_bytes, object_sha256)
-        root_object_bytes += object_bytes
-        object_set.append({"path": relative_path, "bytes": object_bytes, "sha256": object_sha256})
-    if list(expected) != sorted(expected):
-        raise SystemExit(f"results root manifest paths are not canonical sorted order: {prefix}")
-    if root_count != len(expected) or root_bytes_count != root_object_bytes:
-        raise SystemExit(f"results root manifest totals differ from its objects: {prefix}")
-    # A decoded object is installed at its logical path, so that path must name
-    # nothing else. Logical paths are unique among themselves (each is a unique
-    # stored path minus ".zst") and are never reserved (checked above); none may
-    # equal any stored object's path.
-    logical_collisions = sorted(
-        {logical_path for logical_path, _bytes, _sha256 in encoded.values()} & set(expected)
-    )
-    if logical_collisions:
-        raise SystemExit(
-            f"results logical path collides with another object: {prefix}{logical_collisions[0]}"
-        )
-
-    storage.distinct([*expected, *(value[0] for value in encoded.values())], bound=True)
-    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-    expected["manifest.json"] = (len(manifest_bytes), manifest_sha256)
-    object_set.append(
-        {"path": "manifest.json", "bytes": len(manifest_bytes), "sha256": manifest_sha256}
-    )
-    object_set.sort(key=lambda item: item["path"])
-    object_set_sha256 = hashlib.sha256(
-        json.dumps(
-            object_set,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
-    ).hexdigest()
-    if marker_payload["object_set_sha256"] != object_set_sha256:
-        raise SystemExit(f"results marker object set does not bind the root manifest: {prefix}")
-    if marker_count != len(expected) or marker_bytes_count != sum(item[0] for item in expected.values()):
-        raise SystemExit(f"results marker totals differ from the exact plan objects: {prefix}")
-
-    for path, (size, sha256) in expected.items():
-        if path.partition("/")[0].casefold() == "sources":
-            logical, _, digest = encoded.get(path, (path, size, sha256))
-            storage.source_path(logical, digest)
-            if path in shared:
-                by_suffix[path] = shared[path]
-    expected_suffixes = set(expected) | {"_COMPLETE.json"}
-    if set(by_suffix) != expected_suffixes:
-        missing = sorted(expected_suffixes - set(by_suffix))[:5]
-        extra = sorted(set(by_suffix) - expected_suffixes)[:5]
-        raise SystemExit(
-            f"results plan listing differs from its manifest: missing={missing} extra={extra}"
-        )
-    for relative_path, (object_bytes, _sha256) in expected.items():
-        if by_suffix[relative_path].size != object_bytes:
-            raise SystemExit(f"results object size differs from manifest: {prefix}{relative_path}")
-
-    identity, _ = controls.preflight(
-        control_state, chain, assay, marker_payload, storage.sha(marker_bytes),
-        expected, encoded, lambda key: capture_control(by_suffix[key], label="inner v6 manifest"), signed,
-    )
-    return ResultsActivation(
-        assay=assay,
-        identity=identity,
-        expected_sha256={
-            **{key: value[1] for key, value in expected.items()},
-            "_COMPLETE.json": storage.sha(marker_bytes),
-        },
-        encoded=encoded,
-        objects=by_suffix,
-    )
-
-lab_groups, result_groups, shared = {}, {}, {}
-for remote in records:
-    if remote.relative.startswith("sources/"):
-        shared[remote.relative] = remote
-        continue
-    pattern, groups = (LAB_RE, lab_groups) if remote.section == "lab" else (RESULTS_RE, result_groups)
-    match = pattern.fullmatch(remote.relative)
-    if match is None:
-        raise SystemExit(f"invalid {remote.section} path: {remote.relative}")
-    assay = controls.assay_id(match.group(1))
-    groups.setdefault(assay, []).append(remote)
-if "lab" in requested_sections and not lab_groups:
-    if only == "lab":
-        raise SystemExit("no complete stable lab view is available")
-    requested_sections.discard("lab")
-
-if "results" in requested_sections and currencies.keys() - result_groups.keys() - tombstones:
-    raise SystemExit("missing results for a currency stream")
-if "results" in requested_sections and not result_groups:
-    raise SystemExit("no complete stable donor-results view is available")
-
-expected_lab_sha256 = {}
-for assay, group in sorted(lab_groups.items()):
-    lab_projection = resolve_lab_activation(
-        assay=assay,
-        group=group,
-    )
-    overlap = set(expected_lab_sha256) & set(lab_projection)
-    if overlap:
-        raise SystemExit(f"duplicate activated lab path: {sorted(overlap)[0]}")
-    expected_lab_sha256.update(lab_projection)
-
-activations = [
-    resolve_results_activation(
-        assay=assay,
-        group=group,
-    )
-    for assay, group in sorted(result_groups.items())
-]
-activations = [item for item in activations if item is not None]
-existing_active = prior_descriptor.get("active_results", {})
-if not isinstance(existing_active, dict):
-    raise SystemExit("existing local active_results must be an object")
-
-active_by_assay = {}
-if "results" in requested_sections:
-    current_by_assay = {activation.assay: activation for activation in activations}
-    if len(current_by_assay) != len(activations):
-        raise SystemExit("multiple stable result views collided for one sample")
-    missing_assays = sorted(set(existing_active) - set(current_by_assay) - tombstones)
-    if missing_assays:
-        raise SystemExit(
-            f"remote results listing would roll back active assays: {missing_assays}"
-        )
-    active_by_assay = current_by_assay
-
-# Reuse the selected paths for an unchanged query. Still project every
-# object, validate the shared inventory and recapture the remote controls.
-active_payload = {}
-if (os.environ.get("GENOME_SYNC_QUERY_ROOT") and only == "results" and active_by_assay
-    and {k: v.identity for k, v in active_by_assay.items()} ==
-        {k: v["identity"] for k, v in existing_active.items()}):
-    active_payload = existing_active
-    (control_dir / "anchor").write_text(next(reversed(chain)))
-elif active_by_assay:
-    from genome_sync.activation import choose_install, local
-    ids_path = control_dir / "ids.json"
-    if not ids_path.exists():
-        ids_path.write_bytes(storage.encode({
-            name: choose_install(destination_root, prior_descriptor, name, activation.identity,
-                                 control_state, chain, dry_run == "1")
-            for name, activation in active_by_assay.items()
-        }))
-    ids = storage.load(ids_path)
-    for name, activation in active_by_assay.items():
-        active_payload[name] = {
-            "identity": activation.identity,
-            "install_id": ids[name],
-            "local_path": local(name, ids[name]),
-            "remote_activation_validated": True,
-            "local_materialization_complete": True,
-            **dict.fromkeys(COUNTERS, 0),
-        }
-active_results_path.write_text(
-    json.dumps(active_payload, indent=2, sort_keys=True) + "\n",
-    encoding="utf-8",
-)
-
-# Each row: (remote object, stored SHA-256, local path, transport). transport is
-# None for plain objects, else (logical local path, logical bytes, logical SHA-256)
-# and the local path is the logical one: encoded names never reach the tree.
-projected_rows = []
-for remote in records:
-    if remote.section == "lab" and remote.relative in expected_lab_sha256:
-        projected_rows.append((remote, expected_lab_sha256[remote.relative], remote.relative, None))
-# One physical source may be authorized by several complete, independent inventories.
-# Compare the entire stored and decoded identity before collapsing transfer rows.
-source_rows = {}
-for activation in active_by_assay.values():
-    base = active_payload[activation.assay]["local_path"]
-    for path, remote in activation.objects.items():
-        transport = activation.encoded.get(path)
-        logical = transport[0] if transport else path
-        digest = activation.expected_sha256[path]
-        if path in shared:
-            row = (remote, digest, logical, transport)
-            if source_rows.setdefault(path, row) != row:
-                raise SystemExit(f"conflicting shared source pins: {path}")
-        else:
-            projected_rows.append((remote, digest, f"{base}/{logical}", transport))
-# The store may still hold sources of an earlier release. No active inventory lists them, so they stay there.
-projected_rows.extend(source_rows.values())
-
-local_paths = [local_relative for _remote, _sha256, local_relative, _transport in projected_rows]
-storage.distinct(local_paths, bound=False)
-if len(local_paths) != len(set(local_paths)):
-    raise SystemExit("activated objects collide after local bundle projection")
-# Row columns (every plan TSV reader depends on this order): remote SHA-1,
-# stored bytes, stored SHA-256, B2 key, local path, encoding, local bytes, local
-# SHA-256. A plain row's encoding is "identity" and its local identity is its
-# stored identity; a zstd row's local identity is the decoded logical file.
-for remote, expected_sha256, local_relative, transport in sorted(
-    projected_rows, key=lambda item: item[2]
-):
-    if transport is None:
-        encoding, logical_size, logical_sha256 = "identity", remote.size, expected_sha256
-    else:
-        encoding = "zstd"
-        _logical_path, logical_size, logical_sha256 = transport
-    print(
-        f"{remote.remote_sha1}\t{remote.size}\t{expected_sha256}\t"
-        f"{remote.key}\t{local_relative}\t{encoding}\t{logical_size}\t{logical_sha256}"
-    )
-PYEOF
-
-verify_remote_snapshot() {
-  "${PY[@]}" -I "$CONTROL_DIR/verify-snapshot.py" "$RAWJSON" "$DONOR" "$ONLY" "$EXCLUDE" "$BUCKET" "$CONTROL_DIR" "$B2_VERSION" "$DEST_ABS" "$ACTIVE_RESULTS" "$CLIENT_SRC" "$DRYRUN" > "$VERIFIED" \
-    || { say "\n${R}  The remote listing or activation evidence violated the donor contract.${X}"; return 1; }
-}
-recheck_remote_snapshot() {
-  # Results may have been withdrawn while payloads were in flight. Recapture
-  # their control evidence before committing a local activation descriptor.
-  list_remote \
-    || { say "${R}Could not recheck package currency; local activation withheld.${X}"; exit 1; }
-  transaction relist || exit 1
-  verify_remote_snapshot || exit 1
-  if ! cmp -s "$CONTROL_DIR/initial-active-results.json" "$ACTIVE_RESULTS" \
-    || ! cmp -s "$CONTROL_DIR/initial-verified.tsv" "$VERIFIED"; then
-    say "${R}The remote snapshot changed during download; local activation withheld. Run genome-sync again.${X}"
-    exit 1
-  fi
-}
-
-verify_remote_snapshot || exit 1
 if [ "$DRYRUN" -eq 0 ]; then
-  transaction sweep || exit 1
+  sync_bridge sweep "$DEST_ABS" || exit 1
 fi
-cp "$ACTIVE_RESULTS" "$CONTROL_DIR/initial-active-results.json" || exit 1
-cp "$VERIFIED" "$CONTROL_DIR/initial-verified.tsv" || exit 1
-if [ -f "$CONTROL_DIR/anchor" ]; then
-  recheck_remote_snapshot
-  transaction unchanged || exit 1
+
+sync_bridge plan "$RAWJSON" "$DONOR" "$ONLY" "$EXCLUDE" "$BUCKET" "$CONTROL_DIR" "$B2_VERSION" "$DEST_ABS" "$CLIENT_SRC" "$DRYRUN" "$PRUNE" > "$VERIFIED" \
+  || { say "\n${R}  The remote listing or signed control evidence violated delivery-wire-v1.${X}"; exit 1; }
+
+if [ -f "$CONTROL_DIR/inactive" ]; then
+  inactive_status="$(cat "$CONTROL_DIR/inactive")"
+  say "\n${Y}  Remote status is ${inactive_status} (no active generation). Check ${DEST_ABS}/START_HERE.md.${X}"
+  log_event "finish status=${inactive_status}"
+  persist_log >/dev/null 2>&1 || true
   exit 0
 fi
+
 fs_guard validate-tree || exit 1
 if [ -z "$TEMP_ROOT" ]; then
   make_temp_root
@@ -1987,110 +1228,12 @@ fi
 verified_file_count=$(wc -l < "$VERIFIED" | tr -d ' ')
 verified_bytes=$(awk -F '\t' '{total += $2} END {printf "%.0f", total}' "$VERIFIED")
 say "  ${G}Verified remote snapshot:${X} ${verified_file_count} files, $(human "$verified_bytes")"
-if [ "$(tr -d '[:space:]' < "$ACTIVE_RESULTS")" != "{}" ]; then
-  "${PY[@]}" - "$ACTIVE_RESULTS" <<'PYEOF'
-import json
-import sys
-
-active = json.load(open(sys.argv[1], encoding="utf-8"))
-for assay, item in sorted(active.items()):
-    record = item["identity"]
-    print(
-        f"    results · {assay} · plan {record['plan_sha256'][:12]} "
-        f"· activated {record['authorized_at']}"
-    )
-PYEOF
-fi
-awk -F '\t' '$5 ~ /^labs\/[^\/]+\/lab_manifest\.json$/ {printf "    lab · %s · plan %s\n", $5, substr($3, 1, 12)}' "$VERIFIED"
 log_event "verified remote_files=${verified_file_count} remote_bytes=${verified_bytes}"
 
 say "  ${G}Materialization:${X} all ${verified_file_count} verified files selected"
 
 if [ "$COMMAND" != "setup" ]; then
   unset KEY_ID APP_KEY B2_APPLICATION_KEY_ID B2_APPLICATION_KEY
-fi
-
-if [ -n "$(find "$DEST_ABS" -type f ! -path "$DEST_ABS/.genome-download-tmp.*/*" -print -quit 2>/dev/null)" ]; then
-  say "  ${D}indexing existing verified content for differential sync${X}"
-  "${PY[@]}" - "$DEST_ABS" "$MANIFEST" "$existing_donor" "$CONTROL_DIR/prior.json" <<'PYEOF' > "$LOCAL_INDEX" \
-    || { say "${R}could not build the local content index${X}"; exit 1; }
-import hashlib
-import json
-import os
-import stat
-import sys
-from pathlib import Path, PurePosixPath
-
-root = Path(sys.argv[1])
-manifest_name = sys.argv[2]
-manifest_donor = sys.argv[3]
-
-# Quoted: the engine runs on the donor's first python3, which can be macOS's 3.9,
-# where an unquoted `str | None` annotation raises TypeError at definition time.
-def canonical_relative(path: Path) -> "str | None":
-    try:
-        relative = path.relative_to(root).as_posix()
-    except ValueError:
-        return None
-    pure = PurePosixPath(relative)
-    if (
-        not relative
-        or "\\" in relative
-        or "\x00" in relative
-        or "\t" in relative
-        or "\n" in relative
-        or pure.is_absolute()
-        or pure.as_posix() != relative
-        or any(part in {"", ".", ".."} for part in pure.parts)
-    ):
-        return None
-    if relative in {manifest_name, ".genome-withdrawals.json"} or pure.parts[0].startswith(".genome-download-tmp."):
-        return None
-    return relative
-
-def emit(size: int, sha1: str, sha256: str, relative: str) -> None:
-    if size < 0 or len(sha256) != 64 or any(char not in "0123456789abcdef" for char in sha256):
-        return
-    if sha1 != "unverified" and (
-        len(sha1) != 40 or any(char not in "0123456789abcdef" for char in sha1)
-    ):
-        return
-    print(size, sha1, sha256, relative, sep="\t")
-
-manifest_path = Path(sys.argv[4])
-if manifest_donor and manifest_path.is_file() and not manifest_path.is_symlink():
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    files = manifest.get("files")
-    retained = manifest.get("retained_files", {})
-    if (
-        manifest.get("donor") != manifest_donor
-        or not isinstance(files, dict)
-        or not isinstance(retained, dict)
-    ):
-        raise SystemExit("existing local genome manifest is malformed")
-    # Retained files are still managed bytes: they stay reusable, and an explicit
-    # --prune on a later run must still be able to see and remove them.
-    managed = {**files, **retained}
-    # A damaged file moves to unavailable_files. It is still ours to replace.
-    names = {**managed, **manifest.get("unavailable_files", {})}
-    manifest_path.with_name("managed.txt").write_text("".join(name + "\n" for name in names), encoding="utf-8")
-    for relative, record in sorted(managed.items()):
-        if not isinstance(relative, str) or not isinstance(record, dict):
-            continue
-        path = root / relative
-        canonical = canonical_relative(path)
-        try:
-            observed = path.lstat()
-        except FileNotFoundError:
-            continue
-        if canonical != relative or not stat.S_ISREG(observed.st_mode):
-            continue
-        size = record.get("size")
-        sha256 = record.get("sha256")
-        sha1 = record.get("remote_sha1") or "unverified"
-        if isinstance(size, int) and isinstance(sha1, str) and isinstance(sha256, str):
-            emit(size, sha1, sha256, relative)
-PYEOF
 fi
 
 new=0; changed=0; unchanged=0; reused=0; total_xfer=0; local_reuse_bytes=0
@@ -2202,7 +1345,7 @@ transport_peak_bytes=$(awk -F '\t' '$1!="reused-local" && $7=="zstd" { print $3 
   sort -rn | awk -v jobs="$JOBS" 'NR<=jobs {s+=$1} END {printf "%.0f",s}')
 # Binding needs a separate logical copy. Default retention may also copy
 # retired bytes before publication to avoid moving a leased bundle.
-extra_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {old[$4]=1; next} !($5 in old) && $5 ~ /^results\/[^\/]+\/[^\/]+\/v6\// {s += $7} END {printf "%.0f", s}' "$LOCAL_INDEX" "$VERIFIED")
+extra_bytes=0
 if [ "$PRUNE" -eq 0 ]; then
   retired_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {retire[$1]=1; next} $4 !~ /^_retained\// && ($4 in retire) {s += $1} END {printf "%.0f", s}' "$PRUNES" "$LOCAL_INDEX")
   extra_bytes=$((extra_bytes + retired_bytes))
@@ -2214,8 +1357,8 @@ if [ "$ONLY" != lab ] && [ "$EXCLUDE" != results ]; then
   say "  Report, evidence and sources: $(human "$((total_xfer - lab_bytes))") to download"
 fi
 if [ "$ONLY" != results ] && [ "$EXCLUDE" != lab ]; then
-  assays=$(awk -F '\t' 'split($5,a,"/")==3 && a[1]=="labs" && a[3]=="lab_manifest.json" {
-    printf "%s%s", sep, a[2]; sep=", "
+  assays=$(awk -F '\t' 'split($5,a,"/")>=3 && a[1]=="labs" {
+    if (!seen[a[2]]++) { printf "%s%s", sep, a[2]; sep=", " }
   }' "$VERIFIED") || exit 1
   if [ -n "$assays" ]; then
     say "  Original reads ($assays): $(human "$lab_bytes") to download"
@@ -2257,8 +1400,8 @@ if [ "$DRYRUN" -eq 1 ]; then
     ' "$PRUNES"
     [ "$PRUNE" -eq 1 ] || say "    ${D}(pass --prune to delete them instead)${X}"
   }
-  if [ "$(tr -d '[:space:]' < "$ACTIVE_RESULTS")" != "{}" ]; then
-    say "\n  ${D}would refresh the donor-root and assay Markdown guides${X}"
+  if [ -f "$CONTROL_DIR/plan-meta.json" ]; then
+    say "\n  ${D}would refresh START_HERE.md and donor_report.txt${X}"
   fi
   say "\n  ${D}(dry run — no donor files changed)${X}\n"
   log_event "finish status=dry-run"
@@ -2287,7 +1430,6 @@ if [ -n "$ENROLL" ] && [ "$SETUP_REPEATED" -eq 0 ] && [ -z "$ONLY$EXCLUDE" ] && 
     r|R)
       trap - EXIT
       cleanup
-      exec 7>&-
       exec "$BASH" "$0" resume-results "$DEST_ABS" ;;
     ""|y|Y) confirmation_required=0 ;;
     *) say "  Cancelled. Access saved. Run genome-sync to resume."; exit 0 ;;
@@ -2411,7 +1553,7 @@ wait_for_prefetch() {
 }
 
 if [ "$reused" -gt 0 ]; then
-  transaction reuse || exit 1
+  sync_bridge reuse "$DEST_ABS" "$CONTROL_DIR" || exit 1
 fi
 if [ -s "$TODO" ]; then
   hr; say "  ${B}${BL}Synchronizing…${X}"
@@ -2595,408 +1737,9 @@ EOF
   fi
 fi
 
-transaction retain || exit 1
-
-manifest_temporary="$TEMP_ROOT/manifest.json"
-"${PY[@]}" - "$manifest_temporary" "$DONOR" "$BUCKET" "$VERIFIED" "$HASHES" "$CONTROL_DIR/prior.json" "$ONLY" "$EXCLUDE" "$ACTIVE_RESULTS" "$DEST_ABS" "$PRUNE" "$CLIENT_SRC" <<'PYEOF' \
-  || { say "${R}could not build a complete local manifest${X}"; exit 1; }
-import datetime
-import hashlib
-import json
-import os
-import re
-import stat
-import sys
-from pathlib import Path, PurePosixPath
-
-(
-    manifest_path,
-    donor,
-    bucket,
-    verified_path,
-    hashes_path,
-    existing_manifest_path,
-    only,
-    exclude,
-    active_results_path,
-    location,
-    prune_requested_text,
-    client_src,
-) = sys.argv[1:]
-prune_requested = prune_requested_text == "1"
-sys.path.insert(0, client_src)
-from genome_sync.storage import SCHEMA, section_of
-
-SHA1_RE = re.compile(r"[0-9a-f]{40}")
-SHA256_RE = re.compile(r"[0-9a-f]{64}")
-destination_root = Path(location)
-
-def canonical_managed_relative(relative):
-    if (
-        not isinstance(relative, str)
-        or not relative
-        or "\\" in relative
-        or any(character in relative for character in "\x00\n\r\t")
-    ):
-        raise SystemExit(f"existing manifest has a noncanonical managed path: {relative!r}")
-    parsed = PurePosixPath(relative)
-    if (
-        parsed.is_absolute()
-        or parsed.as_posix() != relative
-        or any(part in {"", ".", ".."} for part in parsed.parts)
-    ):
-        raise SystemExit(f"existing manifest has a noncanonical managed path: {relative!r}")
-    return parsed
-
-def normalize_file_record(record, *, relative):
-    if not isinstance(record, dict):
-        raise SystemExit(f"existing file record is malformed: {relative}")
-    size = record.get("size")
-    remote_sha1 = record.get("remote_sha1")
-    sha256 = record.get("sha256")
-    proof = record.get("proof")
-    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-        raise SystemExit(f"existing file size is malformed: {relative}")
-    if remote_sha1 is not None and (
-        not isinstance(remote_sha1, str) or SHA1_RE.fullmatch(remote_sha1) is None
-    ):
-        raise SystemExit(f"existing file SHA-1 is malformed: {relative}")
-    if not isinstance(sha256, str) or SHA256_RE.fullmatch(sha256) is None:
-        raise SystemExit(f"existing file SHA-256 is malformed: {relative}")
-    if not isinstance(proof, str) or not proof:
-        raise SystemExit(f"existing file proof is malformed: {relative}")
-    normalized = {
-        "size": size,
-        "remote_sha1": remote_sha1,
-        "sha256": sha256,
-        "proof": proof,
-    }
-    # Optional: the stored zstd object this decoded local file came from. It
-    # rides with the record when carried or retired so provenance is never lost.
-    transport = record.get("transport")
-    if transport is not None:
-        if (
-            not isinstance(transport, dict)
-            or set(transport) != {"encoding", "path", "bytes", "sha256", "remote_sha1"}
-            or transport["encoding"] != "zstd"
-            or isinstance(transport["bytes"], bool)
-            or not isinstance(transport["bytes"], int)
-            or transport["bytes"] < 0
-            or not isinstance(transport["sha256"], str)
-            or SHA256_RE.fullmatch(transport["sha256"]) is None
-            or (
-                transport["remote_sha1"] is not None
-                and (
-                    not isinstance(transport["remote_sha1"], str)
-                    or SHA1_RE.fullmatch(transport["remote_sha1"]) is None
-                )
-            )
-        ):
-            raise SystemExit(f"existing file transport record is malformed: {relative}")
-        canonical_managed_relative(transport["path"])
-        normalized["transport"] = dict(transport)
-    return normalized
-
-def audit_carried_file(relative, record):
-    parsed = canonical_managed_relative(relative)
-    expected = normalize_file_record(record, relative=relative)
-    path = destination_root.joinpath(*parsed.parts)
-    try:
-        before = path.lstat()
-    except FileNotFoundError:
-        return None, {**expected, "reason": "missing_local_file"}
-    if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-        raise SystemExit(f"carried manifest path is not a regular file: {relative}")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        opened_before = os.fstat(descriptor)
-        digest = hashlib.sha256()
-        while True:
-            chunk = os.read(descriptor, 8 * 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-        opened_after = os.fstat(descriptor)
-    finally:
-        os.close(descriptor)
-    identity = lambda value: (
-        value.st_dev,
-        value.st_ino,
-        value.st_mode,
-        value.st_size,
-        value.st_mtime_ns,
-        value.st_ctime_ns,
-    )
-    if identity(opened_before) != identity(opened_after) or identity(before) != identity(opened_after):
-        raise SystemExit(f"carried local file changed while hashing: {relative}")
-    observed_sha256 = digest.hexdigest()
-    if opened_after.st_size != expected["size"]:
-        return None, {
-            **expected,
-            "reason": "local_size_mismatch",
-            "observed_size": opened_after.st_size,
-            "observed_sha256": observed_sha256,
-        }
-    if observed_sha256 != expected["sha256"]:
-        return None, {
-            **expected,
-            "reason": "local_sha256_mismatch",
-            "observed_size": opened_after.st_size,
-            "observed_sha256": observed_sha256,
-        }
-    return expected, None
-
-requested_sections = {only} if only else {"lab", "results"}
-if exclude:
-    requested_sections.discard(exclude)
-
-def read_plan_rows(path, *, duplicate_label):
-    """Parse plan TSV rows keyed by local path (columns: see the plan writer)."""
-    rows = {}
-    for line in open(path, encoding="utf-8"):
-        fields = line.rstrip("\n").split("\t")
-        if len(fields) != 8:
-            raise SystemExit(f"malformed plan row: {fields[4] if len(fields) > 4 else line!r}")
-        remote_sha1, size, expected_sha256, key, relative, encoding, logical_size, logical_sha256 = fields
-        if relative in rows:
-            raise SystemExit(f"{duplicate_label}: {relative}")
-        if encoding not in {"identity", "zstd"} or not key.startswith(donor + "/"):
-            raise SystemExit(f"malformed plan row: {relative}")
-        rows[relative] = {
-            "size": int(size),
-            "remote_sha1": None if remote_sha1 == "unverified" else remote_sha1,
-            "expected_sha256": expected_sha256,
-            "stored_path": key[len(donor) + 1 :],
-            "encoding": encoding,
-            "logical_size": int(logical_size),
-            "logical_sha256": logical_sha256,
-        }
-    return rows
-
-def local_identity(row):
-    """(size, remote SHA-1, SHA-256, transport) the local file at the row's path must
-    carry. A zstd row is installed decoded: its bytes match the logical identity, no
-    B2 object holds them (no remote SHA-1), and `transport` names the stored object."""
-    if row["encoding"] == "zstd":
-        return (
-            row["logical_size"],
-            None,
-            row["logical_sha256"],
-            {
-                "encoding": "zstd",
-                "path": row["stored_path"],
-                "bytes": row["size"],
-                "sha256": row["expected_sha256"],
-                "remote_sha1": row["remote_sha1"],
-            },
-        )
-    return row["size"], row["remote_sha1"], row["expected_sha256"], None
-
-remote = read_plan_rows(verified_path, duplicate_label="duplicate verified remote path")
-observed = {}
-for line in open(hashes_path, encoding="utf-8"):
-    relative, size, remote_sha1, sha256, proof = line.rstrip("\n").split("\t")
-    if relative in observed:
-        raise SystemExit(f"duplicate local hash record: {relative}")
-    observed[relative] = {
-        "size": int(size),
-        "remote_sha1": None if remote_sha1 == "unverified" else remote_sha1,
-        "sha256": sha256,
-        "proof": proof,
-    }
-if set(remote) != set(observed):
-    raise SystemExit(f"manifest hash coverage differs from remote plan: missing={sorted(set(remote)-set(observed))[:5]}")
-for relative, row in remote.items():
-    record = observed[relative]
-    size, remote_sha1, sha256, transport = local_identity(row)
-    if (
-        record["size"] != size
-        or record["remote_sha1"] != remote_sha1
-        or record["sha256"] != sha256
-    ):
-        raise SystemExit(f"manifest identity mismatch: {relative}")
-    if transport is not None:
-        record["transport"] = transport
-existing = {}
-existing_path = Path(existing_manifest_path)
-if existing_path.exists():
-    existing = json.load(open(existing_path, encoding="utf-8"))
-    if not isinstance(existing, dict) or (existing and existing.get("donor") != donor):
-        raise SystemExit("existing local manifest is malformed or belongs to another donor")
-existing_files = existing.get("files", {})
-if not isinstance(existing_files, dict) or any(not isinstance(item, dict) for item in existing_files.values()):
-    raise SystemExit("existing local manifest files must be an object of records")
-existing_unavailable = existing.get("unavailable_files", {})
-if not isinstance(existing_unavailable, dict) or any(
-    not isinstance(item, dict) for item in existing_unavailable.values()
-):
-    raise SystemExit("existing unavailable_files must be an object of records")
-existing_retained = existing.get("retained_files", {})
-if not isinstance(existing_retained, dict) or any(
-    not isinstance(item, dict) for item in existing_retained.values()
-):
-    raise SystemExit("existing retained_files must be an object of records")
-retained_and_materialized = sorted(set(existing_files) & set(existing_retained))
-if retained_and_materialized:
-    raise SystemExit(
-        f"existing file is both materialized and retained: {retained_and_materialized[0]}"
-    )
-# A retained record that failed its byte audit is disclosed for that run only. It
-# describes bytes outside the active snapshot, so reading it back as active state
-# would pin `materialization` to a partial that the snapshot never had.
-existing_active_unavailable = {
-    relative: record
-    for relative, record in existing_unavailable.items()
-    if record.get("retained") is not True
-}
-carried_candidates = {
-    relative: record
-    for relative, record in existing_files.items()
-    if section_of(relative) not in requested_sections
-}
-for relative, record in existing_active_unavailable.items():
-    if section_of(relative) in requested_sections:
-        continue
-    if relative in carried_candidates:
-        raise SystemExit(f"existing file is both materialized and unavailable: {relative}")
-    carried_candidates[relative] = record
-merged_files = {}
-merged_unavailable = {}
-for relative, record in sorted(carried_candidates.items()):
-    carried, unavailable = audit_carried_file(relative, record)
-    if carried is not None:
-        merged_files[relative] = carried
-    else:
-        merged_unavailable[relative] = unavailable
-merged_files.update(observed)
-
-# Keep prior bytes outside the active tree unless the user requested pruning.
-ATTIC_PREFIX = "_retained/"
-retained_candidates = {
-    key.removeprefix(ATTIC_PREFIX): record
-    for key, record in existing_retained.items()
-    if (not prune_requested or section_of(key.removeprefix(ATTIC_PREFIX)) not in requested_sections)
-    and not (key.startswith("_retained/sources/") and key.removeprefix(ATTIC_PREFIX) in remote)
-}
-if not prune_requested:
-    retained_candidates.update({
-        key: record for key, record in existing_files.items()
-        if section_of(key) in requested_sections and key not in remote
-    })
-merged_retained = {}
-retained_unavailable = {}
-for original, record in sorted(retained_candidates.items()):
-    managed_key = ATTIC_PREFIX + original
-    carried, unavailable = audit_carried_file(managed_key, record)
-    if managed_key in merged_files:
-        raise SystemExit(f"retained path is also an active manifest path: {managed_key}")
-    if carried is not None:
-        merged_retained[managed_key] = {
-            **carried,
-            "reason": "absent_from_active_snapshot",
-            "original_path": original,
-        }
-    else:
-        retained_unavailable[managed_key] = {
-            **unavailable,
-            "retained": True,
-            "original_path": original,
-        }
-
-for section in ("lab", "results"):
-    count = sum(section_of(relative) == section for relative in merged_unavailable)
-    if count:
-        print(f"  Missing or damaged {section} files: {count}. Run genome-sync sync --only {section}.")
-all_unavailable = {**merged_unavailable, **retained_unavailable}
-manifest_partitions = (
-    ("materialized", set(merged_files)),
-    ("unavailable", set(all_unavailable)),
-    ("retained", set(merged_retained)),
-)
-if len(merged_unavailable) + len(retained_unavailable) != len(all_unavailable):
-    raise SystemExit("active and retained unavailable manifest paths must be disjoint")
-for index, (left_label, left_paths) in enumerate(manifest_partitions):
-    for right_label, right_paths in manifest_partitions[index + 1 :]:
-        overlap = sorted(left_paths & right_paths)
-        if overlap:
-            raise SystemExit(
-                f"{left_label} and {right_label} manifest paths must be disjoint: {overlap[0]}"
-            )
-# Active records cannot point into the retention attic.
-for label, paths in manifest_partitions[:2]:
-    atticked = sorted(path for path in paths if path.startswith(ATTIC_PREFIX))
-    if atticked and label != "unavailable":
-        raise SystemExit(f"{label} manifest path invades the retention attic: {atticked[0]}")
-    if label == "unavailable":
-        for path in atticked:
-            if all_unavailable[path].get("retained") is not True:
-                raise SystemExit(f"active unavailable path invades the retention attic: {path}")
-
-if "results" in requested_sections:
-    active_results = json.load(open(active_results_path, encoding="utf-8"))
-    if not isinstance(active_results, dict) or not active_results:
-        raise SystemExit("results sync produced no active_results mapping")
-else:
-    active_results = existing.get("active_results", {})
-if not isinstance(active_results, dict):
-    raise SystemExit("active_results must be an object")
-synced_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-section_sync = existing.get("section_sync", {})
-if not isinstance(section_sync, dict):
-    raise SystemExit("existing section_sync must be an object")
-section_sync = dict(section_sync)
-for section in requested_sections:
-    section_sync[section] = synced_at
-payload = {
-    "tool": "download-genome.sh",
-    "schema": SCHEMA,
-    "donor": donor,
-    "bucket": bucket,
-    "location": location,
-    "synced_at": synced_at,
-    "section_sync": dict(sorted(section_sync.items())),
-    "active_results": dict(sorted(active_results.items())),
-    "file_count": len(merged_files),
-    "materialization": {
-        "complete": not merged_unavailable and all(
-            record["remote_activation_validated"] and record["local_materialization_complete"]
-            for record in active_results.values()
-        ),
-        "verified_remote_file_count": (
-            len(merged_files) + len(merged_unavailable)
-        ),
-        "verified_remote_bytes": sum(record["size"] for record in merged_files.values())
-        + sum(record["size"] for record in merged_unavailable.values()),
-        "materialized_file_count": len(merged_files),
-        "materialized_bytes": sum(record["size"] for record in merged_files.values()),
-        "omitted_file_count": 0,
-        "omitted_bytes": 0,
-        "unavailable_file_count": len(merged_unavailable),
-        "unavailable_bytes": sum(record["size"] for record in merged_unavailable.values()),
-        "retained_file_count": len(merged_retained),
-        "retained_bytes": sum(record["size"] for record in merged_retained.values()),
-        "retained_unavailable_file_count": len(retained_unavailable),
-        "retained_unavailable_bytes": sum(
-            record["size"] for record in retained_unavailable.values()
-        ),
-    },
-    "omitted_files": {},
-    "unavailable_files": dict(sorted(all_unavailable.items())),
-    "retained_files": dict(sorted(merged_retained.items())),
-    "files": dict(sorted(merged_files.items())),
-}
-with open(manifest_path, "w", encoding="utf-8") as destination:
-    json.dump(payload, destination, indent=2, sort_keys=True)
-    destination.write("\n")
-PYEOF
-chmod 600 "$manifest_temporary"
-transaction prepare "$manifest_temporary" || exit 1
 fs_guard validate-tree || exit 1
-if [ "$(tr -d '[:space:]' < "$ACTIVE_RESULTS")" != "{}" ]; then
-  recheck_remote_snapshot
-fi
-
-transaction publish "$manifest_temporary" || exit 1
+list_remote || { say "${R}Could not recheck package currency; local activation withheld.${X}"; exit 1; }
+sync_bridge activate "$RAWJSON" "$DONOR" "$BUCKET" "$CONTROL_DIR" "$B2_VERSION" "$DEST_ABS" "$CLIENT_SRC" "$PRUNE" || exit 1
 
 if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ "$COMMAND" = "setup" ] || [ "$COMMAND" = "sync" ]; }; then
   preference_only="$ONLY"

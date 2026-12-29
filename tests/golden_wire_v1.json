@@ -1,0 +1,633 @@
+{
+  "canonical_table_digest_vector": {
+    "canonical_rows_sha256": "d16cb397df12a4af290b3265c3f90865539dbc33ef2b6eb62e2ef9a29123036d",
+    "columns": [
+      "id",
+      "flag",
+      "num",
+      "dec",
+      "blob",
+      "day",
+      "ts",
+      "label",
+      "nested"
+    ],
+    "normalized_rows_json": [
+      [
+        "r1",
+        false,
+        0.0,
+        "0",
+        "0102",
+        "2026-01-01",
+        "2026-01-01T00:00:00+00:00",
+        "café",
+        null
+      ],
+      [
+        "r2",
+        true,
+        0.0,
+        "1.5",
+        "dead",
+        "2026-12-29",
+        "2026-12-29T12:00:00+00:00",
+        "café",
+        {
+          "k": [
+            1,
+            "00ff"
+          ]
+        }
+      ]
+    ],
+    "row_count": 2
+  },
+  "changes_v1_vector": {
+    "document": {
+      "compared": "signed_and_confirmations",
+      "confirmations": [
+        {
+          "after": {
+            "copies": 2
+          },
+          "before": {
+            "copies": 1
+          },
+          "gene": "BRCA1",
+          "question": "site_call/sr_1/chr1:100:A:G",
+          "reason": {
+            "calls_changed": true
+          }
+        }
+      ],
+      "counts": {
+        "added": 0,
+        "answered": 0,
+        "confirmation": 1,
+        "coverage": 0,
+        "dropped": 0,
+        "gap": 0,
+        "gone": 0,
+        "guidance": 0,
+        "replaced": 0,
+        "result_changed": 1,
+        "same_answer": 10,
+        "unanswered_in_both": 2,
+        "withheld": 0
+      },
+      "current": {
+        "generation": 2,
+        "genome_duckdb_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "plan_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "published_at": "2026-12-29T10:00:00Z"
+      },
+      "donor_id": "donor-golden",
+      "previous": {
+        "generation": 1,
+        "genome_duckdb_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "plan_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "published_at": "2026-12-28T10:00:00Z"
+      },
+      "rows": [
+        {
+          "after": {
+            "diplotype": "*1/*17"
+          },
+          "before": {
+            "diplotype": "*1/*2"
+          },
+          "blocked_by": [],
+          "change": "result_changed",
+          "dropped": [],
+          "gene": "CYP2C19",
+          "question": "pgx_diplotype/CYP2C19",
+          "reason": null,
+          "rule": "pgx_diplotype"
+        }
+      ],
+      "schema_version": "donor-changes/v1"
+    },
+    "raw": "{\"compared\":\"signed_and_confirmations\",\"confirmations\":[{\"after\":{\"copies\":2},\"before\":{\"copies\":1},\"gene\":\"BRCA1\",\"question\":\"site_call/sr_1/chr1:100:A:G\",\"reason\":{\"calls_changed\":true}}],\"counts\":{\"added\":0,\"answered\":0,\"confirmation\":1,\"coverage\":0,\"dropped\":0,\"gap\":0,\"gone\":0,\"guidance\":0,\"replaced\":0,\"result_changed\":1,\"same_answer\":10,\"unanswered_in_both\":2,\"withheld\":0},\"current\":{\"generation\":2,\"genome_duckdb_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"plan_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"published_at\":\"2026-12-29T10:00:00Z\"},\"donor_id\":\"donor-golden\",\"previous\":{\"generation\":1,\"genome_duckdb_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"plan_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"published_at\":\"2026-12-28T10:00:00Z\"},\"rows\":[{\"after\":{\"diplotype\":\"*1/*17\"},\"before\":{\"diplotype\":\"*1/*2\"},\"blocked_by\":[],\"change\":\"result_changed\",\"dropped\":[],\"gene\":\"CYP2C19\",\"question\":\"pgx_diplotype/CYP2C19\",\"reason\":null,\"rule\":\"pgx_diplotype\"}],\"schema_version\":\"donor-changes/v1\"}",
+    "sha256": "8446301106f60c01d367c38b0f0cc9e20b2784dedac0ece4487888a7fce362fa"
+  },
+  "current_gen1": {
+    "envelope_raw": "{\"domain\":\"genome-sync/current/v1\",\"envelope_schema\":\"delivery-wire-v1/envelope\",\"key_id\":\"op-ed25519-2026-active\",\"payload_b64\":\"eyJhY3RpdmVfZ2VuZXJhdGlvbiI6MSwiYWN0aXZlX21hbmlmZXN0X3NoYTI1NiI6ImZiMmUzMWVjNzA4NWE3MDQzYjA3OGMxMTQ5Y2UyMWQwMjc5NzQ5NzA1NzhmYWQ4NzM3ODgwZWFkNjNiMGE0ZDQiLCJjb250cm9sX3NlcSI6MSwiZG9ub3JfaWQiOiJkb25vci1nb2xkZW4iLCJtYW5pZmVzdF9wcmVmaXgiOiJnMS1mYjJlMzFlYzcwODUiLCJtaW5pbXVtX2dlbmVyYXRpb24iOjEsIm5vdGljZXMiOltdLCJwdWJsaXNoZWRfYXQiOiIyMDI2LTEyLTI5VDEyOjAwOjAwWiIsInNjaGVtYV92ZXJzaW9uIjoiZGVsaXZlcnktd2lyZS12MS9jdXJyZW50Iiwid2l0aGRyYXduX2dlbmVyYXRpb25zIjpbXX0=\",\"sig_hex\":\"fe3e29d537954451fd5bbf13e988cadda6745c3393d075329d472182ab208c39bd79f7645eddc27c76816c9d2087e24ff4d61e20ba09ff4cbfa80454e727990f\"}",
+    "envelope_sha256": "684f0e3da17a6effe52a13063a70dcfffcdbd1bbf88bb783b1979f18a32d5eba",
+    "payload": {
+      "active_generation": 1,
+      "active_manifest_sha256": "fb2e31ec7085a7043b078c1149ce21d027974970578fad8737880ead63b0a4d4",
+      "control_seq": 1,
+      "donor_id": "donor-golden",
+      "manifest_prefix": "g1-fb2e31ec7085",
+      "minimum_generation": 1,
+      "notices": [],
+      "published_at": "2026-12-29T12:00:00Z",
+      "schema_version": "delivery-wire-v1/current",
+      "withdrawn_generations": []
+    }
+  },
+  "current_withdrawn": {
+    "envelope_raw": "{\"domain\":\"genome-sync/current/v1\",\"envelope_schema\":\"delivery-wire-v1/envelope\",\"key_id\":\"op-ed25519-2026-backup\",\"payload_b64\":\"eyJhY3RpdmVfZ2VuZXJhdGlvbiI6bnVsbCwiYWN0aXZlX21hbmlmZXN0X3NoYTI1NiI6bnVsbCwiY29udHJvbF9zZXEiOjIsImRvbm9yX2lkIjoiZG9ub3ItZ29sZGVuIiwibWFuaWZlc3RfcHJlZml4IjpudWxsLCJtaW5pbXVtX2dlbmVyYXRpb24iOjIsIm5vdGljZXMiOlt7Im5vdGljZV9pZCI6Im4tMDAxIiwic2V2ZXJpdHkiOiJ3aXRoZHJhd24iLCJ0ZXh0IjoiR2VuZXJhdGlvbiAxIHdpdGhkcmF3biBwZW5kaW5nIHJlY29tcHV0YXRpb24uIn1dLCJwdWJsaXNoZWRfYXQiOiIyMDI2LTEyLTI5VDExOjU5OjAwWiIsInNjaGVtYV92ZXJzaW9uIjoiZGVsaXZlcnktd2lyZS12MS9jdXJyZW50Iiwid2l0aGRyYXduX2dlbmVyYXRpb25zIjpbeyJnZW5lcmF0aW9uIjoxLCJtYW5pZmVzdF9zaGEyNTYiOiJmYjJlMzFlYzcwODVhNzA0M2IwNzhjMTE0OWNlMjFkMDI3OTc0OTcwNTc4ZmFkODczNzg4MGVhZDYzYjBhNGQ0IiwicmVhc29uIjoiY2xhaW0gd2l0aGRyYXdhbCBwZW5kaW5nIHJlY29tcGlsZSIsIndpdGhkcmF3bl9hdCI6IjIwMjYtMTItMjlUMTM6MDA6MDBaIn1dfQ==\",\"sig_hex\":\"7e4ec5e931567f8985a425e67df543b29c009d7ed0b46765ee58a7273990e834d7c810abb90bfa4d9f092f18133c5230cc62fed9b017061de5755dbd9f03190d\"}",
+    "envelope_sha256": "5c42f6be6f38df5d3a22677ad43994e2d2d24909c46aff7d62dabc7174dd4c5a",
+    "payload": {
+      "active_generation": null,
+      "active_manifest_sha256": null,
+      "control_seq": 2,
+      "donor_id": "donor-golden",
+      "manifest_prefix": null,
+      "minimum_generation": 2,
+      "notices": [
+        {
+          "notice_id": "n-001",
+          "severity": "withdrawn",
+          "text": "Generation 1 withdrawn pending recomputation."
+        }
+      ],
+      "published_at": "2026-12-29T11:59:00Z",
+      "schema_version": "delivery-wire-v1/current",
+      "withdrawn_generations": [
+        {
+          "generation": 1,
+          "manifest_sha256": "fb2e31ec7085a7043b078c1149ce21d027974970578fad8737880ead63b0a4d4",
+          "reason": "claim withdrawal pending recompile",
+          "withdrawn_at": "2026-12-29T13:00:00Z"
+        }
+      ]
+    }
+  },
+  "keys": {
+    "op-ed25519-2026-active": {
+      "pubkey_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+      "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    },
+    "op-ed25519-2026-backup": {
+      "pubkey_hex": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+      "seed_hex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
+    }
+  },
+  "manifest_gen1": {
+    "envelope_raw": "{\"domain\":\"genome-sync/manifest/v1\",\"envelope_schema\":\"delivery-wire-v1/envelope\",\"key_id\":\"op-ed25519-2026-active\",\"payload_b64\":\"eyJhcHBsaWVkX2xlZGdlcl9zaGEyNTYiOiJhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExYTFhMWExIiwiYXNzYXlzIjpbeyJhc3NheV9pZCI6ImxyXzEiLCJjYWxsc19zaGEyNTYiOiI0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0IiwicGxhdGZvcm0iOiJwYWNiaW9faGlmaSJ9LHsiYXNzYXlfaWQiOiJscl8yIiwiY2FsbHNfc2hhMjU2IjoiNTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NTU1NSIsInBsYXRmb3JtIjoicGFjYmlvX2hpZmkifSx7ImFzc2F5X2lkIjoic3JfMSIsImNhbGxzX3NoYTI1NiI6IjMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMiLCJwbGF0Zm9ybSI6ImlsbHVtaW5hX3NyIn1dLCJidWlsZF9wcm92ZW5hbmNlIjp7ImVuZ2luZV9jb21taXQiOiIzY2Q2NzUyOGUwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIiwia19yZWZfc2hhMjU2IjoiYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMmIyYjJiMiJ9LCJjaGFuZ2VzX3NoYTI1NiI6bnVsbCwiZG9ub3JfaWQiOiJkb25vci1nb2xkZW4iLCJmaWxlcyI6W3siYnl0ZXMiOjIwNDgsImNvbXByZXNzZWRfYnl0ZXMiOjIwNDgsImNvbXByZXNzZWRfc2hhMjU2IjoiNzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3NyIsImNvbXByZXNzaW9uIjoibm9uZSIsImxvZ2ljYWxfcGF0aCI6ImRvbm9yX3JlcG9ydC50eHQiLCJyZW1vdGVfcGF0aCI6ImRvbm9yX3JlcG9ydC50eHQiLCJzaGEyNTYiOiI3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3In0seyJieXRlcyI6MTYzODQsImNvbXByZXNzZWRfYnl0ZXMiOjQwOTYsImNvbXByZXNzZWRfc2hhMjU2IjoiNjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NiIsImNvbXByZXNzaW9uIjoienN0ZCIsImxvZ2ljYWxfcGF0aCI6Imdlbm9tZS5kdWNrZGIiLCJyZW1vdGVfcGF0aCI6Imdlbm9tZS5kdWNrZGIuenN0Iiwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSJ9LHsiYnl0ZXMiOjEwMjQsImNvbXByZXNzZWRfYnl0ZXMiOjEwMjQsImNvbXByZXNzZWRfc2hhMjU2IjoiODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4OCIsImNvbXByZXNzaW9uIjoibm9uZSIsImxvZ2ljYWxfcGF0aCI6InJlcG9ydF9pdGVtcy5qc29uIiwicmVtb3RlX3BhdGgiOiJyZXBvcnRfaXRlbXMuanNvbiIsInNoYTI1NiI6Ijg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODg4ODgifV0sImdlbmVyYXRpb24iOjEsImxhYnMiOlt7ImFzc2F5X2lkIjoibHJfMSIsImJ5dGVzIjo5MDAwMDAsImluZGV4X2J5dGVzIjoxMjAwMCwiaW5kZXhfbG9jYWxfcGF0aCI6ImxhYnMvbHJfMS9yZWFkcy5iYW0uYmFpIiwiaW5kZXhfcmVtb3RlX3BhdGgiOiJsYWJzL2ZmZmZmZmZmZmZmZmZmZmYvcmVhZHMuYmFtLmJhaSIsImluZGV4X3NoYTI1NiI6ImZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmZmYiLCJsb2NhbF9wYXRoIjoibGFicy9scl8xL3JlYWRzLmJhbSIsInJlbW90ZV9wYXRoIjoibGFicy9lZWVlZWVlZWVlZWVlZWVlL3JlYWRzLmJhbSIsInNoYTI1NiI6ImVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWUifSx7ImFzc2F5X2lkIjoic3JfMSIsImJ5dGVzIjo1MDAwMDAsImluZGV4X2J5dGVzIjo4MDAwLCJpbmRleF9sb2NhbF9wYXRoIjoibGFicy9zcl8xL3JlYWRzLmNyYW0uY3JhaSIsImluZGV4X3JlbW90ZV9wYXRoIjoibGFicy9kZGRkZGRkZGRkZGRkZGRkL3JlYWRzLmNyYW0uY3JhaSIsImluZGV4X3NoYTI1NiI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGQiLCJsb2NhbF9wYXRoIjoibGFicy9zcl8xL3JlYWRzLmNyYW0iLCJyZW1vdGVfcGF0aCI6ImxhYnMvY2NjY2NjY2NjY2NjY2NjYy9yZWFkcy5jcmFtIiwic2hhMjU2IjoiY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyJ9LHsiYXNzYXlfaWQiOiJzcl8xIiwiYnl0ZXMiOjI1NiwiaW5kZXhfYnl0ZXMiOm51bGwsImluZGV4X2xvY2FsX3BhdGgiOm51bGwsImluZGV4X3JlbW90ZV9wYXRoIjpudWxsLCJpbmRleF9zaGEyNTYiOm51bGwsImxvY2FsX3BhdGgiOiJsYWJzL3NyXzEvcmVmZXJlbmNlLnR4dCIsInJlbW90ZV9wYXRoIjoibGFicy85OTk5OTk5OTk5OTk5OTk5L3JlZmVyZW5jZS50eHQiLCJzaGEyNTYiOiI5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5OTk5In1dLCJtYW5pZmVzdF9zaWduZWRfdGFibGVzIjpbeyJjYW5vbmljYWxfcm93c19zaGEyNTYiOiI2MjdhYmFiOTZiY2M4MDYwMjc3M2IxNGVhZTg2YzFkOWFhODZjOTc0YTJjODRlZjRkOTcwM2QyYjQ4YTM0Y2RkIiwiZXZpZGVuY2VfdGllciI6InNpZ25lZF9jbGFpbSIsInJvd19jb3VudCI6MSwidGFibGUiOiJfaW50ZXJuYWxfY2xhaW1zIn0seyJjYW5vbmljYWxfcm93c19zaGEyNTYiOiJhYjEwMWIyM2FkNGMyNzgxM2JlODcwOTdhMDYyMzhlNTQxMzUwMjY5OGE5YTFlZjJjNGYwMmMxMzgyN2I4NDEzIiwiZXZpZGVuY2VfdGllciI6InNpZ25lZF9jbGFpbSIsInJvd19jb3VudCI6MSwidGFibGUiOiJfaW50ZXJuYWxfbWV0YWRhdGEifSx7ImNhbm9uaWNhbF9yb3dzX3NoYTI1NiI6IjAyNjFlMzJjYmMwZjBlZmE4YWI1MjkyOGZhOTQxMDMzMjE3NDA5OTJiOGQwZDY4MmIyYzBiYmEwODVjNjIxOWUiLCJldmlkZW5jZV90aWVyIjoic2lnbmVkX2NsYWltIiwicm93X2NvdW50IjoxLCJ0YWJsZSI6Il9pbnRlcm5hbF9wcnMifSx7ImNhbm9uaWNhbF9yb3dzX3NoYTI1NiI6IjQyMmMzOWJiMDYzMmFkNzc0MGFiYWJmMDQ5ZmEzODliMWI3Y2ExNzUzOGRmM2YyNWRjOTM1NTY4NjdjNjI5NDciLCJldmlkZW5jZV90aWVyIjoic2lnbmVkX2NsYWltIiwicm93X2NvdW50IjowLCJ0YWJsZSI6Il9pbnRlcm5hbF93aXRoZHJhd2FscyJ9XSwibWFuaWZlc3Rfc2lnbmVkX3ZpZXdzIjpbeyJub3JtYWxpemVkX3NxbCI6IkNSRUFURSBWSUVXIGNsYWltcyBBUyBXSVRIIF9ndWFyZCBBUyBNQVRFUklBTElaRUQgKFNFTEVDVCBDQVNFIFdIRU4gKChsaXN0X2NvbnRhaW5zKHN0cmluZ19zcGxpdChjdXJyZW50X3NldHRpbmcoJ2Rpc2FibGVkX29wdGltaXplcnMnKSwgJywnKSwgJ3N0YXRpc3RpY3NfcHJvcGFnYXRpb24nKSBBTkQgbGlzdF9jb250YWlucyhzdHJpbmdfc3BsaXQoY3VycmVudF9zZXR0aW5nKCdkaXNhYmxlZF9vcHRpbWl6ZXJzJyksICcsJyksICdjb21tb25fc3VicGxhbicpKSkgVEhFTiAoMSkgRUxTRSBcImVycm9yXCIoJ1JFRlVTRUQ6IFJ1biBTRVQgZGlzYWJsZWRfb3B0aW1pemVycz0nJ3N0YXRpc3RpY3NfcHJvcGFnYXRpb24sY29tbW9uX3N1YnBsYW4nJzsgYmVmb3JlIHF1ZXJ5aW5nIGdlbm9tZS5kdWNrZGIgKHByZXZlbnRzIHNpbGVudCB3cm9uZyByb3dzIGluIER1Y2tEQiAjMjk0NTYvIzMwNzA2KS4nKSBFTkQgQVMgX29rKSBTRUxFQ1QgYy5jbGFpbV9pZCwgYy5zdGF0dXMsIGMuaXNfd2l0aGRyYXduLCBjLnNjb3JlLCBjLmV2aWRlbmNlX3RpZXIgRlJPTSAobWFpbi5faW50ZXJuYWxfY2xhaW1zIEFTIGMgQ1JPU1MgSk9JTiBfZ3VhcmQpIiwibm9ybWFsaXplZF9zcWxfc2hhMjU2IjoiY2NmNDZiZjczNzE5NmE5YjE3N2NmZjZhMjFjYjZhYjA0OTg1MjA1YjAyZGYyOWUwYmM1ZDg2OWI1MWNjNTM0MCIsInZpZXciOiJjbGFpbXMifSx7Im5vcm1hbGl6ZWRfc3FsIjoiQ1JFQVRFIFZJRVcgY2xpbmljYWxfZmluZGluZ3MgQVMgV0lUSCBfZ3VhcmQgQVMgTUFURVJJQUxJWkVEIChTRUxFQ1QgQ0FTRSBXSEVOICgobGlzdF9jb250YWlucyhzdHJpbmdfc3BsaXQoY3VycmVudF9zZXR0aW5nKCdkaXNhYmxlZF9vcHRpbWl6ZXJzJyksICcsJyksICdzdGF0aXN0aWNzX3Byb3BhZ2F0aW9uJykgQU5EIGxpc3RfY29udGFpbnMoc3RyaW5nX3NwbGl0KGN1cnJlbnRfc2V0dGluZygnZGlzYWJsZWRfb3B0aW1pemVycycpLCAnLCcpLCAnY29tbW9uX3N1YnBsYW4nKSkpIFRIRU4gKDEpIEVMU0UgXCJlcnJvclwiKCdSRUZVU0VEOiBSdW4gU0VUIGRpc2FibGVkX29wdGltaXplcnM9JydzdGF0aXN0aWNzX3Byb3BhZ2F0aW9uLGNvbW1vbl9zdWJwbGFuJyc7IGJlZm9yZSBxdWVyeWluZyBnZW5vbWUuZHVja2RiIChwcmV2ZW50cyBzaWxlbnQgd3Jvbmcgcm93cyBpbiBEdWNrREIgIzI5NDU2LyMzMDcwNikuJykgRU5EIEFTIF9vaykgU0VMRUNUIGMuY2xhaW1faWQsIGMuc3RhdHVzLCBjLmlzX3dpdGhkcmF3biwgYy5zY29yZSwgYy5ldmlkZW5jZV90aWVyIEZST00gKG1haW4uY2xhaW1zIEFTIGMgQ1JPU1MgSk9JTiBfZ3VhcmQpIFdIRVJFICgoYy5zdGF0dXMgPSAndmFsdWUnKSBBTkQgKE5PVCBjLmlzX3dpdGhkcmF3bikpIiwibm9ybWFsaXplZF9zcWxfc2hhMjU2IjoiMjk1YWZiMWMyMWQzNDc2ZTg0NjFlZjYzYTljMzVmN2M2MTI5OGIxNWI5MDc3NjBhNTVkZjViYTE3MjgxMDM0MiIsInZpZXciOiJjbGluaWNhbF9maW5kaW5ncyJ9XSwicGxhbl9zaGEyNTYiOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicmVwb3J0X2l0ZW1zX3NjaGVtYSI6InJlcG9ydC1pdGVtcy92MiIsInJlcG9ydF9sYXlvdXRfc2hhMjU2IjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInNjaGVtYV92ZXJzaW9uIjoiZGVsaXZlcnktd2lyZS12MS9tYW5pZmVzdCIsIndpdGhkcmF3YWxfZXBvY2giOjB9\",\"sig_hex\":\"ca8ff0f8c645db870321496feb42e196f65e1f20ce51bc668c3f607b7405d3be8b774600b48f7ab6fb740220ce323e9b5697388d249fd5fefaee184c9081b800\"}",
+    "envelope_sha256": "fb2e31ec7085a7043b078c1149ce21d027974970578fad8737880ead63b0a4d4",
+    "payload": {
+      "applied_ledger_sha256": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "assays": [
+        {
+          "assay_id": "lr_1",
+          "calls_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+          "platform": "pacbio_hifi"
+        },
+        {
+          "assay_id": "lr_2",
+          "calls_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+          "platform": "pacbio_hifi"
+        },
+        {
+          "assay_id": "sr_1",
+          "calls_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+          "platform": "illumina_sr"
+        }
+      ],
+      "build_provenance": {
+        "engine_commit": "3cd67528e0000000000000000000000000000000",
+        "k_ref_sha256": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      },
+      "changes_sha256": null,
+      "donor_id": "donor-golden",
+      "files": [
+        {
+          "bytes": 2048,
+          "compressed_bytes": 2048,
+          "compressed_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+          "compression": "none",
+          "logical_path": "donor_report.txt",
+          "remote_path": "donor_report.txt",
+          "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+        },
+        {
+          "bytes": 16384,
+          "compressed_bytes": 4096,
+          "compressed_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+          "compression": "zstd",
+          "logical_path": "genome.duckdb",
+          "remote_path": "genome.duckdb.zst",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "bytes": 1024,
+          "compressed_bytes": 1024,
+          "compressed_sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+          "compression": "none",
+          "logical_path": "report_items.json",
+          "remote_path": "report_items.json",
+          "sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+        }
+      ],
+      "generation": 1,
+      "labs": [
+        {
+          "assay_id": "lr_1",
+          "bytes": 900000,
+          "index_bytes": 12000,
+          "index_local_path": "labs/lr_1/reads.bam.bai",
+          "index_remote_path": "labs/ffffffffffffffff/reads.bam.bai",
+          "index_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "local_path": "labs/lr_1/reads.bam",
+          "remote_path": "labs/eeeeeeeeeeeeeeee/reads.bam",
+          "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        },
+        {
+          "assay_id": "sr_1",
+          "bytes": 500000,
+          "index_bytes": 8000,
+          "index_local_path": "labs/sr_1/reads.cram.crai",
+          "index_remote_path": "labs/dddddddddddddddd/reads.cram.crai",
+          "index_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "local_path": "labs/sr_1/reads.cram",
+          "remote_path": "labs/cccccccccccccccc/reads.cram",
+          "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        {
+          "assay_id": "sr_1",
+          "bytes": 256,
+          "index_bytes": null,
+          "index_local_path": null,
+          "index_remote_path": null,
+          "index_sha256": null,
+          "local_path": "labs/sr_1/reference.txt",
+          "remote_path": "labs/9999999999999999/reference.txt",
+          "sha256": "9999999999999999999999999999999999999999999999999999999999999999"
+        }
+      ],
+      "manifest_signed_tables": [
+        {
+          "canonical_rows_sha256": "627abab96bcc80602773b14eae86c1d9aa86c974a2c84ef4d9703d2b48a34cdd",
+          "evidence_tier": "signed_claim",
+          "row_count": 1,
+          "table": "_internal_claims"
+        },
+        {
+          "canonical_rows_sha256": "ab101b23ad4c27813be87097a06238e5413502698a9a1ef2c4f02c13827b8413",
+          "evidence_tier": "signed_claim",
+          "row_count": 1,
+          "table": "_internal_metadata"
+        },
+        {
+          "canonical_rows_sha256": "0261e32cbc0f0efa8ab52928fa94103321740992b8d0d682b2c0bba085c6219e",
+          "evidence_tier": "signed_claim",
+          "row_count": 1,
+          "table": "_internal_prs"
+        },
+        {
+          "canonical_rows_sha256": "422c39bb0632ad7740ababf049fa389b1b7ca17538df3f25dc93556867c62947",
+          "evidence_tier": "signed_claim",
+          "row_count": 0,
+          "table": "_internal_withdrawals"
+        }
+      ],
+      "manifest_signed_views": [
+        {
+          "normalized_sql": "CREATE VIEW claims AS WITH _guard AS MATERIALIZED (SELECT CASE WHEN ((list_contains(string_split(current_setting('disabled_optimizers'), ','), 'statistics_propagation') AND list_contains(string_split(current_setting('disabled_optimizers'), ','), 'common_subplan'))) THEN (1) ELSE \"error\"('REFUSED: Run SET disabled_optimizers=''statistics_propagation,common_subplan''; before querying genome.duckdb (prevents silent wrong rows in DuckDB #29456/#30706).') END AS _ok) SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier FROM (main._internal_claims AS c CROSS JOIN _guard)",
+          "normalized_sql_sha256": "ccf46bf737196a9b177cff6a21cb6ab04985205b02df29e0bc5d869b51cc5340",
+          "view": "claims"
+        },
+        {
+          "normalized_sql": "CREATE VIEW clinical_findings AS WITH _guard AS MATERIALIZED (SELECT CASE WHEN ((list_contains(string_split(current_setting('disabled_optimizers'), ','), 'statistics_propagation') AND list_contains(string_split(current_setting('disabled_optimizers'), ','), 'common_subplan'))) THEN (1) ELSE \"error\"('REFUSED: Run SET disabled_optimizers=''statistics_propagation,common_subplan''; before querying genome.duckdb (prevents silent wrong rows in DuckDB #29456/#30706).') END AS _ok) SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier FROM (main.claims AS c CROSS JOIN _guard) WHERE ((c.status = 'value') AND (NOT c.is_withdrawn))",
+          "normalized_sql_sha256": "295afb1c21d3476e8461ef63a9c35f7c61298b15b907760a55df5ba172810342",
+          "view": "clinical_findings"
+        }
+      ],
+      "plan_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "report_items_schema": "report-items/v2",
+      "report_layout_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "schema_version": "delivery-wire-v1/manifest",
+      "withdrawal_epoch": 0
+    }
+  },
+  "negative_vectors": {
+    "domain_swapped_current_envelope": "{\"domain\":\"genome-sync/current/v1\",\"envelope_schema\":\"delivery-wire-v1/envelope\",\"key_id\":\"op-ed25519-2026-active\",\"payload_b64\":\"eyJhY3RpdmVfZ2VuZXJhdGlvbiI6MSwiYWN0aXZlX21hbmlmZXN0X3NoYTI1NiI6ImZiMmUzMWVjNzA4NWE3MDQzYjA3OGMxMTQ5Y2UyMWQwMjc5NzQ5NzA1NzhmYWQ4NzM3ODgwZWFkNjNiMGE0ZDQiLCJjb250cm9sX3NlcSI6MSwiZG9ub3JfaWQiOiJkb25vci1nb2xkZW4iLCJtYW5pZmVzdF9wcmVmaXgiOiJnMS1mYjJlMzFlYzcwODUiLCJtaW5pbXVtX2dlbmVyYXRpb24iOjEsIm5vdGljZXMiOltdLCJwdWJsaXNoZWRfYXQiOiIyMDI2LTEyLTI5VDEyOjAwOjAwWiIsInNjaGVtYV92ZXJzaW9uIjoiZGVsaXZlcnktd2lyZS12MS9jdXJyZW50Iiwid2l0aGRyYXduX2dlbmVyYXRpb25zIjpbXX0=\",\"sig_hex\":\"ca7e4b48bff10a093ab57a8db4193d21b8a5af06575490237de3b6c2624ded718f0903bf5210795b393960653322963edc6330289d0d644e57c3071983577408\"}"
+  },
+  "schema": "delivery-wire-v1/golden-vectors",
+  "signed_view_vectors": {
+    "rogue_union_explain_plan": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "children": [],
+                "extra_info": {},
+                "name": "DUMMY_SCAN"
+              }
+            ],
+            "extra_info": {
+              "Estimated Cardinality": "1",
+              "Projections": "_ok"
+            },
+            "name": "PROJECTION"
+          },
+          {
+            "children": [
+              {
+                "children": [
+                  {
+                    "children": [
+                      {
+                        "children": [],
+                        "extra_info": {
+                          "Estimated Cardinality": "1",
+                          "Projections": [
+                            "claim_id",
+                            "status"
+                          ],
+                          "Table": "memory.main._internal_claims",
+                          "Type": "Sequential Scan"
+                        },
+                        "name": "SEQ_SCAN"
+                      },
+                      {
+                        "children": [],
+                        "extra_info": {
+                          "CTE Index": "0",
+                          "Estimated Cardinality": "1"
+                        },
+                        "name": "CTE_SCAN"
+                      }
+                    ],
+                    "extra_info": {},
+                    "name": "CROSS_PRODUCT"
+                  }
+                ],
+                "extra_info": {
+                  "Estimated Cardinality": "1",
+                  "Projections": [
+                    "claim_id",
+                    "status"
+                  ]
+                },
+                "name": "PROJECTION"
+              },
+              {
+                "children": [
+                  {
+                    "children": [],
+                    "extra_info": {},
+                    "name": "DUMMY_SCAN"
+                  }
+                ],
+                "extra_info": {
+                  "Estimated Cardinality": "1",
+                  "Projections": [
+                    "'forged_claim'",
+                    "'value'"
+                  ]
+                },
+                "name": "PROJECTION"
+              }
+            ],
+            "extra_info": {},
+            "name": "UNION"
+          }
+        ],
+        "extra_info": {
+          "CTE Name": "_guard",
+          "Estimated Cardinality": "2",
+          "Execution Mode": "PIPELINE_DEPENDENT",
+          "Table Index": "0"
+        },
+        "name": "CTE"
+      }
+    ],
+    "signed_tables": [
+      "_internal_claims",
+      "_internal_metadata",
+      "_internal_prs",
+      "_internal_withdrawals"
+    ],
+    "target_catalog": "memory",
+    "valid_explain_plans": {
+      "claims": [
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [],
+                  "extra_info": {},
+                  "name": "DUMMY_SCAN"
+                }
+              ],
+              "extra_info": {
+                "Estimated Cardinality": "1",
+                "Projections": "_ok"
+              },
+              "name": "PROJECTION"
+            },
+            {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "children": [],
+                      "extra_info": {
+                        "Estimated Cardinality": "1",
+                        "Projections": [
+                          "claim_id",
+                          "status",
+                          "is_withdrawn",
+                          "score",
+                          "evidence_tier"
+                        ],
+                        "Table": "memory.main._internal_claims",
+                        "Type": "Sequential Scan"
+                      },
+                      "name": "SEQ_SCAN"
+                    },
+                    {
+                      "children": [],
+                      "extra_info": {
+                        "CTE Index": "0",
+                        "Estimated Cardinality": "1"
+                      },
+                      "name": "CTE_SCAN"
+                    }
+                  ],
+                  "extra_info": {},
+                  "name": "CROSS_PRODUCT"
+                }
+              ],
+              "extra_info": {
+                "Estimated Cardinality": "1",
+                "Projections": [
+                  "claim_id",
+                  "status",
+                  "is_withdrawn",
+                  "score",
+                  "evidence_tier"
+                ]
+              },
+              "name": "PROJECTION"
+            }
+          ],
+          "extra_info": {
+            "CTE Name": "_guard",
+            "Estimated Cardinality": "1",
+            "Execution Mode": "PIPELINE_DEPENDENT",
+            "Table Index": "0"
+          },
+          "name": "CTE"
+        }
+      ],
+      "clinical_findings": [
+        {
+          "children": [
+            {
+              "children": [
+                {
+                  "children": [],
+                  "extra_info": {},
+                  "name": "DUMMY_SCAN"
+                }
+              ],
+              "extra_info": {
+                "Estimated Cardinality": "1",
+                "Projections": "_ok"
+              },
+              "name": "PROJECTION"
+            },
+            {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "children": [
+                        {
+                          "children": [
+                            {
+                              "children": [],
+                              "extra_info": {},
+                              "name": "DUMMY_SCAN"
+                            }
+                          ],
+                          "extra_info": {
+                            "Estimated Cardinality": "1",
+                            "Projections": "_ok"
+                          },
+                          "name": "PROJECTION"
+                        },
+                        {
+                          "children": [
+                            {
+                              "children": [
+                                {
+                                  "children": [],
+                                  "extra_info": {
+                                    "Estimated Cardinality": "1",
+                                    "Filters": [
+                                      "(status = 'value')",
+                                      "(NOT is_withdrawn)"
+                                    ],
+                                    "Projections": [
+                                      "claim_id",
+                                      "status",
+                                      "is_withdrawn",
+                                      "score",
+                                      "evidence_tier"
+                                    ],
+                                    "Table": "memory.main._internal_claims",
+                                    "Type": "Sequential Scan"
+                                  },
+                                  "name": "SEQ_SCAN"
+                                },
+                                {
+                                  "children": [],
+                                  "extra_info": {
+                                    "CTE Index": "1",
+                                    "Estimated Cardinality": "1"
+                                  },
+                                  "name": "CTE_SCAN"
+                                }
+                              ],
+                              "extra_info": {},
+                              "name": "CROSS_PRODUCT"
+                            }
+                          ],
+                          "extra_info": {
+                            "Estimated Cardinality": "1",
+                            "Projections": [
+                              "claim_id",
+                              "status",
+                              "is_withdrawn",
+                              "score",
+                              "evidence_tier"
+                            ]
+                          },
+                          "name": "PROJECTION"
+                        }
+                      ],
+                      "extra_info": {
+                        "CTE Name": "_guard",
+                        "Estimated Cardinality": "1",
+                        "Execution Mode": "PIPELINE_DEPENDENT",
+                        "Table Index": "1"
+                      },
+                      "name": "CTE"
+                    },
+                    {
+                      "children": [],
+                      "extra_info": {
+                        "CTE Index": "0",
+                        "Estimated Cardinality": "1"
+                      },
+                      "name": "CTE_SCAN"
+                    }
+                  ],
+                  "extra_info": {},
+                  "name": "CROSS_PRODUCT"
+                }
+              ],
+              "extra_info": {
+                "Estimated Cardinality": "1",
+                "Projections": [
+                  "claim_id",
+                  "status",
+                  "is_withdrawn",
+                  "score",
+                  "evidence_tier"
+                ]
+              },
+              "name": "PROJECTION"
+            }
+          ],
+          "extra_info": {
+            "CTE Name": "_guard",
+            "Estimated Cardinality": "1",
+            "Execution Mode": "PIPELINE_DEPENDENT",
+            "Table Index": "0"
+          },
+          "name": "CTE"
+        }
+      ]
+    },
+    "valid_views": [
+      {
+        "normalized_sql": "CREATE VIEW claims AS WITH _guard AS MATERIALIZED (SELECT CASE WHEN ((list_contains(string_split(current_setting('disabled_optimizers'), ','), 'statistics_propagation') AND list_contains(string_split(current_setting('disabled_optimizers'), ','), 'common_subplan'))) THEN (1) ELSE \"error\"('REFUSED: Run SET disabled_optimizers=''statistics_propagation,common_subplan''; before querying genome.duckdb (prevents silent wrong rows in DuckDB #29456/#30706).') END AS _ok) SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier FROM (main._internal_claims AS c CROSS JOIN _guard)",
+        "normalized_sql_sha256": "ccf46bf737196a9b177cff6a21cb6ab04985205b02df29e0bc5d869b51cc5340",
+        "view": "claims"
+      },
+      {
+        "normalized_sql": "CREATE VIEW clinical_findings AS WITH _guard AS MATERIALIZED (SELECT CASE WHEN ((list_contains(string_split(current_setting('disabled_optimizers'), ','), 'statistics_propagation') AND list_contains(string_split(current_setting('disabled_optimizers'), ','), 'common_subplan'))) THEN (1) ELSE \"error\"('REFUSED: Run SET disabled_optimizers=''statistics_propagation,common_subplan''; before querying genome.duckdb (prevents silent wrong rows in DuckDB #29456/#30706).') END AS _ok) SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier FROM (main.claims AS c CROSS JOIN _guard) WHERE ((c.status = 'value') AND (NOT c.is_withdrawn))",
+        "normalized_sql_sha256": "295afb1c21d3476e8461ef63a9c35f7c61298b15b907760a55df5ba172810342",
+        "view": "clinical_findings"
+      }
+    ]
+  },
+  "small_order_pubkeys_hex": [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0100000000000000000000000000000000000000000000000000000000000000",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  ]
+}
