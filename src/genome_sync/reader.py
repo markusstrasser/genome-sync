@@ -54,7 +54,7 @@ class QueryRefused(Refused):
 
 
 class InvalidSQL(QueryRefused):
-    """DuckDB could not parse or bind the submitted SELECT."""
+    """DuckDB rejected the submitted SELECT or its input values."""
 
 
 class NotCombined(SnapshotStaleWithdrawn):
@@ -571,6 +571,8 @@ class _Reader(_Snapshot):
             rows = self._select(sql, parameters)
         except (duckdb.ParserException, duckdb.BinderException, duckdb.CatalogException):
             failure = InvalidSQL("invalid SQL (syntax, table, or column error)")
+        except (duckdb.ConversionException, duckdb.InvalidInputException, duckdb.OutOfRangeException):
+            failure = InvalidSQL("invalid SQL (value or range error)")
         except Refused as exc:
             failure = QueryRefused(str(exc))
         except Exception:  # noqa: BLE001 — DuckDB can include result values and paths in SQL errors.

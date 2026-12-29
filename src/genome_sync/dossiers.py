@@ -408,7 +408,7 @@ def _medication(tables):
             predicate = direct
             if t.layer in ("answers", "combined"):
                 key = t.col("claim_id", "question")
-                predicate += f""" OR (split_part({key}, '/', 1) IN ('pgx_diplotype','pgx_private_lof')
+                predicate += f""" OR (split_part({key}, '/', 1) IN {_PGX}
                                     AND upper(url_decode(split_part({key}, '/', 2))) IN (FROM targets))"""
             selects.append(t.select(predicate))
     return f"targets AS MATERIALIZED (SELECT DISTINCT symbol FROM ({_union(genes)}) WHERE symbol <> '')", selects
@@ -432,9 +432,11 @@ def _withdrawals(tables):
 def _result(tables, selects, *, coverage=False):
     # Raw record_alleles can retain a withdrawn genotype even after the signed
     # claim was refused. Keep its provenance and location, never quote that value.
-    # A spanning SV is a distinct claim. For callable spans only the part
-    # queried can attest to reference coverage. Keep nested raw calls masked.
-    in_query = "AND (source_table<>'callable_spans' OR (w.lo<_hi AND w.hi>_lo))" if coverage else ""
+    # A spanning SV is a distinct claim. For reference blocks and callable
+    # spans only the queried portion matters. Keep nested raw calls masked.
+    in_query = ""
+    if coverage:
+        in_query = "AND (source_table NOT IN ('callable_spans','gvcf_blocks') OR (w.lo<_hi AND w.hi>_lo))"
     return f"""
         withdrawals AS MATERIALIZED ({_withdrawals(tables)}),
         matched AS MATERIALIZED ({_union(selects)}),

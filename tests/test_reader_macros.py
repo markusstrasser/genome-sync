@@ -48,6 +48,18 @@ def test_cli_sanitizes_invalid_sql(client, sql):
     assert "private" not in result.stderr and "query withheld" not in result.stderr
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT CAST('/private/secret' AS INTEGER)",
+    "SELECT 2147483647 + 1",
+    "FROM coverage_at('chr6',0,1)",
+    "FROM coverage_at('chr6',2,1)",
+])
+def test_cli_sanitizes_invalid_sql_values(client, sql):
+    result = combined.ask(client, sql, ASSAY)
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr == "genome-sync: invalid SQL (value or range error). No local data was disclosed.\n"
+
+
 def test_cli_withholds_damaged_snapshot_even_for_invalid_sql(client):
     active = _manifest(client)["active_results"][ASSAY]
     damage(target(client.destination, ASSAY, active) / DB)
@@ -193,6 +205,18 @@ def release(tmp_path_factory):
                 ('pgx_polypharmacy/other', 'value', NULL, false, NULL, '{}',
                     ['pgx_diplotype/CYP2C19','pgx_diplotype/CYP2B6'], []),
                 ('pgx_diplotype/CYP2C19', 'value', NULL, false, 'Panel only.', '{"alleles":["*1","*2"]}', [], []),
+                ('pgx_phenotype/CYP2C19', 'value', NULL, false, NULL, '{"phenotype":"Poor Metabolizer"}', [], []),
+                ('pgx_polypharmacy/abacavir', 'uncovered', NULL, false, NULL, NULL, ['pgx_diplotype/HLA-B'], []),
+                ('cpic_hla/HLA-B', 'value', NULL, false, NULL,
+                    '{"answers":[{"drugs":["abacavir"],"result":"*57:01 positive"}]}', [], []),
+                ('pgx_polypharmacy/codeine', 'refused', 'dependency_refused', false, NULL, NULL,
+                    [], ['pgx_diplotype/CYP2D6']),
+                ('pgx_phenotype/CYP2D6', 'value', NULL, false, NULL, '{"phenotype":"Poor Metabolizer"}', [], []),
+                ('resolution_fiber/CYP2D6', 'value', NULL, false, NULL,
+                    '{"possible_interpretations":[{"diplotype":"*4/*5"},{"diplotype":"*3/*6"}]}', [], []),
+                ('pgx_polypharmacy/gentamicin', 'refused', 'dependency_refused', false, NULL, NULL,
+                    ['pgx_diplotype/MT-RNR1'], []),
+                ('pgx_mito/MT-RNR1', 'value', NULL, false, NULL, '{"m.1555A>G":"carried"}', [], []),
                 ('acmg/PP3/digest', 'value', NULL, false, NULL, '{"gene":"CYP2C19"}', [], []),
                 ('pgx_private_lof/CYP2C19', 'refused', 'class_unmeasured', false, NULL, NULL, [], []),
                 ('pgx_diplotype/CYP2B6', 'value', NULL, false, NULL, '{}', [], [])
@@ -303,9 +327,10 @@ def test_medication_follows_refused_dependencies_without_other_drugs(release):
         rows = view.query("FROM medication_dossier(?)", [" PiDoG "])
         assert [r["source_table"] for r in rows[:3]] == ["claims", "caller_pgx_guidance", "medication_genetic_evidence"]
         assert json.loads(rows[1]["evidence"])["listed"] is None
-        assert [r["source_table"] for r in rows[3:]] == ["claims", "claims", "caller_starphase_pgx"]
+        assert [r["source_table"] for r in rows[3:]] == ["claims", "claims", "claims", "caller_starphase_pgx"]
         assert {r["claim_id"] for r in rows if r["claim_id"]} == {
-            "pgx_diplotype/CYP2C19", "pgx_polypharmacy/clopidogrel", "pgx_private_lof/CYP2C19"}
+            "pgx_diplotype/CYP2C19", "pgx_polypharmacy/clopidogrel", "pgx_private_lof/CYP2C19",
+            "pgx_phenotype/CYP2C19"}
         assert any(r["reason"] == "dependency_refused" for r in rows)
         assert any(r["reason"] == "class_unmeasured" for r in rows)
         assert any(r["caveat"] == "Panel only." for r in rows)
@@ -318,6 +343,25 @@ def test_medication_follows_refused_dependencies_without_other_drugs(release):
         assert view.query("FROM medication_dossier('%') WHERE layer='reader'")[0]["status"] == "missing"
         assert view.query("SELECT claim_id FROM gene_dossier('CYP2C19') WHERE claim_id LIKE 'acmg/%'") == [
             {"claim_id": "acmg/PP3/digest"}]
+
+
+def test_medication_returns_signed_gene_results_even_when_the_drug_is_unresolved(release):
+    with DonorView(release.destination, ASSAY) as view:
+        def values(drug):
+            rows = view.query("FROM medication_dossier(?)", [drug])
+            assert not any((r["claim_id"] or "").startswith("acmg/") or
+                           r["source_table"] == "k_esm_cambrian_6b" for r in rows)
+            return {r["claim_id"]: json.loads(json.loads(r["evidence"])["payload_json"])
+                    for r in rows if r["layer"] == "answers" and r["status"] == "value"}
+
+        assert values("abacavir") == {"cpic_hla/HLA-B": {
+            "answers": [{"drugs": ["abacavir"], "result": "*57:01 positive"}]}}
+        assert values("codeine") == {
+            "pgx_phenotype/CYP2D6": {"phenotype": "Poor Metabolizer"},
+            "resolution_fiber/CYP2D6": {"possible_interpretations": [{"diplotype": "*4/*5"}, {"diplotype": "*3/*6"}]},
+        }
+        assert values("clopidogrel")["pgx_phenotype/CYP2C19"]["phenotype"] == "Poor Metabolizer"
+        assert values("gentamicin") == {"pgx_mito/MT-RNR1": {"m.1555A>G": "carried"}}
 
 
 def test_model_contact_matches_variant_not_exon(release):
@@ -407,6 +451,7 @@ def structural():
                 ('sv/retired','refused','withdrawn',true)
             ) t(claim_id,status,reason,is_withdrawn);
             CREATE TABLE donor.callable_spans AS SELECT 'chr1' contig,1500 start0,2500 end0,true callable;
+            CREATE TABLE donor.gvcf_blocks (contig VARCHAR, raw_start0 BIGINT, raw_end0 BIGINT, original_gt VARCHAR);
             CREATE TABLE donor.k_cds_models AS SELECT 'chr1' contig,1900 start0,2100 end0,'HFE' gene,'T' transcript_id;
             CREATE TABLE donor.caller_sv (
                 contig VARCHAR, start0 BIGINT, end0 BIGINT, vcf_pos1 BIGINT, vcf_end1 BIGINT, svtype VARCHAR,
@@ -455,6 +500,16 @@ def test_structural_offsets_unplaced_and_explicit_withdrawal(structural):
         assert db.execute(f"SELECT status FROM {query} ORDER BY 1").fetchall() == [("missing",), ("unplaced",)]
 
 
+def test_reference_block_mask_depends_on_the_queried_interval(structural):
+    structural.execute("INSERT INTO donor.gvcf_blocks VALUES ('chr1',1000,9000,'0/0')")
+    sql = """SELECT coverage_state, evidence->>'original_gt' FROM coverage_at('chr1',?,?)
+             WHERE source_table='gvcf_blocks'"""
+    assert structural.execute(sql, [2001, 2001]).fetchall() == [(None, "0/0")]
+    assert structural.execute(sql, [2001, 5000]).fetchall() == [(None, "0/0")]
+    assert structural.execute(sql, [2001, 5001]).fetchall() == [("withdrawn", None)]
+    assert structural.execute(sql, [5001, 5001]).fetchall() == [("withdrawn", None)]
+
+
 def test_withdrawn_snv_does_not_withdraw_a_spanning_deletion(structural):
     db = structural
     db.execute("""
@@ -495,12 +550,15 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
                 CREATE TABLE memory.{arm}_unsealed.regulatory AS SELECT 'LDLR' gene, '{arm} trap' trap;
                 CREATE TABLE {arm}_answers.claims AS FROM (VALUES
                     ('pgx_diplotype/CYP2C19', 'value', '{arm} panel', []),
+                    ('cpic_hla/HLA-B', 'value', '{arm} typing', []),
+                    ('pgx_polypharmacy/abacavir', 'uncovered', NULL, ['pgx_diplotype/HLA-B']),
                     ('pgx_polypharmacy/clopidogrel', 'refused', NULL, ['pgx_diplotype/CYP2C19'])
                 ) t(claim_id, status, caveat, refused_by);
             """)
         db.execute("""
             ATTACH ':memory:' AS combined;
-            CREATE TABLE combined.answers AS SELECT 'pgx_diplotype/CYP2C19' question, 3 case_number;
+            CREATE TABLE combined.answers AS FROM (VALUES
+                ('pgx_diplotype/CYP2C19', 3), ('cpic_hla/HLA-B', 3)) t(question, case_number);
             CREATE TABLE hifi.k_clinvar AS SELECT 'chr19:10:AT:A' allele_key, 'LDLR:1|LDLR-AS1:2' gene_info;
             CREATE TABLE hifi.caller_sawfish AS SELECT 'chr19:10:AT:A' clinvar_key, 'del' evidence_key;
             CREATE TABLE sr.caller_sv_genes AS SELECT 'LDLR' gene, 'sr-del' sv_evidence_key;
@@ -520,6 +578,11 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
             WHERE source_table='answers' OR caveat IS NOT NULL ORDER BY assay
         """).fetchall() == [("combined", None, None, "Assays differ. Do not choose a winner."),
                            ("hifi", None, "hifi panel", "hifi panel"), ("sr", "sr panel", None, "sr panel")]
+        assert db.execute("""
+            SELECT assay, status, trap_warning FROM medication_dossier('abacavir')
+            WHERE coalesce(claim_id, evidence->>'question') = 'cpic_hla/HLA-B' ORDER BY assay
+        """).fetchall() == [("combined", None, "Assays differ. Do not choose a winner."),
+                           ("hifi", "value", "hifi typing"), ("sr", "value", "sr typing")]
 
 
 def test_unsealed_larger_than_memory_and_spill_is_readable(tmp_path, monkeypatch):
