@@ -13,7 +13,8 @@ def arms():
         pair_identity._panel(db)
         manifests = {}
         for arm in ("sr", "hifi"):
-            manifests[arm] = {"assay_bindings": {arm.upper(): {"calls_sha256": sha(arm.encode())}}}
+            platform = "illumina_sr" if arm == "sr" else "pacbio_hifi"
+            manifests[arm] = {"assays": {arm: {"platform": platform, "calls_sha256": sha(arm.encode())}}}
             db.execute(f"""
                 ATTACH ':memory:' AS {arm};
                 CREATE TABLE {arm}.record_alleles AS

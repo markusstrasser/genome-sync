@@ -1,6 +1,5 @@
 """Track outstanding releases separately from the last successful query."""
 
-import csv
 import hashlib
 import os
 import subprocess
@@ -9,6 +8,7 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
+from .changes import CHANGES_FILE, decode_changes
 from .journal import (
     QUERIES,
     UPDATES,
@@ -19,17 +19,16 @@ from .journal import (
     withdrawal_guide,
 )
 from .storage import (
+    DB,
     GUIDE,
     REPORT,
     SnapshotStaleWithdrawn,
-    decode,
     encode,
     exists,
     instant,
     load,
     put,
     read,
-    regular,
     remove,
     require,
     staged_put,
@@ -301,29 +300,35 @@ def _details(root, descriptor, changes):
                                  "Check every earlier answer against the current folder and report.")
         if not active:
             continue
-        for name in ("CHANGES.md", "changes.tsv"):
+        for name in ("CHANGES.md", CHANGES_FILE):
             key = f"{record['local_path']}/{name}"
             if key in descriptor["files"]:
                 change[name] = key
-        if covered and "changes.tsv" in change:
-            key = change["changes.tsv"]
-            # JSON fields occupy one physical line. Keep only unsigned confirmation rows.
-            # A signed row can exceed csv's field limit or span megabytes of coverage.
-            digest = hashlib.sha256()
-            lines = []
-            with regular(root / key) as stream:
-                for number, line in enumerate(stream):
-                    digest.update(line)
-                    if not number or line.startswith(b"confirmation\t"):
-                        lines.append(line.decode())
-            require(digest.hexdigest() == descriptor["files"][key]["sha256"], "changes.tsv mismatch")
-            for row in csv.DictReader(lines, delimiter="\t"):
-                change.setdefault("unsigned_confirmations", []).append({
-                    "question": row["question"],
-                    "gene": row["gene"],
-                    "before": decode(row["before"]),
-                    "after": decode(row["after"]),
-                })
+        if covered and CHANGES_FILE in change:
+            key = change[CHANGES_FILE]
+            raw = read(root / key, descriptor["files"][key]["sha256"])
+            doc = decode_changes(raw)
+            db_key = f"{record['local_path']}/v6/{DB}"
+            require(
+                doc["donor_id"] == descriptor["donor"]
+                and doc["previous"]["generation"] == first
+                and doc["previous"]["plan_sha256"] == change["previous"]["plan_sha256"]
+                and doc["current"]["generation"] == last
+                and doc["current"]["plan_sha256"] == change["release"]["plan_sha256"]
+                and doc["current"]["genome_duckdb_sha256"] == descriptor["files"][db_key]["sha256"],
+                "changes.json binding mismatch",
+            )
+            if doc["confirmations"]:
+                change["unsigned_confirmations"] = [
+                    {
+                        "question": row["question"],
+                        "gene": row["gene"],
+                        "before": row["before"],
+                        "after": row["after"],
+                        "reason": row["reason"],
+                    }
+                    for row in doc["confirmations"]
+                ]
 
 
 def notice(mode, checked_at):

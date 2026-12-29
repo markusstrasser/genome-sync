@@ -14,7 +14,7 @@ from test_paired_reader import LR, publish
 from test_sync_integration import _run
 
 from genome_sync import hifi_lab, storage
-from genome_sync.reader import CATALOG, PairedReader, Reader
+from genome_sync.reader import PairedReader, Reader
 from genome_sync.storage import Refused, SnapshotStaleWithdrawn, sha
 
 installed, paired = pairing.installed, pairing.paired
@@ -71,7 +71,7 @@ def test_both_readers_preserve_fields_and_provenance(paired, monkeypatch):
     with Reader(root, LR) as first:
         assert first.query("SELECT 1").freshness["first_query"]
     monkeypatch.setattr(storage, "sync", lambda *_: pytest.fail("reader forced a durable write"))
-    with Reader(root, LR, database=CATALOG, hifi_windows=WINDOWS) as lab:
+    with Reader(root, LR, hifi_windows=WINDOWS) as lab:
         rows = lab.query("""
             SELECT track, fields[2] AS pos, fields[-1] AS value, (SELECT depth FROM observations) AS depth
             FROM hifi_lab_records WHERE layer='unsealed' ORDER BY track
@@ -94,8 +94,8 @@ def test_both_readers_preserve_fields_and_provenance(paired, monkeypatch):
     from genome_sync import paired_repeats
     install = paired_repeats.install
 
-    def check_install(db):
-        install(db)
+    def check_install(db, sr_alias="sr"):
+        install(db, sr_alias=sr_alias)
         db.execute("CREATE TEMP VIEW verified_window AS SELECT verdict FROM pair_identity "
                    "WHERE EXISTS (SELECT 1 FROM hifi_lab_sources WHERE track='repeats')")
 
@@ -130,7 +130,7 @@ def test_trgt_am_limit_is_scoped_to_the_raw_field(installed, tmp_path, versions,
     call = "GT:AM:MC\t1|2:0.19,0.31:18_8,25_8"
     files = _payloads(tmp_path, trgt_versions=versions, repeat_call=call)
     _sync_lab(installed, files)
-    with Reader(installed.destination, LR, database=CATALOG, hifi_windows=WINDOWS) as reader:
+    with Reader(installed.destination, LR, hifi_windows=WINDOWS) as reader:
         row, = reader.query("""
             SELECT trgt_version, trgt_am_limit, fields[9] AS fmt, fields[10] AS raw, source_sha256
             FROM hifi_lab_records WHERE track='repeats'
@@ -152,12 +152,10 @@ def test_trgt_am_is_an_exact_format_key(paired, tmp_path):
 
 def test_track_not_supplied_and_no_overlaps_are_distinct(installed, tmp_path):
     root = installed.destination
-    with Reader(root, LR, database=CATALOG) as normal:
+    with Reader(root, LR) as normal:
         assert not normal.query("SELECT * FROM information_schema.tables WHERE table_name LIKE 'hifi_lab_%'")
-    with pytest.raises(Refused, match="donor.duckdb"):
-        Reader(root, LR, hifi_windows=WINDOWS)
-    with pytest.raises(Refused, match="wrong primary assay"):
-        Reader(root, ASSAY, database=CATALOG, hifi_windows=WINDOWS)
+    with pytest.raises(Refused, match="HiFi assay"):
+        Reader(root, ASSAY, hifi_windows=WINDOWS)
     lab = _payloads(tmp_path)
     lab.pop(REPEAT)
     lab.pop(REPEAT + ".tbi")
@@ -165,7 +163,7 @@ def test_track_not_supplied_and_no_overlaps_are_distinct(installed, tmp_path):
         lab.pop(name)
         lab.pop(name + ".tbi")
     _sync_lab(installed, lab)
-    with Reader(root, LR, database=CATALOG, hifi_windows=WINDOWS[1:2]) as reader:
+    with Reader(root, LR, hifi_windows=WINDOWS[1:2]) as reader:
         assert not reader.query("FROM hifi_lab_records")
         assert reader.query("SELECT track, row_count FROM hifi_lab_sources WHERE status='not_supplied' ORDER BY track") == [
             {"track": "methylation_hap1", "row_count": None}, {"track": "methylation_hap2", "row_count": None},
@@ -205,7 +203,7 @@ def test_tables_preserve_every_field_and_file_state(paired, tmp_path):
     _sync_lab(paired, _payloads(tmp_path) | files)
     root = paired.destination
     assert "hifi_table_sources" in (root / "START_HERE.md").read_text()
-    with Reader(root, LR, database=CATALOG, hifi_tables=True) as lab:
+    with Reader(root, LR, hifi_tables=True) as lab:
         assert not lab.query("FROM information_schema.tables WHERE table_name LIKE 'hifi_lab_%'")
         assert lab.query("SELECT track, status, row_count FROM hifi_table_sources WHERE status!='recorded' ORDER BY track") == [
             {"track": "bcftools_roh", "status": "empty", "row_count": 0},
@@ -231,8 +229,6 @@ def test_tables_preserve_every_field_and_file_state(paired, tmp_path):
             FROM hifi_table_records r, hifi_table_records m, pair_identity p
             WHERE r.track='trgt_dropouts' AND m.track='methbat_profile'
         """) == [{"dropout": "", "comparison": "InsufficientData", "checked": True, "hits": 6}]
-    with pytest.raises(Refused, match="donor.duckdb"):
-        Reader(root, LR, hifi_tables=True)
     with pytest.raises(Refused, match="boolean"):
         PairedReader(root, sr=ASSAY, hifi=LR, hifi_tables="false")
 
@@ -250,7 +246,7 @@ def test_profile_preserves_each_units_header():
 def test_selector_replaced_while_query_runs(installed, tmp_path):
     lab = _payloads(tmp_path)
     lab[PREFIX + "qc.txt"] = b"new"
-    with Reader(installed.destination, LR, database=CATALOG, hifi_windows=WINDOWS) as reader:
+    with Reader(installed.destination, LR, hifi_windows=WINDOWS) as reader:
         def advance(value):
             _sync_lab(installed, lab)
             return value
@@ -348,10 +344,18 @@ def test_wrong_lab_evidence(tmp_path, defect, error):
     descriptor = {"files": pins, "omitted_files": [REPEAT] if defect == "partial" else [], "unavailable_files": []}
     if defect == "changed":
         pins[REPEAT]["sha256"] = "0" * 64
-    binding = {"assay_id": LR, "calls_sha256": sha(b"wrong" if defect == "calls" else b"other")}
-    pin = SimpleNamespace(manifest={"sample_id": SAMPLE, "donor_id": "tester", "assay_bindings": {"HIFI": binding}},
-                          record={"identity": {"manifest_sha256": "0" * 64}},
-                          claims={"entries": {}, "corrections": {"x": {}} if defect.endswith("corrected") else {}})
+    binding = {
+        "platform": "pacbio_hifi",
+        "plan_sha256": "0" * 64,
+        "calls_sha256": sha(b"wrong" if defect == "calls" else b"other"),
+        "alignment_sha256": None,
+    }
+    pin = SimpleNamespace(
+        assay_id=LR,
+        manifest={"sample_id": SAMPLE, "donor_id": "tester", "assays": {LR: binding}},
+        record={"identity": {"manifest_sha256": "0" * 64}},
+        claims={"entries": {}, "corrections": {"x": {}} if defect.endswith("corrected") else {}},
+    )
     if defect == "gene_changed":
         (root / star).write_bytes(bytes(len(files[star])))
     if defect == "table_changed":
@@ -395,7 +399,7 @@ def test_genes_include_raw_evidence_and_all_occurrences(paired, tmp_path):
     root = paired.destination
     _sync_lab(paired, _payloads(tmp_path) | {PREFIX + "s." + k: storage.encode(v) for k, v in _gene_data().items()})
     assert "hifi_gene_records" in (root / "START_HERE.md").read_text()
-    with Reader(root, LR, database=CATALOG, hifi_genes=True) as lab:
+    with Reader(root, LR, hifi_genes=True) as lab:
         assert not lab.query("SELECT * FROM information_schema.tables WHERE table_name='hifi_lab_sources'")
         assert lab.query("SELECT track, row_count FROM hifi_gene_sources WHERE status='recorded' ORDER BY track") == [
             {"track": "paraphase", "row_count": 1}, {"track": "pbstarphase", "row_count": 1},
@@ -431,14 +435,12 @@ def test_gene_inventory_is_opt_in_and_distinguishes_missing_from_empty(paired, t
     root = paired.destination
     files = _payloads(tmp_path) | {PREFIX + "s.pbstarphase.json": b'{"gene_details":{}}'}
     _sync_lab(paired, files)
-    with Reader(root, LR, database=CATALOG, hifi_windows=WINDOWS) as windows:
+    with Reader(root, LR, hifi_windows=WINDOWS) as windows:
         assert not windows.query("SELECT * FROM information_schema.tables WHERE table_name LIKE 'hifi_gene_%'")
-    with Reader(root, LR, database=CATALOG, hifi_genes=True) as lab:
+    with Reader(root, LR, hifi_genes=True) as lab:
         assert lab.query("FROM hifi_gene_records") == []
         assert lab.query("SELECT status, row_count, count(*) n FROM hifi_gene_sources GROUP BY ALL ORDER BY status") == [
             {"status": "empty", "row_count": 0, "n": 1}, {"status": "not_supplied", "row_count": None, "n": 3}]
-    with pytest.raises(Refused, match="donor.duckdb"):
-        Reader(root, LR, hifi_genes=True)
     with pytest.raises(Refused, match="boolean"):
         PairedReader(root, sr=ASSAY, hifi=LR, hifi_genes="false")
 
@@ -464,7 +466,7 @@ def test_provider_change_during_select_discards_result(paired, tmp_path, tables)
 
 def test_reopen_after_lab_only_update(installed, tmp_path):
     sql = "SELECT trgt_version FROM hifi_lab_records WHERE track='repeats'"
-    with Reader(installed.destination, LR, database=CATALOG, hifi_windows=WINDOWS) as reader:
+    with Reader(installed.destination, LR, hifi_windows=WINDOWS) as reader:
         assert reader.query(sql) == [{"trgt_version": None}]
         _sync_lab(installed, _payloads(tmp_path, trgt_versions=("5.0.0",)))
         assert reader.query(sql) == [{"trgt_version": "5.0.0"}]
@@ -516,4 +518,4 @@ def test_reads_only_hifi_lab_guide_omits_failing_provider_commands(installed, pa
     assert (f"{PREFIX}reference.txt" in guide) is expect_ref
     # Positive control: hifi_windows actually fails on this reads-only/mismatched HiFi lab section.
     with pytest.raises(Refused, match="callset mismatch"):
-        Reader(root, LR, database=CATALOG, hifi_windows=WINDOWS)
+        Reader(root, LR, hifi_windows=WINDOWS)

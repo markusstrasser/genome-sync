@@ -7,17 +7,15 @@ from contextlib import ExitStack
 
 import duckdb
 import pytest
-import test_combined_report as combined
 from conftest import clone, clone_file, make_fake_genome_sync, once
-from test_native_activation import ASSAY, make_delivery, package, sync
-from test_paired_reader import LR
+from test_native_activation import ASSAY, ask, make_delivery, package, sync
+from test_paired_reader import LR, publish
 from test_reader_evidence import bind_report, report
 from test_sync_integration import _manifest, _plain, _write_results_withdrawal
 
 from genome_sync.activation import open_store, target
 from genome_sync.dossiers import install, load_unsealed
 from genome_sync.reader import (
-    CATALOG,
     DB,
     DonorView,
     PairedReader,
@@ -28,7 +26,23 @@ from genome_sync.reader import (
 )
 from genome_sync.storage import Refused, SnapshotStaleWithdrawn, encode, load, sha
 
-seed, client = combined.seed, combined.client
+CAVEAT = "Copy count not settled."
+
+
+@pytest.fixture(scope="module")
+def seed(seed_root):
+    def build(root):
+        client = make_fake_genome_sync(root)
+        publish(client, root / "sr", ASSAY)
+        publish(client, root / "lr", LR, caveat=CAVEAT)
+        sync(client)
+
+    return once(seed_root, "reader_macros", build)
+
+
+@pytest.fixture
+def client(seed, fake_genome_sync):
+    return clone(seed, fake_genome_sync, "results")
 
 
 def damage(path):
@@ -44,7 +58,7 @@ def damage(path):
     "SELECT 'private value' FROM (",
 ])
 def test_cli_sanitizes_invalid_sql(client, sql):
-    result = combined.ask(client, sql, ASSAY)
+    result = ask(client, sql, ASSAY)
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.endswith("genome-sync: invalid SQL (syntax, table, or column error). No local data was disclosed.\n")
     assert "private" not in result.stderr and "query withheld" not in result.stderr
@@ -57,7 +71,7 @@ def test_cli_sanitizes_invalid_sql(client, sql):
     "FROM coverage_at('chr6',2,1)",
 ])
 def test_cli_sanitizes_invalid_sql_values(client, sql):
-    result = combined.ask(client, sql, ASSAY)
+    result = ask(client, sql, ASSAY)
     assert result.returncode == 1 and not result.stdout
     assert result.stderr == "genome-sync: invalid SQL (value or range error). No local data was disclosed.\n"
 
@@ -69,7 +83,7 @@ def test_cli_withholds_damaged_snapshot_even_for_invalid_sql(client, name):
     damage(folder / name)
     with pytest.raises(Refused, match="SHA-256"):
         Reader(client.destination, ASSAY)
-    result = combined.ask(client, "SELECT refusal FROM claims", ASSAY)
+    result = ask(client, "SELECT refusal FROM claims", ASSAY)
     assert result.returncode == 1 and not result.stdout
     assert "query withheld. Check sync and local verification" in result.stderr
     assert "invalid SQL" not in result.stderr and "internal reader error" not in result.stderr
@@ -105,46 +119,46 @@ def test_pin_rechecks_first_file_after_copying_second(client, tmp_path):
     descriptor, chain = load(store.selector), store.replay()
     with ExitStack() as resources:
         pin = _Pin(store.root, descriptor, LR, resources)
-        pin.copy(store, descriptor, CATALOG, tmp_path / "first")
-        pin.copy(store, descriptor, f"combined/{DB}", tmp_path / "second")
+        pin.copy(store, descriptor, "donor_report.txt", tmp_path / "first")
+        pin.copy(store, descriptor, "agent_index.json", tmp_path / "second")
         pin.check_files(store, chain)
-        damage(store.root / pin.record["local_path"] / CATALOG)
+        damage(store.root / pin.record["local_path"] / "donor_report.txt")
         with pytest.raises(Refused, match="SHA-256"):
             pin.check_files(store, chain)
 
 
-def test_combined_and_paired_have_all_five_files(client, monkeypatch):
+def test_single_and_paired_have_unified_databases(client, monkeypatch):
     from genome_sync import pair_identity
 
     sql = """
-        SELECT c.case_number, s.depth AS sr_depth, h.depth AS hifi_depth, a.status, b.caveat
-        FROM combined.main.answers c
-        JOIN sr_answers.main.claims a ON a.claim_id=c.sr_claim
-        JOIN hifi_answers.main.claims b ON b.claim_id=c.hifi_claim,
+        SELECT s.depth AS sr_depth, h.depth AS hifi_depth, a.status, b.caveat
+        FROM sr.main.claims a
+        JOIN hifi.main.claims b ON a.claim_id=b.claim_id,
         sr.main.observations s, hifi.main.observations h
+        WHERE a.gene='GENE'
     """
     root = client.destination
     before = files(root)
-    with DonorView(root, "combined") as both:
-        answer = both.query(sql)
-        assert answer == [{"case_number": 7, "sr_depth": 12, "hifi_depth": 21,
-                           "status": "value", "caveat": combined.CAVEAT}]
-        assert set(answer.freshness["answers_sha256"]) == {ASSAY, LR, "combined"}
-        assert both.query("SELECT count(*) AS n FROM duckdb_databases() WHERE readonly") == [{"n": 5}]
-        matches = both.query("FROM gene_dossier('GENE')")
-        assert {r["source_db"] for r in matches} == {"sr_answers", "hifi_answers", "combined"}
-        assert [r["hifi_caveat"] for r in matches if r["hifi_caveat"]] == [combined.CAVEAT]
-        assert both.query("SELECT evidence FROM gene_dossier('GENE')").freshness["caveats"][-1]["claim_id"] is None
+    with DonorView(root, ASSAY) as single:
+        assert set(single.query("SELECT 1").freshness["database_sha256"]) == {ASSAY}
+        assert single.query("SELECT count(*) AS n FROM duckdb_databases() WHERE readonly") == [{"n": 1}]
+        assert single.query("SELECT depth FROM observations") == [{"depth": 12}]
 
-    def match(db, manifests):
+    def match(db, manifests, aliases=None):
         assert set(manifests) == {"sr", "hifi"}
         db.execute("CREATE TEMP TABLE pair_identity AS SELECT 'same_donor' AS verdict")
 
     monkeypatch.setattr(pair_identity, "verify_pair", match)
     with PairedReader(root, sr=ASSAY, hifi=LR) as pair:
-        assert pair.query(sql) == answer
+        answer = pair.query(sql)
+        assert answer == [{"sr_depth": 12, "hifi_depth": 21, "status": "value", "caveat": CAVEAT}]
+        assert set(answer.freshness["database_sha256"]) == {ASSAY, LR}
+        assert pair.query("SELECT count(*) AS n FROM duckdb_databases() WHERE readonly") == [{"n": 2}]
         assert pair.query("FROM pair_identity") == [{"verdict": "same_donor"}]
-        assert pair.query("FROM gene_dossier('CYP2D6') WHERE layer='combined'")[0]["source_table"] == "answers"
+        matches = pair.query("FROM gene_dossier('GENE')")
+        assert {r["source_db"] for r in matches} == {"sr", "hifi"}
+        assert [r["hifi_caveat"] for r in matches if r["hifi_caveat"]] == [CAVEAT]
+        assert pair.query("SELECT evidence FROM gene_dossier('GENE')").freshness["caveats"][-1]["claim_id"] is None
     assert before == files(root)
 
 
@@ -153,10 +167,19 @@ def files(root):
             for p in root.rglob("*") if p.suffix in (".duckdb", ".parquet", ".wal")}
 
 
-def test_combined_discards_rows_after_first_catalog_changes_during_sql(client):
+def test_paired_discards_rows_after_database_changes_during_sql(client, monkeypatch):
+    from genome_sync import pair_identity
+
+    monkeypatch.setattr(
+        pair_identity,
+        "verify_pair",
+        lambda db, manifests, aliases=None: db.execute(
+            "CREATE TEMP TABLE pair_identity AS SELECT 'same_donor' AS verdict"
+        ),
+    )
     root = client.destination
-    path = root / _manifest(client)["active_results"][LR]["local_path"] / CATALOG
-    with Reader(root, "combined") as view:
+    path = target(root, LR, _manifest(client)["active_results"][LR]) / DB
+    with PairedReader(root, sr=ASSAY, hifi=LR) as view:
         def tamper(n):
             damage(path)
             return n
@@ -171,8 +194,8 @@ def test_combined_discards_rows_after_first_catalog_changes_during_sql(client):
 @pytest.mark.parametrize("replace", [False, True])
 def test_same_bytes_changed_identity_or_mtime(client, tmp_path, replace):
     root = client.destination
-    with DonorView(root, "combined") as view:
-        path = root / _manifest(client)["active_results"][LR]["local_path"] / CATALOG
+    with DonorView(root, LR) as view:
+        path = target(root, LR, _manifest(client)["active_results"][LR]) / DB
         stamp = path.stat().st_mtime_ns
         if replace:
             other = tmp_path / "new"
@@ -186,7 +209,7 @@ def test_same_bytes_changed_identity_or_mtime(client, tmp_path, replace):
 
 
 def test_macro_withdrawal_during_select(client):
-    with DonorView(client.destination, "combined") as view:
+    with DonorView(client.destination, ASSAY) as view:
         def withdraw(n):
             _write_results_withdrawal(client)
             sync(client)
@@ -197,7 +220,7 @@ def test_macro_withdrawal_during_select(client):
             view.query("SELECT withdraw_now(count(*)) FROM gene_dossier('GENE')")
 
 
-def test_answers_only_legacy_folder(fake_genome_sync, tmp_path):
+def test_database_without_report_sidecars(fake_genome_sync, tmp_path):
     package(fake_genome_sync, make_delivery(tmp_path / "kernel"), 1)
     sync(fake_genome_sync)
     with DonorView(fake_genome_sync.destination, ASSAY) as view:
@@ -206,7 +229,6 @@ def test_answers_only_legacy_folder(fake_genome_sync, tmp_path):
         for query in ("gene_dossier('ABSENT')", "medication_dossier('unknown')", "coverage_at('chr1',1,2)"):
             row, = view.query(f"FROM {query} WHERE status='missing'")
             assert row["status"] == "missing" and row["evidence"] is None
-            assert view.query(f"SELECT source_db FROM {query} WHERE status='unavailable'") == [{"source_db": "donor"}]
 
 
 def _build_release(root):
@@ -216,7 +238,12 @@ def _build_release(root):
     objects, manifest, target = make_delivery(folder)
     with duckdb.connect(str(folder / DB)) as db:
         db.execute("""
-            CREATE OR REPLACE TABLE claims AS FROM (VALUES
+            CREATE OR REPLACE TABLE _internal_claims AS
+            SELECT claim_id, status, reason, is_withdrawn, caveat, payload_json, inputs, refused_by,
+                   IF(claim_id='acmg/carrier/digest/condition',
+                      '{"identity":{"transcript":{"accession":"ENST1","version":2}}}', NULL) AS record_json,
+                   'signed_claim' AS evidence_tier
+            FROM (VALUES
                 ('scope_coverage/HFE|cds_splice|SR', 'value', NULL, false, NULL,
                  '{"intervals":[["chr6",90,92,"blind"],["chr6",92,94,"uncovered"]]}', [], []),
                 ('controls.marker/CUR:opaque', 'refused', 'unassessed_base', false, NULL, NULL, [], []),
@@ -246,63 +273,63 @@ def _build_release(root):
                 ('pgx_private_lof/CYP2C19', 'refused', 'class_unmeasured', false, NULL, NULL, [], []),
                 ('pgx_diplotype/CYP2B6', 'value', NULL, false, NULL, '{}', [], [])
             ) t(claim_id, status, reason, is_withdrawn, caveat, payload_json, inputs, refused_by);
+            CREATE OR REPLACE VIEW claims AS SELECT * EXCLUDE (record_json, evidence_tier) FROM _internal_claims;
             CREATE VIEW assessed_scope AS SELECT *, 0.75 AS measured_coverage_fraction,
                 ['limited scope'] AS assay_limits FROM claims;
             CREATE VIEW clinical_findings AS FROM claims WHERE status='value';
             CREATE VIEW uncertain_items AS FROM claims WHERE status<>'value';
-            CREATE TABLE _internal_claims AS SELECT 'acmg/carrier/digest/condition' claim_id,
-                '{"identity":{"transcript":{"accession":"ENST1","version":2}}}' record_json
-        """)
-        db.execute("COPY claims TO ? (FORMAT PARQUET)", [str(root / "claims.parquet")])
-    objects["v6/" + DB] = (folder / DB).read_bytes()
-    objects["v6/shards/claims.parquet"] = (root / "claims.parquet").read_bytes()
-    assets = {entry["path"]: data for entry, data in report(root)}
-    with duckdb.connect(str(root / CATALOG)) as db:
-        db.execute("""
-            CREATE TABLE carrier_answers AS FROM (VALUES
+            CREATE TABLE carrier_answers AS SELECT gene, row_kind, 'rule_judgment_unsigned' AS evidence_tier FROM (VALUES
                 ('HFE','listing'),('HFE','listing'),('HFE','coverage_gap'),('HFE','method_limit'),
                 ('HFE2','other')) t(gene,row_kind);
-            CREATE TABLE marker_judgments AS SELECT 'CUR:opaque' entry_id, 'HFE' gene, 'approved' status;
+            CREATE TABLE marker_judgments AS SELECT 'CUR:opaque' entry_id, 'HFE' gene, 'approved' status,
+                'rule_judgment_unsigned' AS evidence_tier;
             CREATE TABLE allele_model_contacts AS SELECT 'chr6:26092913:G:A' allele_key, 'homozygous_alt' zygosity,
-                'chr6' contig, 26092684 start0, 26092960 end0, 'HFE' gene;
-            CREATE TABLE k_cds_models AS SELECT 'HFE' gene, 'ENST1.2' transcript_id;
-            CREATE TABLE callable_spans AS FROM (VALUES
+                'chr6' contig, 26092684 start0, 26092960 end0, 'HFE' gene, 'derived_lookup' AS evidence_tier;
+            CREATE TABLE k_cds_models AS SELECT 'HFE' gene, 'ENST1.2' transcript_id, 'knowledge_reference' AS evidence_tier;
+            CREATE TABLE callable_spans AS SELECT contig, start0, end0, callable, 'donor_observation' AS evidence_tier FROM (VALUES
                 ('chr6',99,100,true),('chr6',100,101,false),('chr6',104,105,true),
                 ('chr6',26092684,26092912,true)) t(contig,start0,end0,callable);
-            CREATE TABLE read_depth AS SELECT 'chr6' contig, 99 start0, 104 end0, 20 fragments;
+            CREATE TABLE read_depth AS SELECT 'chr6' contig, 99 start0, 104 end0, 20 fragments,
+                'donor_observation' AS evidence_tier;
             CREATE TABLE caller_repeats AS SELECT 'FXS_FMR1' locus_id, 'chr6' contig, 99 start0,
-                100 end0, 'failed' refusal;
+                100 end0, 'failed' refusal, 'donor_observation' AS evidence_tier;
             CREATE TABLE caller_paralogs AS SELECT 'smn1' region, ['SMN1','SMN2'] genes,
-                'chr6:99-100,chr7:300-400' span, 0 region_depth, 'failed_for_coverage' refusal;
-            CREATE TABLE k_clinvar AS FROM (VALUES ('chr6:103:A:G','HFE:1'),
-                ('chr19:41:AT:A','LDLR:1|LDLR-AS1:2')) t(allele_key,gene_info);
-            CREATE TABLE record_alleles AS SELECT 'chr6:103:A:G' allele_key, '0/1' original_gt, 32 depth;
+                'chr6:99-100,chr7:300-400' span, 0 region_depth, 'failed_for_coverage' refusal,
+                'donor_observation' AS evidence_tier;
+            CREATE TABLE k_clinvar AS SELECT allele_key, gene_info, 'knowledge_reference' AS evidence_tier FROM (VALUES
+                ('chr6:103:A:G','HFE:1'), ('chr19:41:AT:A','LDLR:1|LDLR-AS1:2')) t(allele_key,gene_info);
+            CREATE TABLE record_alleles AS SELECT 'chr6:103:A:G' allele_key, '0/1' original_gt, 32 depth,
+                'donor_observation' AS evidence_tier;
             CREATE TABLE coverage_gaps AS SELECT 'chr6' contig, 102 start0, 103 end0, 'HFE' gene,
-                'uncovered' status, [{'original_gt':'0/1'}] AS variants;
-            CREATE TABLE caller_sawfish AS SELECT 'chr19:41:AT:A' clinvar_key, 'DEL' svtype;
+                'uncovered' status, [{'original_gt':'0/1'}] AS variants, 'derived_lookup' AS evidence_tier;
+            CREATE TABLE caller_sawfish AS SELECT 'chr19:41:AT:A' clinvar_key, 'DEL' svtype,
+                'donor_observation' AS evidence_tier;
             CREATE TABLE medication_genetic_evidence AS SELECT 'Clopidogrel' medicine,
                 'CYP2C19' required_gene, 'conflict' genetic_status, 'conflicting_methods' blocker_reason,
-                'check both' limitations, 1.5 activity_score, 'uncertain' recommendation;
-            CREATE TABLE k_gtex_eqtl AS SELECT 'HFE' gene_name;
-            CREATE TABLE k_esm_cambrian_6b AS SELECT 'CYP2C19' gene;
-            CREATE TABLE caller_pgx_guidance AS FROM (VALUES
+                'check both' limitations, 1.5 activity_score, 'uncertain' recommendation,
+                'rule_judgment_unsigned' AS evidence_tier;
+            CREATE TABLE k_gtex_eqtl AS SELECT 'HFE' gene_name, 'knowledge_reference' AS evidence_tier;
+            CREATE TABLE k_esm_cambrian_6b AS SELECT 'CYP2C19' gene, 'knowledge_reference' AS evidence_tier;
+            CREATE TABLE caller_pgx_guidance AS SELECT chemical, gene, listed, 'donor_observation' AS evidence_tier FROM (VALUES
                 ('clopidogrel','CYP2C19',NULL), ('other','CYP2C19',true)) t(chemical,gene,listed);
             CREATE VIEW gtex_eqtl AS SELECT gene_name FROM k_gtex_eqtl;
             CREATE TABLE caller_starphase_pgx AS SELECT 'CYP2C19' gene, ['*2/*2'] allele_pairs,
-                2 compared_changes, NULL::INTEGER places, 'unverified' caveat;
+                2 compared_changes, NULL::INTEGER places, 'unverified' caveat, 'donor_observation' AS evidence_tier;
         """)
+        db.execute("COPY claims TO ? (FORMAT PARQUET)", [str(root / "claims.parquet")])
         db.execute("""
             COPY (SELECT 'HFE' gene_symbol, 'chr6' contig, 100 pos, 'refused' status, 'low' reason,
                 'research limit' trap, 'unsealed' layer) TO ? (FORMAT PARQUET)
         """, [str(root / "research.parquet")])
-    assets[CATALOG] = (root / CATALOG).read_bytes()
+    objects["v6/" + DB] = (folder / DB).read_bytes()
+    objects["v6/shards/claims.parquet"] = (root / "claims.parquet").read_bytes()
+    assets = {entry["path"]: data for entry, data in report(root)}
     assets["unsealed/manifest.json"] = b"{}"
     assets["unsealed/research.parquet"] = (root / "research.parquet").read_bytes()
     index = json.loads(assets["agent_index.json"])
     index["context"]["unavailable"] = {"caller_hla": {"status": "not_computed", "reason": "pack_not_delivered"}}
     index["tables"]["research"] = {"sha256": sha(assets["unsealed/research.parquet"])}
-    for key in (CATALOG, "unsealed/manifest.json"):
-        index["files"][key] = sha(assets[key])
+    index["files"]["unsealed/manifest.json"] = sha(assets["unsealed/manifest.json"])
     assets["agent_index.json"] = encode(index)
     bind_report(assets)
     package(client, (objects, manifest, target), 1, extra=[_plain(k, v) for k, v in assets.items()])
@@ -320,37 +347,36 @@ def release(seed_root, tmp_path):
 def test_single_all_sources_readonly(release):
     root = release.destination
     before = files(root)
-    for database in (DB, CATALOG):
-        with DonorView(root, ASSAY, database=database) as view:
-            assert view.query("""
-                SELECT a.status, d.depth, u.trap FROM answers.main.claims a, donor.main.observations d,
-                    memory.unsealed.research u WHERE a.claim_id='controls.marker/CUR:opaque'
-            """) == [{"status": "refused", "depth": 12, "trap": "research limit"}]
-            assert view.query("SELECT database_name FROM duckdb_databases() WHERE readonly ORDER BY 1") == [
-                {"database_name": name} for name in ("answers", "donor", "memory")]
-            assert view.query("SELECT current_setting('enable_external_access') AS ext") == [{"ext": False}]
-            for sql in ("INSERT INTO donor.main.observations VALUES (1)", "DROP TABLE memory.unsealed.research",
-                        "DROP MACRO gene_dossier", "FROM read_parquet('x.parquet')", "SELECT 1; SELECT 2"):
-                with pytest.raises(QueryRefused):
-                    view.query(sql)
-            rows = view.query("FROM gene_dossier('hFe')")
-            inventory, = view.query("FROM unavailable_sources()")
-            assert json.loads(inventory["evidence"])["caller_hla"]["reason"] == "pack_not_delivered"
-            assert {r["source_table"] for r in rows} == {
-                "claims", "carrier_answers", "caller_sawfish", "research", "coverage_gaps"}
-            assert not any(r["status"] == "approved" for r in rows)
-            assert view.query("FROM donor.main.gtex_eqtl") == [{"gene_name": "HFE"}]
-            assert sorted(json.loads(r["evidence"])["row_kind"] for r in rows if r["source_table"] == "carrier_answers") == [
-                "coverage_gap", "listing", "method_limit"]
-            assert any(r["claim_id"] == "controls.marker/CUR:opaque" and r["reason"] == "unassessed_base" for r in rows)
-            assert any(r["caveat"] == "Limited scope." and r["status"] == "uncovered" for r in rows)
-            assert any(r["claim_id"] == "acmg/carrier/digest/condition" and r["reason"] == "phase_open" for r in rows)
-            assert not any(r["source_table"] == "_internal_claims" for r in rows)
-            assert any(r["layer"] == "unsealed" and r["trap_warning"] == "research limit" for r in rows)
-            assert "0/1" not in str(rows)
-            assert view.query("FROM donor.main.record_alleles")[0]["original_gt"] == "0/1"
-            assert any(r["source_table"] == "caller_sawfish" for r in view.query("FROM gene_dossier('LDLR')"))
-            assert any("2+0" in (r["trap_warning"] or "") for r in view.query("FROM gene_dossier('SMN2')"))
+    with DonorView(root, ASSAY) as view:
+        assert view.query("""
+            SELECT a.status, d.depth, u.trap FROM genome.main.claims a, genome.main.observations d,
+                memory.unsealed.research u WHERE a.claim_id='controls.marker/CUR:opaque'
+        """) == [{"status": "refused", "depth": 12, "trap": "research limit"}]
+        assert view.query("SELECT database_name FROM duckdb_databases() WHERE readonly ORDER BY 1") == [
+            {"database_name": name} for name in ("genome", "memory")]
+        assert view.query("SELECT current_setting('enable_external_access') AS ext") == [{"ext": False}]
+        for sql in ("INSERT INTO genome.main.observations VALUES (1, 'donor_observation')", "DROP TABLE memory.unsealed.research",
+                    "DROP MACRO gene_dossier", "FROM read_parquet('x.parquet')", "SELECT 1; SELECT 2"):
+            with pytest.raises(QueryRefused):
+                view.query(sql)
+        rows = view.query("FROM gene_dossier('hFe')")
+        inventory, = view.query("FROM unavailable_sources()")
+        assert json.loads(inventory["evidence"])["caller_hla"]["reason"] == "pack_not_delivered"
+        assert {r["source_table"] for r in rows} == {
+            "claims", "carrier_answers", "caller_sawfish", "research", "coverage_gaps"}
+        assert not any(r["status"] == "approved" for r in rows)
+        assert view.query("FROM genome.main.gtex_eqtl") == [{"gene_name": "HFE"}]
+        assert sorted(json.loads(r["evidence"])["row_kind"] for r in rows if r["source_table"] == "carrier_answers") == [
+            "coverage_gap", "listing", "method_limit"]
+        assert any(r["claim_id"] == "controls.marker/CUR:opaque" and r["reason"] == "unassessed_base" for r in rows)
+        assert any(r["caveat"] == "Limited scope." and r["status"] == "uncovered" for r in rows)
+        assert any(r["claim_id"] == "acmg/carrier/digest/condition" and r["reason"] == "phase_open" for r in rows)
+        assert not any(r["source_table"] == "_internal_claims" for r in rows)
+        assert any(r["layer"] == "unsealed" and r["trap_warning"] == "research limit" for r in rows)
+        assert "0/1" not in str(rows)
+        assert view.query("FROM genome.main.record_alleles")[0]["original_gt"] == "0/1"
+        assert any(r["source_table"] == "caller_sawfish" for r in view.query("FROM gene_dossier('LDLR')"))
+        assert any("2+0" in (r["trap_warning"] or "") for r in view.query("FROM gene_dossier('SMN2')"))
     assert files(root) == before
 
 
@@ -416,12 +442,9 @@ def test_model_contact_matches_variant_not_exon(release):
 def test_gene_dossier_prioritizes_calls_and_summarizes_disjoint_spans():
     with duckdb.connect() as db:
         db.execute("""
-            ATTACH ':memory:' AS combined;
-            ATTACH ':memory:' AS sr_answers;
             ATTACH ':memory:' AS sr;
             CREATE SCHEMA memory.sr_unsealed;
-            CREATE TABLE combined.answers AS SELECT 'gene/HFE' question, 3 case_number;
-            CREATE TABLE sr_answers.claims AS SELECT 'gene/HFE' claim_id, 'value' status;
+            CREATE TABLE sr.claims AS SELECT 'gene/HFE' claim_id, 'value' status;
             CREATE TABLE sr.caller_repeats AS SELECT 'HFE' gene;
             CREATE TABLE memory.sr_unsealed.research AS SELECT 'HFE' gene;
             CREATE TABLE sr.k_cds_models AS SELECT 'chr6' contig, 100 start0, 200 end0, 'HFE' gene;
@@ -434,10 +457,10 @@ def test_gene_dossier_prioritizes_calls_and_summarizes_disjoint_spans():
             CREATE VIEW sr.dispositions AS FROM sr.base_dispositions;
             CREATE VIEW sr.observed_alleles AS FROM sr.base_dispositions;
         """)
-        install(db, {"sr": ("sr_answers", "sr", "sr_unsealed")})
+        install(db, {"sr": ("sr", "sr_unsealed", frozenset({"claims"}))})
         rows = db.execute("SELECT source_table,start0,end0,evidence FROM gene_dossier('HFE')").fetchall()
         assert [row[0] for row in rows] == [
-            "answers", "claims", "caller_repeats", "research", "base_dispositions", "callable_spans"]
+            "claims", "caller_repeats", "research", "base_dispositions", "callable_spans"]
         assert rows[-1][1:3] == (None, None)
         assert json.loads(rows[-1][-1]) == {"spans": 2}
         assert db.execute("FROM unavailable_sources()").fetchall() == []
@@ -489,22 +512,21 @@ def test_helper_caveat_when_projection_omits_claims(release, macro):
 def structural():
     with duckdb.connect() as db:
         db.execute("""
-            ATTACH ':memory:' AS answers;
-            ATTACH ':memory:' AS donor;
-            CREATE TABLE answers.claims AS FROM (VALUES
+            ATTACH ':memory:' AS genome;
+            CREATE TABLE genome.claims AS FROM (VALUES
                 ('site_call/chr1:5000:A:G','refused','withdrawn',true),
                 ('sv/retired','refused','withdrawn',true)
             ) t(claim_id,status,reason,is_withdrawn);
-            CREATE TABLE donor.callable_spans AS SELECT 'chr1' contig,1500 start0,2500 end0,true callable;
-            CREATE TABLE donor.gvcf_blocks (contig VARCHAR, raw_start0 BIGINT, raw_end0 BIGINT, original_gt VARCHAR);
-            CREATE TABLE donor.k_cds_models AS SELECT 'chr1' contig,1900 start0,2100 end0,'HFE' gene,'T' transcript_id;
-            CREATE TABLE donor.caller_sv (
+            CREATE TABLE genome.callable_spans AS SELECT 'chr1' contig,1500 start0,2500 end0,true callable;
+            CREATE TABLE genome.gvcf_blocks (contig VARCHAR, raw_start0 BIGINT, raw_end0 BIGINT, original_gt VARCHAR);
+            CREATE TABLE genome.k_cds_models AS SELECT 'chr1' contig,1900 start0,2100 end0,'HFE' gene,'T' transcript_id;
+            CREATE TABLE genome.caller_sv (
                 contig VARCHAR, start0 BIGINT, end0 BIGINT, vcf_pos1 BIGINT, vcf_end1 BIGINT, svtype VARCHAR,
                 mate_contig VARCHAR, mate_pos1 BIGINT, caller VARCHAR, caller_status VARCHAR DEFAULT 'recorded',
                 gt_indices VARCHAR DEFAULT '0/1', signed_rule_reason VARCHAR, result_id VARCHAR
             );
         """)
-        install(db, {"single": ("answers", "donor", "unsealed")})
+        install(db, {"single": ("genome", "unsealed", frozenset({"claims"}))})
         yield db
 
 
@@ -512,10 +534,10 @@ def structural():
 def test_structural_call_surfaces_under_callable_gene(structural, kind, end):
     db = structural
     if kind == "INS":
-        db.execute("""INSERT INTO donor.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,caller,signed_rule_reason)
+        db.execute("""INSERT INTO genome.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,caller,signed_rule_reason)
                       VALUES ('chr1',NULL,NULL,2001,2002,'INS','dysgu','empty_alt')""")
     else:
-        db.execute("""INSERT INTO donor.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,mate_contig,mate_pos1)
+        db.execute("""INSERT INTO genome.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,mate_contig,mate_pos1)
                       VALUES ('chr9',99,100,100,9000,?,'chr1',2001)""", [kind])
         assert db.execute("SELECT start0,end0 FROM coverage_at('chr9',100,100) WHERE source_table='caller_sv'").fetchall() == [(99, 100)]
         assert not db.execute("FROM coverage_at('chr9',101,101) WHERE source_table='caller_sv'").fetchall()
@@ -530,7 +552,7 @@ def test_structural_call_surfaces_under_callable_gene(structural, kind, end):
 
 def test_structural_offsets_unplaced_and_explicit_withdrawal(structural):
     db = structural
-    db.execute("""INSERT INTO donor.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,result_id) VALUES
+    db.execute("""INSERT INTO genome.caller_sv (contig,start0,end0,vcf_pos1,vcf_end1,svtype,result_id) VALUES
         ('chr1',NULL,NULL,2002,2004,'CNV',NULL), ('chr1',2000,NULL,1997,2003,'DEL',NULL),
         ('chr1',NULL,NULL,2001,9000,'BND',NULL), ('chr1',NULL,NULL,NULL,NULL,'INS',NULL),
         ('chr1',1999,2005,1999,2006,'DEL','sv/retired')""")
@@ -546,7 +568,7 @@ def test_structural_offsets_unplaced_and_explicit_withdrawal(structural):
 
 
 def test_reference_block_mask_depends_on_the_queried_interval(structural):
-    structural.execute("INSERT INTO donor.gvcf_blocks VALUES ('chr1',1000,9000,'0/0')")
+    structural.execute("INSERT INTO genome.gvcf_blocks VALUES ('chr1',1000,9000,'0/0')")
     sql = """SELECT coverage_state, evidence->>'original_gt' FROM coverage_at('chr1',?,?)
              WHERE source_table='gvcf_blocks'"""
     assert structural.execute(sql, [2001, 2001]).fetchall() == [(None, "0/0")]
@@ -558,8 +580,8 @@ def test_reference_block_mask_depends_on_the_queried_interval(structural):
 def test_withdrawn_snv_does_not_withdraw_a_spanning_deletion(structural):
     db = structural
     db.execute("""
-        INSERT INTO donor.caller_sv (contig,start0,end0,svtype) VALUES ('chr1',1000,900000,'DEL');
-        INSERT INTO donor.callable_spans VALUES ('chr1',1000,900000,true);
+        INSERT INTO genome.caller_sv (contig,start0,end0,svtype) VALUES ('chr1',1000,900000,'DEL');
+        INSERT INTO genome.callable_spans VALUES ('chr1',1000,900000,true);
     """)
     assert db.execute("""SELECT source_table,coverage_state,evidence->>'gt_indices'
         FROM coverage_at('chr1',700001,700001) ORDER BY 1""").fetchall() == [
@@ -587,13 +609,12 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
     with duckdb.connect() as db:
         sources = {}
         for arm in ("sr", "hifi"):
-            sources[arm] = (arm + "_answers", arm, arm + "_unsealed")
+            sources[arm] = (arm, arm + "_unsealed", frozenset({"claims"}))
             db.execute(f"""
                 ATTACH ':memory:' AS {arm};
-                ATTACH ':memory:' AS {arm}_answers;
                 CREATE SCHEMA memory.{arm}_unsealed;
                 CREATE TABLE memory.{arm}_unsealed.regulatory AS SELECT 'LDLR' gene, '{arm} trap' trap;
-                CREATE TABLE {arm}_answers.claims AS FROM (VALUES
+                CREATE TABLE {arm}.claims AS FROM (VALUES
                     ('pgx_diplotype/CYP2C19', 'value', '{arm} panel', []),
                     ('cpic_hla/HLA-B', 'value', '{arm} typing', []),
                     ('pgx_polypharmacy/abacavir', 'uncovered', NULL, ['pgx_diplotype/HLA-B']),
@@ -601,15 +622,10 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
                 ) t(claim_id, status, caveat, refused_by);
             """)
         db.execute("""
-            ATTACH ':memory:' AS combined;
-            CREATE TABLE combined.answers AS FROM (VALUES
-                ('pgx_diplotype/CYP2C19', 3), ('cpic_hla/HLA-B', 3)) t(question, case_number);
             CREATE TABLE hifi.k_clinvar AS SELECT 'chr19:10:AT:A' allele_key, 'LDLR:1|LDLR-AS1:2' gene_info;
             CREATE TABLE hifi.caller_sawfish AS SELECT 'chr19:10:AT:A' clinvar_key, 'del' evidence_key;
             CREATE TABLE sr.caller_sv_genes AS SELECT 'LDLR' gene, 'sr-del' sv_evidence_key;
             CREATE TABLE sr.caller_sv_pairs AS SELECT 'sr-del' delly_evidence_key;
-            CREATE TABLE combined.sv_comparison AS SELECT 'del' lr_key, ['sr-del'] sr_keys,
-                'no independent confirmation' trap;
             SET enable_external_access=false;
             SET lock_configuration=true;
         """)
@@ -617,17 +633,15 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
         assert db.execute("""
             SELECT source_table, count(*) FROM gene_dossier('LDLR') GROUP BY 1 ORDER BY 1
         """).fetchall() == [("caller_sawfish", 1), ("caller_sv_genes", 1), ("caller_sv_pairs", 1),
-                           ("regulatory", 2), ("sv_comparison", 1)]
+                           ("regulatory", 2)]
         assert db.execute("""
             SELECT assay, sr_caveat, hifi_caveat, trap_warning FROM medication_dossier('clopidogrel')
-            WHERE source_table='answers' OR caveat IS NOT NULL ORDER BY assay
-        """).fetchall() == [("combined", None, None, "Assays differ. Do not choose a winner."),
-                           ("hifi", None, "hifi panel", "hifi panel"), ("sr", "sr panel", None, "sr panel")]
+            WHERE caveat IS NOT NULL ORDER BY assay
+        """).fetchall() == [("hifi", None, "hifi panel", "hifi panel"), ("sr", "sr panel", None, "sr panel")]
         assert db.execute("""
             SELECT assay, status, trap_warning FROM medication_dossier('abacavir')
-            WHERE coalesce(claim_id, evidence->>'question') = 'cpic_hla/HLA-B' ORDER BY assay
-        """).fetchall() == [("combined", None, "Assays differ. Do not choose a winner."),
-                           ("hifi", "value", "hifi typing"), ("sr", "value", "sr typing")]
+            WHERE claim_id = 'cpic_hla/HLA-B' ORDER BY assay
+        """).fetchall() == [("hifi", "value", "hifi typing"), ("sr", "value", "sr typing")]
 
 
 def test_unsealed_larger_than_memory_and_spill_is_readable(tmp_path, monkeypatch):

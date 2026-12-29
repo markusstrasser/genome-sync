@@ -37,9 +37,7 @@ Open `START_HERE.md` at the destination. It links to the current report, the evi
 | `sources/papers/<sha256>.pdf` | Shared paper, stored once |
 | `sources/documents/<sha256>/<name>` | Shared reference file, stored once |
 
-Each report section gives its assay scope, sample, generation, withdrawal date and SHA-256 digests for the manifest and original text. A paired release with identical verified manifest and report bytes appears once. Separate releases remain separate sections, even for the same sample ID. Installing two assays together establishes no biological match or combined conclusion.
-
-Long reads can carry one signed report from both assays in the folder `combined` of their release. It names the two releases that it was made from. The client checks its signature, its files, that it lies in the long reads that it names and that its table answers at least one question. While the active short reads are the ones that it names too, it stands in `results/donor_report.txt` in place of the two single reports, which stay in their release folders. Newer or withdrawn short reads put it out of view, and so does a second report of both assays from other long reads. The current report then says why.
+Each report section gives its assay scope, sample, generation, withdrawal date and SHA-256 digests for the manifest and original text. Multi-assay releases with identical verified manifest and report bytes appear once. Separate releases remain separate sections, even for the same sample ID. Installing multiple assays together establishes no biological match or merged conclusion.
 
 If supplied, `sources.tsv` and `missing.txt` sit beside the original report. Read `local_file` from the destination root. Resolve relative links from the table's directory. A citation or copy provides context and cannot override a withheld result.
 
@@ -53,7 +51,7 @@ For each `rows = reader.query(sql)`, read `rows.freshness`. Include its `warning
 
 Use one query at a time per reader. A concurrent query on the same reader is refused.
 
-The CLI accepts one SELECT on standard input and returns JSON with `freshness` and `rows`. Use `genome-sync query DIRECTORY ASSAY`, add `--catalog` for the exploratory database or `--hifi ASSAY` to pair a short-read assay with HiFi. `genome-sync query DIRECTORY combined` asks the report of both assays. Local verification and repair commands remain offline.
+The CLI accepts one SELECT on standard input and returns JSON with `freshness` and `rows`. Use `genome-sync query DIRECTORY ASSAY` to open one active assay's unified `v6/genome.duckdb`, or repeat `--with OTHER_ASSAY` to join 2..N active assays in one fingerprint-verified session. Local verification and repair commands remain offline.
 
 ```python
 from genome_sync.reader import Reader
@@ -84,7 +82,7 @@ Check scope, evidence, missingness, dependencies and withdrawal status before ci
 ```python
 from genome_sync.reader import DonorView
 
-with DonorView(root, "shortread") as view:  # or "combined" for the current report
+with DonorView(root, "shortread") as view:  # or ["shortread", "hifi"] for N-assay sessions
     gene = view.query("SELECT * FROM gene_dossier(?)", ["HFE"])
     drug = view.query("SELECT * FROM medication_dossier(?)", ["clopidogrel"])
     site = view.query("SELECT * FROM coverage_at(?, ?, ?)", ["chr6", 26092913, 26092913])
@@ -92,95 +90,56 @@ with DonorView(root, "shortread") as view:  # or "combined" for the current repo
 
 | Positional call | Matching rule |
 | --- | --- |
-| `gene_dossier(gene_name)` | Case-insensitive whole gene symbols, including gene lists, annotated alleles, linked claims, transcript IDs and named caller regions. Combined cases and signed claims precede caller and exploratory evidence. Callable span counts are grouped by assay and state. |
+| `gene_dossier(gene_name)` | Case-insensitive whole gene symbols, including gene lists, annotated alleles, linked claims, transcript IDs and named caller regions. Signed claims precede caller and exploratory evidence. Callable span counts are grouped by assay and state. |
 | `medication_dossier(drug_name)` | Case-insensitive literal substring. Returns matching drug claims, guidance and medication evidence first, then linked diplotypes, private loss-of-function claims and StarPhase calls. Follows required genes even when the link is refused. |
 | `coverage_at(chrom, start_pos, end_pos)` | Exact contig name and **1-based inclusive** bounds. Equal endpoints ask about one base. Returned `start0` and `end0` are zero-based and half-open. |
-| `unavailable_sources()` | Returns the reasons for missing inputs from each assay's `agent_index.json` and any optional catalog failure. |
+| `unavailable_sources()` | Returns the reasons for missing inputs from each assay's `agent_index.json`. |
 
-Read `assay`, `layer`, `source_db` and `source_table` together. The `evidence` JSON preserves source-specific fields such as allele pairs, activity scores, depth, conflicts and dependency IDs. A source can appear in several projections. Read `status`, `reason`, `refusal`, `is_withdrawn`, `caveat` and `trap_warning` with each row. Only quote signed values from the answers layer with `status='value'` and `is_withdrawn=false`. A withdrawal can leave historical genotypes in raw tables. The macros flag withdrawn calls and withhold their payloads. Never use a raw call to fill a refusal.
+Read `assay`, `layer`, `source_db` and `source_table` together. The `evidence` JSON preserves source-specific fields such as allele pairs, activity scores, depth, conflicts and dependency IDs. A source can appear in several projections. Read `status`, `reason`, `refusal`, `is_withdrawn`, `caveat` and `trap_warning` with each row. Only quote signed values from signed tables (`evidence_tier = 'signed_claim'`, listed in `manifest_signed_tables`) with `status='value'` and `is_withdrawn=false`. A withdrawal can leave historical genotypes in raw tables. The macros flag withdrawn calls and withhold their payloads. Never use a raw call to fill a refusal.
 
 `coverage_state` describes the source interval. `covered_ref` denotes a positive callable reference span or a zero-copy site answer for the specified allele. A depth count, a block or a callable gene target alone cannot establish that answer. Keep overlapping observations separate. A `reader` row marked `missing` identifies an assay without a match or an interval without an explicit state. A missing row, an uncovered or blind interval and a refusal each leave the question open.
 
 For structural calls the reader uses the compiler's bounds where available and fills missing bounds from the caller's VCF coordinates. Either end of a breakend can match. The returned interval identifies the matching end and the JSON retains both original locations. A row marked `unplaced` warns that neither location could be resolved. It appears even when overlap is unknown and cannot establish coverage or a gene match. Withdrawing a site call does not withdraw a separate deletion that spans it.
 
-Discover the available relations in `information_schema.tables`. Unsealed tables come only from indexed, verified Parquet copies. Allow temporary disk space for a private DuckDB copy of those tables. The reader opens it read-only under the `memory` name and removes it when the session closes. User SQL cannot open files.
+Discover the available relations in `information_schema.tables`. Each release delivers one unified database, `v6/genome.duckdb`, with explicit `evidence_tier` values on every base table. Signed tables are verified at open against `manifest_signed_tables` inside the Ed25519-signed `v6/install/5` record; unlisted tables tagged `signed*` are refused fail-closed. Every read connection also enforces `disabled_optimizers='statistics_propagation,common_subplan'`. Unsealed tables come only from indexed, verified Parquet copies. Allow temporary disk space for a private DuckDB copy of those tables. The reader opens it read-only under the `memory` name and removes it when the session closes. User SQL cannot open files.
 
-| Session | Signed answers | Optional donor catalogs | Optional unsealed evidence |
-| --- | --- | --- | --- |
-| One assay | `answers.main` | `donor.main` | `memory.unsealed` |
-| Combined or paired | `sr_answers.main`, `hifi_answers.main` | `sr.main`, `hifi.main` | `memory.sr_unsealed`, `memory.hifi_unsealed` |
+| Session | Unified `genome.duckdb` schemas | Optional unsealed evidence |
+| --- | --- | --- |
+| One assay | `genome.main` (default) | `memory.unsealed` |
+| `PairedReader(sr=..., hifi=...)` | `sr.main`, `hifi.main` | `memory.sr_unsealed`, `memory.hifi_unsealed` |
+| N-assay `Reader(root, [a1, a2, ...])` | `a0.main`, `a1.main`, ... (in input order) | `memory.a0_unsealed`, `memory.a1_unsealed`, ... |
 
-The unique current report is available as `combined.main` when it names both selected releases. A paired session still requires its own fingerprint match. With single-assay HiFi lab options, use the HiFi names in the second row. To make the single-assay catalog the default for unqualified table names, open it explicitly.
+Unsigned tables in `v6/genome.duckdb` and `agent_index.json` are exploratory evidence and navigation. They cannot override a refusal or establish a signed result. Directly opened files are historical snapshots.
 
-```python
-with Reader(root, "shortread", database="donor.duckdb") as catalog:
-    relations = catalog.query("SELECT table_name FROM information_schema.tables")
-```
+## Query multiple assays together
 
-The catalog and `agent_index.json` are unsigned. Treat them as evidence and navigation. They cannot override a refusal or establish a signed result. The client checks the sample and the supplied callset digest. After a withdrawal it requires a rebuilt catalog bound to the current store, knowledge release and journal. Directly opened files are historical snapshots.
-
-When the single-assay default reader cannot validate the optional catalog, signed answers remain available. The macros return a row with `source_db='donor'`, `status='unavailable'` and the reason. Opening the catalog explicitly or using a paired or combined session still requires valid catalogs.
-
-## Ask the report of both assays
-
-If `START_HERE.md` has the section "One answer from both assays", start with the lookup macros above in a `combined` session. For a closer look at a combined case, join the `answers` table to the signed claims behind it. A claim ID is NULL where that assay signed no answer to the question. That also happens where the assays differ.
+Supply any two or more active assay IDs shown in `START_HERE.md` to `Reader(root, [assay1, assay2, ...])`, or use `PairedReader(root, sr="shortread", hifi="hifi")` for a short-read + HiFi pair.
 
 ```python
-with Reader(root, "combined") as both:
-    rows = both.query("""
-        SELECT a.question, a.case_number, a.because,
-               a.sr_claim, s.status AS sr_status, s.reason AS sr_reason, s.is_withdrawn AS sr_withdrawn,
-               s.payload_json AS sr_answer, s.caveat AS sr_caveat,
-               a.hifi_claim, h.status AS hifi_status, h.reason AS hifi_reason, h.is_withdrawn AS hifi_withdrawn,
-               h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
-        FROM answers a
-        LEFT JOIN sr_answers.main.claims s ON s.claim_id = a.sr_claim
-        LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
-        WHERE a.case_number = 3
-    """)
-```
+from genome_sync.reader import PairedReader, Reader
 
-| `case_number` | Meaning |
-| --- | --- |
-| 0 | Withheld |
-| 1 | A finding |
-| 2 | Left open |
-| 3 | The assays differ |
-| 4 | One assay alone |
-| 5 | Another change in each |
-| 6 | Covered together |
-| 7 | Both the same, also if neither read it. One signed answer or both can still be refused or missing |
-
-The case is no signed status, so read both statuses, reasons and withdrawn flags. `because` lists the reasons. Never settle a case by choosing one assay. Agreement of two assays is no confirmation, because they share a reference genome and a caller. What the table lacks stands only in the single assays.
-
-The reader opens the table only while both named releases are active and no second report of both assays stands beside it. Otherwise it withholds the rows and says which of the two is the case. It checks this choice, both releases and the table before and after every SELECT, and `rows.freshness["answers_sha256"]` names all three files. There is no `combined` catalog, and `local verify` takes one assay at a time.
-
-## Query short reads and HiFi together
-
-When the active SR and HiFi releases each include a native catalog, try a paired read. Supply the two assay IDs shown in `START_HERE.md`.
-
-```python
-from genome_sync.reader import PairedReader
+with Reader(root, ["sr-a", "sr-b"]) as session:
+    conflicts = session.query("SELECT * FROM site_call_conflicts")
 
 with PairedReader(root, sr="shortread", hifi="hifi") as pair:
     [result] = pair.query("""
         SELECT (SELECT struct_pack(*COLUMNS(*)) FROM pair_identity) AS match_evidence,
-               (SELECT count(*) FROM sr_answers.main.claims) AS sr_claims,
-               (SELECT count(*) FROM hifi_answers.main.claims) AS hifi_claims,
+               (SELECT count(*) FROM sr.main.claims) AS sr_claims,
+               (SELECT count(*) FROM hifi.main.claims) AS hifi_claims,
                ARRAY(SELECT table_name FROM information_schema.tables
                      WHERE table_catalog = 'temp' ORDER BY table_name) AS lookups
     """)
 ```
 
-The reader opens one DuckDB session after checking both releases and comparing their genetic fingerprints. A matching label cannot substitute for a match. Insufficient evidence or disagreement blocks the paired session. Query each assay separately in that case.
+The reader opens one DuckDB session after checking every release and verifying pairwise genetic fingerprints across all attached assays. A matching label cannot substitute for a match. Insufficient evidence or disagreement blocks the multi-assay session. Query each assay separately in that case.
 
-Inspect `pair_sites` to see each panel position, including a missing dose on either assay. A match compares the callsets only. It cannot resolve a missing alignment check. The reader refuses a reported sample swap or withdrawn identity control on either assay.
+Inspect `pair_sites` to see each panel position, including a missing dose on either assay. A match compares the callsets only. It cannot resolve a missing alignment check. The reader refuses a reported sample swap or withdrawn identity control on any assay.
 
-### Compare the two assays
+### Compare multiple assays
 
-Keep one verified session open for related queries. Each query checks the active releases and withdrawals before returning rows. The reader uses private, independently hashed snapshots. It can clone files on the same APFS volume and stream them elsewhere.
+Keep one verified session open for related queries. Each query checks every active release and withdrawal before returning rows. The reader uses private, independently hashed snapshots. It can clone files on the same APFS volume and stream them elsewhere.
 
-Within that session, find the genes where each assay covers a gap in the other.
+Every multi-assay session installs `assay_site_calls` and `site_call_conflicts` across all attached assays. When a short-read and HiFi pair is opened via `PairedReader`, it also installs `pair_screens`, `pair_scope_intervals` and `pair_site_calls`.
 
 ```sql
 SELECT gene, target, sr_only, hifi_only, neither_callable,
@@ -190,11 +149,12 @@ WHERE coverage_reason IS NULL AND sr_only > 0 AND hifi_only > 0
 ORDER BY neither_callable, gene
 ```
 
+- `assay_site_calls` and `site_call_conflicts` compare live signed site calls across all N attached assays.
 - `pair_screens` checks that both coding and splice targets cover the same bases. A missing, withdrawn or incompatible scope leaves counts null and supplies a `coverage_reason`. Keep the two screen decisions and their evidence keys separate.
 - `pair_scope_intervals` shows the zero-based, half-open segments and whether each assay called them, was blind or left them uncovered. The counts measure territory within each gene. Overlapping genes can count the same genomic position.
 - `pair_site_calls` aligns exact alleles from signed site claims. Use `WHERE dosage_disagrees` for conflicting known doses. Missing or refused calls yield null doses and a null comparison. Quote `sr_caveat` and `hifi_caveat` with each count. In duplicated sequence both assays can make the same mistake, so agreement does not confirm a marked count. Match each arm’s claim ID against the corresponding screen inputs to trace a result. The one-based `allele_key` and zero-based `start0` denote the same position.
 
-All three comparisons are exploratory and unsigned. Neither complementary base coverage nor the other assay's result ever closes an open screen or settles a withheld finding. Keep both signed results separate, inspect `sr_reason`, `hifi_reason` and the corresponding `refused_by` lists for each assay's limits, and use `combined/answers.duckdb` (`Reader(root, "combined")` or `genome-sync query DIRECTORY combined`) as the one combined answer when installed. The comparison cannot settle a disputed variant, rule out disease or assess a missing alignment.
+All cross-assay comparisons are exploratory and unsigned. Neither complementary base coverage nor another assay's result ever closes an open screen or settles a withheld finding. Keep signed results separate and inspect `reason` and `refused_by` lists for each assay's limits. The comparison cannot settle a disputed variant, rule out disease or assess a missing alignment.
 
 The fixed [GRCh38 panel](src/genome_sync/pair_panel.tsv) has 1,294 SNVs from the [gnomAD AF release](https://storage.googleapis.com/gatk-best-practices/somatic-hg38/af-only-gnomad.hg38.vcf.gz) used by the engine's 26-window identity pilot. Each row pairs a one-based allele key with its ALT frequency. Within each 300 kb window, exclude positions with multiple records. Keep the first PASS biallelic SNV with ALT frequency from 0.25 through 0.75 per 5 kb bin aligned to the chromosome start. The windows begin at the following zero-based positions in kilobases.
 
@@ -209,22 +169,22 @@ chr20  10700 30200 61700           chr21 33400  chr22 42000
 
 A zero requires a callable, unoccupied reference span. An ALT requires an admitted standalone diploid call with GQ at least 30 and depth at least 12. Missing, ambiguous and reused observations do not count. Both assays must supply a usable call at more than half the fixed panel, with at least ten concordances in each dosage class. This guards against two variant-only files agreeing just at shared heterozygotes. The engine's shared fingerprint model compares agreement against related and unrelated samples, requires broad coverage and limits discordance. Its likelihood threshold is a model parameter. Accuracy remains unmeasured.
 
-The attached `sr` and `hifi` catalogs are exploratory. The signed claims remain separate in `sr_answers.main.claims` and `hifi_answers.main.claims`. Keep each claim's status, assay and manifest together. Matching a sample cannot transfer permissions, results or accuracy estimates.
+Unsigned tables in `sr.main` and `hifi.main` are exploratory. Signed claims remain separate in `sr.main.claims` and `hifi.main.claims`. Keep each claim's status, assay and manifest together. Matching a sample cannot transfer permissions, results or accuracy estimates.
 
 Temporary views `hifi_allele_context`, `hifi_allele_scores`, `hifi_variant_reports`, `hifi_population_context` and `hifi_markers` join standalone carried HiFi alleles to exact GRCh38 reference rows when the corresponding pack is available. `reference_table` names the HiFi pack if supplied, otherwise the SR pack. `has_reference_row` means only an exact key match. Fields may be missing, filtered or refused. Quote `hifi_caveat` with every `hifi_zygosity`. A hit establishes neither a matching SR genotype nor a signed finding. Treat a missing row as unknown. Count distinct `allele_key` values since one allele can have many rows.
 
-Allow temporary space for private copies of both catalogs and both answer databases. They close with the session. The reader checks both installs and withdrawals before and after every SELECT. When a release changes, the reader reopens the pair and compares the fingerprints again.
+Allow temporary space for private copies of every attached unified `genome.duckdb`. They close with the session. The reader checks every install and withdrawal before and after every SELECT. When a release changes, the reader reopens the session and compares the fingerprints again.
 
 ## Inspect HiFi lab files
 
 An engine-published HiFi `labs/<assay>/` folder normally delivers only the original read alignment and index files (for example `reads.bam` + `reads.bam.bai`, or `reads.cram` + `reads.cram.crai` with `reference.txt` naming the pinned GRCh38 FASTA). Inspect those files directly with `samtools` or `pysam`, and run `genome-sync sync --only lab` to verify or restore them.
 
-Only when the installed HiFi `labs/<assay>/lab_manifest.json` also includes a single provider `.g.vcf.gz` whose digest matches the active HiFi `calls_sha256` (shown by an `Inspect HiFi lab records` section in `START_HERE.md`) can you pass `hifi_windows`, `hifi_genes=True`, or `hifi_tables=True` to `PairedReader` or to `Reader(root, "hifi", database="donor.duckdb", ...)`. On a reads-only HiFi lab folder those options refuse with a callset mismatch because no provider `.g.vcf.gz` is present.
+Only when the installed HiFi `labs/<assay>/lab_manifest.json` also includes a single provider `.g.vcf.gz` whose digest matches the active HiFi `calls_sha256` (shown by an `Inspect HiFi lab records` section in `START_HERE.md`) can you pass `hifi_windows`, `hifi_genes=True`, or `hifi_tables=True` to `PairedReader` or to `Reader(root, "hifi", ...)` (passing `hifi_assay="<id>"` when multiple HiFi assays are open). On a reads-only HiFi lab folder those options refuse with a callset mismatch because no provider `.g.vcf.gz` is present.
 
 ### Inspect regional HiFi provider records
 
 With matching HiFi results and a provider-call HiFi lab section containing that `.g.vcf.gz`, pass `hifi_windows` to `PairedReader` or
-to `Reader(root, "hifi", database="donor.duckdb", hifi_windows=windows)`. Use
+to `Reader(root, "hifi", hifi_windows=windows)`. Use
 the actual assay IDs from `START_HERE.md`. The example requests one GRCh38 base
 and checks a structural call that could start upstream of the site.
 
@@ -378,9 +338,9 @@ with signed calls. A listed drug does not establish use or a treatment recommend
 
 ## What activates
 
-A results download requires the v5 root export manifest, v5 completion marker, current assay currency and `v6/manifest.json` with schema `genome-engine/v6-delivery/1`. The authenticated publication binds the verification key and the exact manifest. The client checks the original compiler signature, inventory, applied ledger, contributing assays and local withdrawal history. Independent scientific review happens before release. An install signature alone provides no estimate of accuracy.
+A results download requires the v5 root export manifest, v5 completion marker, current assay currency and `v6/manifest.json` with schema `genome-engine/v6-delivery/2` (`m2-pillar1/2`, `v6/manifest/2`, `v6/install/5`, `agent-index/4`, `report-items/v2`, and `donor-changes/v1` `changes.json`). The authenticated publication binds the verification key and the exact manifest. The client checks the original compiler signature, signed-table digests (`manifest_signed_tables`), `evidence_tier` boundaries, inventory, applied ledger, contributing assays and local withdrawal history. Independent scientific review happens before release. An install signature alone provides no estimate of accuracy.
 
-The client installs the signed database byte for byte. The original release files live under `results/<assay>/<install_id>/`. The local receipt uses `genome-engine/v6-install/1`. One schema-8 selector publishes all active assays together. Never choose a directory by its name or modification time.
+The client installs the unified `genome.duckdb` byte for byte. The original release files live under `results/<assay>/<install_id>/`. The local receipt uses `genome-engine/v6-install/2`. One schema-8 selector publishes all active assays together. Never choose a directory by its name or modification time.
 
 Use a new release for results. Earlier result formats, selectors and configurations cannot activate. Keep any existing withdrawal records intact. The internal directory `.genome-state` owns the journal and locks. A folder of an older client is refused. Keep it with its history. Ask the operator for a fresh setup in an empty folder if you have an older configuration. The publisher must carry forward withdrawal history and minimum generations even on a first download.
 

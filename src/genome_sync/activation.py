@@ -17,7 +17,8 @@ from urllib.parse import unquote, urlsplit
 
 from . import updates
 from .assets import _COLUMNS as _SOURCES_COLUMNS
-from .assets import REPORT_RECORDS, names_release, validate_assets, validate_combined
+from .assets import REPORT_RECORDS, validate_assets
+from .changes import CHANGES_FILE
 from .controls import check_codec
 from .journal import (
     COUNTERS,
@@ -33,12 +34,12 @@ from .journal import (
     identity,
     ledger,
     retired,
+    validate_site_call_withdrawals,
     veto,
 )
 from .native import DB, INSTALL, LEASE, inner
 from .storage import (
     BASE,
-    COMBINED,
     GUIDE,
     HISTORY,
     REPORT,
@@ -117,17 +118,12 @@ def local(name, install):
 
 
 def binding_pin(manifest, name, value):
-    selected = {
-        mode: item
-        for mode, item in manifest["assay_bindings"].items()
-        if item["assay_id"] == name
-    }
+    assays = manifest["assays"]
     require(
-        len(selected) == 1
-        and next(iter(selected.values()))["plan_sha256"] == value["plan_sha256"],
+        name in assays and assays[name]["plan_sha256"] == value["plan_sha256"],
         "assay binding differs from completion",
     )
-    return digest(selected)
+    return digest({name: assays[name]})
 
 
 def claims_for(state, sample):
@@ -157,8 +153,13 @@ def require_epoch(state, manifest):
 
 def participants(manifest, active, state):
     require_epoch(state, manifest)
-    for mode, item in manifest["assay_bindings"].items():
-        name, plan = item["assay_id"], item["plan_sha256"]
+    known_ids = set(state["streams"]) | set(manifest["assays"])
+    validate_site_call_withdrawals(manifest["withdrawals"], manifest["assays"], known_assay_ids=known_ids)
+    validate_site_call_withdrawals(
+        claims_for(state, manifest["sample_id"]), manifest["assays"], known_assay_ids=known_ids,
+    )
+    for name, item in manifest["assays"].items():
+        plan = item["plan_sha256"]
         veto(state, name, plan)
         require(name in active, "missing participating assay")
         value = active[name]["identity"]
@@ -169,7 +170,7 @@ def participants(manifest, active, state):
         )
         if state["streams"][name]["reserved"] == value:
             require(
-                digest({mode: item}) == state["streams"][name]["binding_sha256"],
+                digest({name: item}) == state["streams"][name]["binding_sha256"],
                 "participating calls mismatch",
             )
         if value["generation"] < state["streams"][name]["minimum_generation"]:
@@ -307,7 +308,7 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
                 "unbound file",
             )
         # Freshness checks also bind the report records whose bytes the reader doesn't parse.
-        if verify or rel in {"CHANGES.md", "changes.tsv"} or rel.removeprefix(f"{COMBINED}/") in REPORT_RECORDS:
+        if verify or rel in {"CHANGES.md", CHANGES_FILE} or rel in REPORT_RECORDS:
             check(root / key, h, size)
     require(members(source) == bundled, "bundle membership")
     data = read(source / "v6" / MANIFEST, pins["v6/manifest.json"][1])
@@ -322,7 +323,6 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
         "inner inventory differs from logical objects",
     )
     validate_assets(source, pins, manifest, verify=verify)
-    validate_combined(source, pins, manifest)
     value = identity(
         {
             "sample_id": sample,
@@ -346,7 +346,7 @@ def receipt_at(folder, record, donor, chain, *, moved=False):
     receipt = decode(raw)
     fields(
         receipt,
-        "schema donor_id generation sequence binding root answers_sha256 manifest_sha256 withdrawals journal_sha256",
+        "schema donor_id generation sequence binding root database_sha256 manifest_sha256 withdrawals journal_sha256",
     )
     require(
         receipt["schema"] == INSTALL
@@ -377,7 +377,7 @@ def receipt_at(folder, record, donor, chain, *, moved=False):
     data = read(folder / MANIFEST, value["manifest_sha256"])
     manifest = decode(data)
     require(
-        receipt["answers_sha256"] == manifest["answers"]["sha256"]
+        receipt["database_sha256"] == manifest["database"]["sha256"]
         and receipt["withdrawals"] == manifest["withdrawals"]
         and receipt["binding"]
         == binding(original.parent.parent, receipt["withdrawals"], data),
@@ -493,6 +493,7 @@ def prepare(root, descriptor, name, chain):
     for path, expected in manifest["e_kernel"]["manifest"]["files"].items():
         if path != LEASE:
             copy(source / path, folder / path, expected)
+    copy(source / DB, folder / DB, manifest["database"]["sha256"])
     # Allocate before sealing, under the payload writer mutex. Gaps are safe.
     counter = root / BASE / SEQUENCE
     sequence = 1 + (integer(load(counter)) if exists(counter) else 0)
@@ -504,7 +505,7 @@ def prepare(root, descriptor, name, chain):
         "sequence": sequence,
         "binding": binding(folder.parent.parent, claims, data),
         "root": folder.as_uri(),
-        "answers_sha256": manifest["answers"]["sha256"],
+        "database_sha256": manifest["database"]["sha256"],
         "manifest_sha256": value["manifest_sha256"],
         "withdrawals": claims,
         "journal_sha256": next(reversed(chain)),
@@ -747,10 +748,6 @@ OFFLINE = ("Without a connection you may still use this copy if `genome-sync loc
            "Give the date of the last check and say that newer corrections may exist. "
            "Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed.")
 
-# Copied from COMBINED_SECTIONS in the engine's v6/contracts/combined.py. A test compares the two.
-COMBINED_CASES = ("0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay alone, "
-                  "5 another change in each, 6 covered together, 7 both the same, also if neither read it")
-
 _SV_TABLES = frozenset({"caller_sv", "caller_sv_pairs", "caller_sv_genes"})
 _EVIDENCE_GUIDE = "docs/reader/EVIDENCE.md"
 
@@ -838,59 +835,11 @@ def _guide_claims(state, manifest):
     }
 
 
-def combined(root, descriptor):
-    """The two assays of the one combined report that speaks for the active releases, or None and the reason.
-
-    The short reads have releases of their own. A newer one puts the older combined report out of view. A second assay of
-    long reads can bring a report of its own. Then none of them speaks for the folder. Without any report there is no reason."""
-    files, active = descriptor["files"], descriptor["active_results"]
-    found, why = [], None
-    for name, record in active.items():
-        key = f"{record['local_path']}/{COMBINED}/{MANIFEST}"
-        if key in files:
-            why = "The short reads that the report of both assays names are no longer active."
-            named = decode(read(root / key, files[key]["sha256"]))["sources"]["SR"]
-            found += [
-                {"sr": other, "hifi": name}
-                for other, held in active.items()
-                if names_release(
-                    named,
-                    lambda path, base=held["local_path"]: files.get(f"{base}/{path}", {}).get("sha256"),
-                )
-            ]
-    if len(found) == 1:
-        return found[0], None
-    return None, "Several reports of both assays are active, and none of them speaks for the whole folder." if found else why
-
-
-def combined_section(root, descriptor, both):
-    active, files = descriptor["active_results"], descriptor["files"]
-    place = f"{active[both['hifi']]['local_path']}/{COMBINED}"
-    manifest_hash, report_hash = (files[f"{place}/{name}"]["sha256"] for name in (MANIFEST, "donor_report.txt"))
-    values = {mode: active[name]["identity"] for mode, name in both.items()}
-    dates = {decode(read(root / active[name]["local_path"] / "v6/manifest.json", values[mode]["manifest_sha256"]))["withdrawals"]["as_of"]
-             for mode, name in both.items()}
-    return (
-        f"Assays covered: {both['hifi']} (HIFI), {both['sr']} (SR)\n"
-        f"Sample: {', '.join(sorted({value['sample_id'] for value in values.values()}))} · "
-        f"generation {values['hifi']['generation']} (HIFI), {values['sr']['generation']} (SR) · as of {', '.join(sorted(dates))}\n"
-        f"Manifest SHA-256: {manifest_hash}\n"
-        f"Report SHA-256: {report_hash}\n"
-        f"Source: {place}/donor_report.txt\n"
-        f"Reports of the single assays: {', '.join(active[name]['local_path'] + '/donor_report.txt' for name in both.values())}\n\n"
-    ).encode() + read(root / place / "donor_report.txt", report_hash)
-
-
 def current_report(root, descriptor):
     """Derive one current view only from verified active publications."""
     sections = {}
     missing = []
-    both, why = combined(root, descriptor)
-    if both:
-        sections[COMBINED] = combined_section(root, descriptor, both)
     for name, record in sorted(descriptor["active_results"].items()):
-        if both and name in both.values():
-            continue
         path = record["local_path"]
         key = f"{path}/donor_report.txt"
         if key not in descriptor["files"]:
@@ -905,7 +854,7 @@ def current_report(root, descriptor):
         if (manifest_hash, report_hash) in sections:
             continue
         scopes = ", ".join(
-            f"{binding['assay_id']} ({mode})" for mode, binding in sorted(manifest["assay_bindings"].items())
+            f"{aid} ({binding['platform']})" for aid, binding in sorted(manifest["assays"].items())
         )
         section = (
             f"Assays covered: {scopes}\n"
@@ -932,8 +881,6 @@ def current_report(root, descriptor):
                       "sample identity, agreement or a combined conclusion.")
     if missing:
         header.append("No report supplied for: " + ", ".join(missing))
-    if why:
-        header.append(f"{why} Only reports of single assays follow.")
     return ("\n".join(header) + "\n\n").encode() + b"\n\n".join(sections.values())
 
 
@@ -953,26 +900,20 @@ def guides(root, descriptor, waiting=False, state=None):
     def available(path):
         return path in files and exists(root / path)
 
-    both, _ = combined(root, descriptor)
     index = ["# Reading this genome store", ""]
     if exists(root / REPORT):
         index.append(f"To read the report yourself, open {REPORT}. It is plain text. The rest of this page "
                      "is for an agent that answers questions from this folder.\n")
-    modalities = {"SR": [], "HIFI": []}
+    platforms = {"illumina_sr": [], "pacbio_hifi": []}
     hifi_assays = {}
     if active:
-        scope = (
-            "Each query checks both assays for combined findings and conflicts, signed claims, "
-            "unsigned caller results and unsealed evidence."
-            if both else "Use an active assay ID from the list below. Each query checks that assay's signed claims, "
-            "unsigned caller results and unsealed evidence."
-        )
         index.append(f"""The `genome-sync` command that made this folder also answers questions from it.
 
 ## Start with a gene, medication or interval
 
-Give `genome-sync query . {COMBINED if both else min(active)}` one SELECT on standard input.
-{scope}
+Give `genome-sync query . {min(active)}` one SELECT on standard input.
+Use an active assay ID from the list below, or pass `--with OTHER_ASSAY` to join multiple active assays.
+Each query checks the signed claims, unsigned caller results and unsealed evidence in `v6/genome.duckdb`.
 
     SELECT * FROM gene_dossier('HFE')
     SELECT * FROM medication_dossier('clopidogrel')
@@ -981,7 +922,7 @@ Give `genome-sync query . {COMBINED if both else min(active)}` one SELECT on sta
 Medication names use a case-insensitive literal substring. Try the generic name.
 Both input positions are 1-based and inclusive.
 Read assay, layer, status, reason, refusal, coverage_state, caveat and trap_warning with the evidence JSON.
-Only live value claims from the answers layer give signed values. Catalog and unsealed rows are exploratory.
+Only live value claims from signed tables (`evidence_tier = 'signed_claim'`, listed in `manifest_signed_tables`) give signed values. Catalog and unsealed rows are exploratory.
 Where available, `key_positions` summarizes which listed positions have a signed site call in each assay.
 Missing, uncovered, refused and withdrawn never mean negative.
 Run `SELECT * FROM unavailable_sources()` for the full list of unavailable inputs and reasons.
@@ -994,7 +935,7 @@ Stop if the reader withholds it.
 - Gene screens look for small changes in coding and splice regions. They can miss exon or whole-gene deletions, duplications and changes deep in introns.
 - Only the listed genes were screened. A mention elsewhere does not mean a gene was screened.
 - Family history keeps its weight even when a screen finds nothing.
-- Look in the single-assay reports for HLA types, marker gaps and repeat sizes.
+- Check each assay's signed claims and caller tables for HLA types, marker gaps and repeat sizes.
 """)
     if exists(root / REPORT):
         index.append(f"[Current donor report]({REPORT})")
@@ -1003,47 +944,48 @@ Stop if the reader withholds it.
     if not active:
         index.append("No genome results are active in this store.")
     sv_tables = set()
-    catalog_inspection_failed = []
+    db_inspection_failed = []
     evidence_guides = {}
     for name, record in sorted(active.items()):
         base = record["local_path"]
         if guide_path := _evidence_guide(root, files, base):
             evidence_guides.setdefault(guide_path, []).append(name)
         links = [f"- Active assay `{name}`"]
-        has_catalog = available(f"{base}/donor.duckdb")
-        if has_catalog:
+        db_rel = f"{base}/v6/{DB}"
+        if available(db_rel):
             try:
-                sv_tables |= _catalog_tables(root / base / "donor.duckdb") & _SV_TABLES
+                sv_tables |= _catalog_tables(root / db_rel) & _SV_TABLES
             except (duckdb.Error, Refused, OSError):
-                catalog_inspection_failed.append(name)
+                db_inspection_failed.append(name)
         if available(f"{base}/v6/manifest.json"):
             manifest = decode(read(root / base / "v6/manifest.json", record["identity"]["manifest_sha256"]))
-            mode = manifest["primary_assay"]
-            if manifest["assay_bindings"][mode]["assay_id"] == name:
-                if has_catalog:
-                    modalities[mode].append(name)
-                if mode == "HIFI":
-                    hifi_assays[name] = (manifest, has_catalog)
+            binding = manifest["assays"].get(name)
+            if binding is not None:
+                platform = binding["platform"]
+                if platform in platforms:
+                    platforms[platform].append(name)
+                if platform == "pacbio_hifi":
+                    hifi_assays[name] = manifest
         for label, suffix in (
             ("Changes", "CHANGES.md"),
-            ("Change table", "changes.tsv"),
+            ("Change data", CHANGES_FILE),
             ("Manifest", "v6/manifest.json"),
+            ("Database", f"v6/{DB}"),
             ("Evidence index", "agent_index.json"),
             ("Claim manifest", "claim_manifest.json"),
             ("Auditor signature", "claim_manifest.sig.json"),
             ("Report items", "report_items.json"),
             ("Sources", "sources.tsv"),
-            ("Unsigned catalog", "donor.duckdb"),
         ):
             if available(f"{base}/{suffix}"):
                 links.append(f"[{label}]({base}/{suffix})")
         index.append(" · ".join(links))
-    if catalog_inspection_failed:
+    if db_inspection_failed:
         index.append(
-            f"Warning: could not inspect `donor.duckdb` for {', '.join(catalog_inspection_failed)} "
+            f"Warning: could not inspect `v6/{DB}` for {', '.join(db_inspection_failed)} "
             "(database unreadable or incompatible with this DuckDB version). "
             "Table availability and structural-variant caveats could not be verified; "
-            "run `genome-sync local verify . ASSAY` before using the catalog."
+            "run `genome-sync local verify . ASSAY` before using the database."
         )
     labs = (
         path for path in files
@@ -1077,13 +1019,13 @@ Stop if the reader withholds it.
     provider_candidates = []
     reads_candidates = []
     blocked_hifi_labs = []
-    for name, (manifest, has_catalog) in hifi_assays.items():
+    for name, manifest in hifi_assays.items():
         assessment = assess_lab(
             root,
             descriptor,
             manifest,
             _guide_claims(state, manifest),
-            has_catalog=has_catalog,
+            assay_id=name,
             verify_calls=False,
         )
         if assessment.status == "provider":
@@ -1095,18 +1037,17 @@ Stop if the reader withholds it.
             "incomplete",
             "invalid",
             "callset_mismatch",
-            "missing_catalog",
         ):
             blocked_hifi_labs.append((name, assessment.status))
     if provider_candidates:
         index.append(f"""
 ## Inspect HiFi lab records
 
-For a small region, pass hifi_windows to PairedReader or to a HiFi catalog Reader.
+For a small region, pass hifi_windows to Reader or PairedReader.
 Use zero-based, half-open GRCh38 windows. This example covers one base.
 
     from genome_sync.reader import Reader
-    with Reader(destination, {provider_candidates[0]!r}, database="donor.duckdb",
+    with Reader(destination, {provider_candidates[0]!r},
                 hifi_windows=[("chr19", 53015152, 53015153)]) as lab:
         tracks = lab.query("SELECT track, status, row_count FROM hifi_lab_sources")
         rows = lab.query("SELECT source, fields, trgt_version, trgt_am_limit FROM hifi_lab_records")
@@ -1127,7 +1068,7 @@ These warnings concern AM only. VCF MC counts motifs. pair_repeats omits AM.
 
 For provider gene reports, pass hifi_genes=True with or without hifi_windows.
 
-    with Reader(destination, {provider_candidates[0]!r}, database="donor.duckdb", hifi_genes=True) as lab:
+    with Reader(destination, {provider_candidates[0]!r}, hifi_genes=True) as lab:
         files = lab.query("SELECT track, status, row_count, metadata FROM hifi_gene_sources")
         genes = lab.query("SELECT track, gene, report_source, source, json_pointer, payload "
                           "FROM hifi_gene_records WHERE lower(gene) = lower(?)", ["CYP2D6"])
@@ -1139,7 +1080,7 @@ a treatment recommendation or agreement with the other assay.
 
 For whole provider tables, pass hifi_tables=True with or without windows.
 
-    with Reader(destination, {provider_candidates[0]!r}, database="donor.duckdb", hifi_tables=True) as lab:
+    with Reader(destination, {provider_candidates[0]!r}, hifi_tables=True) as lab:
         files = lab.query("SELECT track, status, row_count, header FROM hifi_table_sources")
         rows = lab.query("SELECT track, source, source_sha256, record_ordinal, fields "
                          "FROM hifi_table_records WHERE track='trgt_dropouts' ORDER BY record_ordinal LIMIT 5")
@@ -1191,115 +1132,45 @@ missing files and InsufficientData leave questions open. Files are unsigned.
                     f"active `{name}` release, and no CRAM/BAM read alignment is delivered there. "
                     "Provider lab queries will refuse it; run `genome-sync sync` to align the results and lab releases."
                 )
-            elif status == "missing_catalog":
-                blocked_lines.append(
-                    f"The HiFi lab folder `labs/{name}/` matches the active `{name}` callset, but the "
-                    "unsigned catalog `donor.duckdb` is missing from this release (and no CRAM/BAM read alignment "
-                    "is delivered). Provider lab queries require `donor.duckdb`."
-                )
             else:
                 blocked_lines.append(
                     f"The HiFi lab folder `labs/{name}/` is incomplete or could not be verified. "
                     "Run `genome-sync sync --only lab` before inspecting it."
                 )
         index.append("\n".join(blocked_lines) + "\n")
-    if both:
-        combined_db = f"{active[both['hifi']]['local_path']}/{COMBINED}/answers.duckdb"
-        combined_inspection_failed = False
-        sv_comparison_cols = set()
-        if available(combined_db):
-            try:
-                sv_comparison_cols = _table_columns(root / combined_db, "sv_comparison")
-            except (duckdb.Error, Refused, OSError):
-                combined_inspection_failed = True
-        sv_comparison_note = ""
-        if combined_inspection_failed:
-            sv_comparison_note = (
-                "\nWarning: could not inspect `combined/answers.duckdb` "
-                "(database unreadable or incompatible with this DuckDB version). "
-                "Verify the release before querying `sv_comparison` or other combined tables.\n"
-            )
-        elif sv_comparison_cols:
-            trap_lead = (
-                "Always read its `trap` column before using any row, especially "
-                if "trap" in sv_comparison_cols
-                else "Treat every row with caution, especially "
-            )
-            sv_comparison_note = (
-                "\n`genome-sync query . combined` can also query `sv_comparison` in `combined/answers.duckdb` "
-                "(unsigned paired structural variants; accuracy is unmeasured).\n"
-                f"{trap_lead}`> 10 Mb` inversions/duplications (usually L1/mobile-element insertions or mapping errors) "
-                "and duplicated sequence where agreement between callers is not confirmation.\n"
-            )
-        index.append(f"""
-## One answer from both assays
-
-The report was made from `{both["sr"]}` (SR) and `{both["hifi"]}` (HIFI). To inspect a combined case
-in detail, join its entry in answers to the signed claims. A claim ID is NULL where that assay signed no answer to the
-question. That also happens where the assays differ.
-
-    SELECT a.question, a.case_number, a.because,
-           a.sr_claim, s.status AS sr_status, s.reason AS sr_reason, s.is_withdrawn AS sr_withdrawn,
-           s.payload_json AS sr_answer, s.caveat AS sr_caveat,
-           a.hifi_claim, h.status AS hifi_status, h.reason AS hifi_reason, h.is_withdrawn AS hifi_withdrawn,
-           h.payload_json AS hifi_answer, h.caveat AS hifi_caveat
-    FROM answers a
-    LEFT JOIN sr_answers.main.claims s ON s.claim_id = a.sr_claim
-    LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
-    WHERE a.question LIKE '%/CYP2D6'
-
-case_number is {COMBINED_CASES}.
-The case is no signed status. In case 7 one signed
-answer or both can be refused or missing. So read both statuses, reasons and withdrawn flags. Do not settle
-the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because. Two assays
-that agree are no confirmation. They share a reference genome and a caller and can make the same mistake,
-above all in duplicated sequence.
-
-Name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
-`genome-sync local verify . ASSAY` takes one assay ID and checks the results alone. Verify both.
-{sv_comparison_note}""")
-    elif modalities["SR"] and modalities["HIFI"]:
-        names = {key: values[0] if len(values) == 1 else "choose-" + key for key, values in modalities.items()}
+    if len(active) > 1:
+        ordered_active = sorted(active)
         repeats_note = (
             "With hifi_windows and short-read caller_repeats coordinates, query pair_repeats.\n"
             "Check match_status, trgt_filter and trgt_format_status. Even at an exact locus,\n"
             "TRGT motif totals can include interrupted runs and GT order can differ from AL.\n"
-            if provider_candidates else ""
+            if provider_candidates and platforms["illumina_sr"] else ""
         )
         index.append(f"""
-## Compare short reads and HiFi
+## Compare multiple assays
 
-Choose an active SR assay ({', '.join(modalities['SR'])}) and a HiFi assay ({', '.join(modalities['HIFI'])}).
-The paired reader requires a fingerprint match between those exact releases.
-{repeats_note}A matching sample does not make a result valid on the other assay.
+Pass multiple active assay IDs ({', '.join(ordered_active)}) to `Reader(destination, {ordered_active!r})`
+or `genome-sync query . {ordered_active[0]} --with {ordered_active[1]}`.
+The multi-assay reader requires a pairwise fingerprint match between those exact releases.
+{repeats_note}A matching sample does not make a result valid on another assay.
 
-    from genome_sync.reader import PairedReader
-    with PairedReader(destination, sr={names["SR"]!r}, hifi={names["HIFI"]!r}) as pair:
-        rows = pair.query("SELECT * FROM pair_identity")
+    from genome_sync.reader import Reader
+    with Reader(destination, {ordered_active!r}) as session:
+        rows = session.query("SELECT * FROM pair_identity")
 
-Keep the same session for related queries. Each query rechecks the releases.
-Use pair_screens for coding and splice coverage, separate screen outcomes
-and refusal reasons. Check coverage_reason before reading the base counts.
-Use pair_scope_intervals to locate each gap and pair_site_calls to compare
-exact allele doses. An unknown dose stays null. Quote sr_caveat and hifi_caveat
-with every copy count, and hifi_caveat with every hifi_zygosity. Where a caveat
-is set, two agreeing assays do not confirm the count. These comparisons are
-unsigned. Keep both signed results separate: complementary base coverage never
-closes an open screen or settles a withheld finding. Use a current combined
-release (`combined/answers.duckdb`) for the one combined answer across both assays.
+Keep the same session for related queries. Each query rechecks every release.
+Use `assay_site_calls` and `site_call_conflicts` to inspect signed allele copies and conflicts across all attached assays.
+Where short-read and HiFi assays are paired via `PairedReader`, `pair_screens`, `pair_scope_intervals` and `pair_site_calls`
+compare coding and splice coverage, separate screen outcomes, and refusal reasons.
+An unknown dose stays null. Quote `caveat` with every copy count. Where a caveat
+is set, two agreeing assays do not confirm the count. Cross-assay comparisons are
+unsigned. Keep signed results separate: complementary base coverage never closes
+an open screen or settles a withheld finding.
 
-Inspect pair_sites for concordant, discordant and missing doses. A callset
-match cannot resolve a missing alignment check or override a reported swap.
-Use sr_answers.main.claims and hifi_answers.main.claims for signed claims.
-The sr and hifi catalogs and temporary hifi_* lookups provide unsigned evidence.
-Discover views in information_schema.tables. Check reference_table and status.
-A matching reference key does not establish agreement between assays.
 If pairing fails, keep the assays separate.
 """)
 
-    if not both:
-        index.append("\nInstalling assays together does not prove sample identity or merge their results.")
-    single = "\nThis example asks one assay by its ID. The table of both assays has no claims." if both else ""
+    index.append("\nInstalling assays together does not prove sample identity or merge their results.")
     sv_notes = []
     if "caller_sv" in sv_tables:
         sv_notes.append(
@@ -1319,8 +1190,10 @@ If pairing fails, keep the assays separate.
 Links show snapshots. Never cite _retained/ or an older install as current evidence.
 Read local_file in sources.tsv relative to this store's root.
 Check the latest withdrawal notices before using a snapshot. Check the current assay with genome_sync.reader.Reader(destination, assay).
-The default database, answers.duckdb, contains the signed results.
-Match each report [claim …] or [gap …] by full claim_id in answers.duckdb
+Each release delivers one unified database, `v6/{DB}`, with explicit `evidence_tier` values on every table.
+Signed tables are enumerated in `manifest_signed_tables` inside the signed install record (`evidence_tier = 'signed_claim'`);
+all other tables in `v6/{DB}` are unsigned evidence.
+Match each report [claim …] or [gap …] by full claim_id in `v6/{DB}`
 under clinical_findings or uncertain_items, respectively. Cite the assay, full ID
 and active manifest SHA-256 from `genome_sync.reader.verify(destination, assay)["manifest_sha256"]`.
 Check evidence_kind, evidence_key and scope in the reader.
@@ -1330,12 +1203,12 @@ A site_call ID uses a 0-based position (POS0).
 VCF POS is 1-based. For the same allele, VCF POS = POS0 + 1.
 scope_coverage payload.intervals and catalog start0/end0 are 0-based, half-open [start0, end0).
 
-Use `genome-sync query . ASSAY --catalog` or Reader(destination, assay, database="donor.duckdb") for an available unsigned catalog.
-If you open donor.duckdb directly in DuckDB, first run `SET disabled_optimizers='statistics_propagation,common_subplan'`.
-Neither catalog rows nor citations override a refusal.{sv_caveat}
+Use `genome-sync query . ASSAY` or `Reader(destination, assay)` for both signed claims and unsigned catalog tables in `v6/{DB}`.
+If you open `v6/{DB}` directly in DuckDB, first run `SET disabled_optimizers='statistics_propagation,common_subplan'`.
+Neither unsigned rows nor citations override a refusal.{sv_caveat}
 
 Use Reader.query with a single SELECT. Discover relations via information_schema.tables.
-In answers.duckdb, start with claims, assessed_scope and uncertain_items.
+In `v6/{DB}`, start with claims, assessed_scope and uncertain_items.
 Independent questions can share one verification pass by using named arrays.
 
     SELECT ARRAY(SELECT struct_pack(*COLUMNS(*)) FROM (
@@ -1344,7 +1217,7 @@ Independent questions can share one verification pass by using named arrays.
            ARRAY(SELECT struct_pack(*COLUMNS(*)) FROM (
                SELECT status, count(*) AS n FROM claims GROUP BY status ORDER BY status
            )) AS counts
-{single}
+
 Use struct_pack(*COLUMNS(*)) to keep all fields if a column shadows a table alias.
 Give inner columns distinct aliases. DuckDB may rename duplicates. Order and
 limit each inner query before packing. The reader refuses oversized results
@@ -1404,7 +1277,7 @@ def discard(folder, bundle_folder):
 
 
 def _valid_legacy_receipt(store, name: str, entry: Path, chain: dict) -> bool:
-    """Validate a legacy generation receipt bound to (donor, assay, install_id, journal)."""
+    """Validate a generation receipt bound to (donor, assay, install_id, journal) when owned.json is absent."""
     if not re.fullmatch(r"[0-9a-f]{32}", entry.name) or not entry.is_dir():
         return False
     receipt_path = entry / RECEIPT
@@ -1416,7 +1289,7 @@ def _valid_legacy_receipt(store, name: str, entry: Path, chain: dict) -> bool:
         receipt = decode(raw)
         fields(
             receipt,
-            "schema donor_id generation sequence binding root answers_sha256 manifest_sha256 withdrawals journal_sha256",
+            "schema donor_id generation sequence binding root database_sha256 manifest_sha256 withdrawals journal_sha256",
         )
         require(
             receipt["schema"] == INSTALL
@@ -1443,15 +1316,15 @@ def _valid_legacy_receipt(store, name: str, entry: Path, chain: dict) -> bool:
             "receipt path mismatch",
         )
         manifest_sha = hexdigest(receipt["manifest_sha256"])
-        answers_sha = hexdigest(receipt["answers_sha256"])
+        db_sha = hexdigest(receipt["database_sha256"])
         data = read(manifest_path, manifest_sha)
         manifest = decode(data)
         require(
             isinstance(manifest, dict)
             and manifest.get("donor_id") == store.donor
             and manifest.get("generation") == receipt["generation"]
-            and isinstance(manifest.get("answers"), dict)
-            and manifest["answers"].get("sha256") == answers_sha
+            and isinstance(manifest.get("database"), dict)
+            and manifest["database"].get("sha256") == db_sha
             and manifest.get("withdrawals") == receipt["withdrawals"]
             and receipt["binding"]
             == binding(original.parent.parent, receipt["withdrawals"], data),

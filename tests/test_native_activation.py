@@ -46,6 +46,16 @@ from genome_sync.activation import (
     target,
 )
 from genome_sync.journal import COUNTERS, JOURNAL
+from genome_sync.native import (
+    DELIVERY_SCHEMA,
+    DOMAIN,
+    INSTALL,
+    KERNEL_INSTALL_SCHEMA,
+    KERNEL_MANIFEST_SCHEMA,
+    REQUIRED_SIGNED_TABLES,
+    WIRE_CONTRACT,
+    canonical_table_digest,
+)
 from genome_sync.reader import Reader, verify
 from genome_sync.storage import (
     BASE,
@@ -72,36 +82,155 @@ def delivery_bytes(seed_root):
     return pickle.loads((once(seed_root, "delivery", build) / "delivery.pickle").read_bytes())
 
 
-def make_delivery(root, assay=ASSAY, *, paired=False, rule="pilot-3", caveat=None):
+def signed_tables_of(db_path: Path, tables=REQUIRED_SIGNED_TABLES) -> list[dict]:
+    """Compute canonical manifest_signed_tables entries from a DuckDB file."""
+    entries = []
+    with duckdb.connect(str(db_path), read_only=True, config={"threads": "1"}) as db:
+        for table in sorted(tables):
+            cols = [
+                name
+                for name, in db.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
+                    [table],
+                ).fetchall()
+            ]
+            rows = db.execute(f'SELECT * FROM main."{table}"').fetchall()
+            count, row_sha = canonical_table_digest(cols, rows)
+            entries.append({"table": table, "rows": count, "canonical_rows_sha256": row_sha})
+    return entries
+
+
+def ask(client, sql, *assays):
+    """Run `genome-sync query` for 1..N assays via stdin."""
+    first, *rest = assays
+    args = [client.command, "query", str(client.destination), first]
+    for extra in rest:
+        args.extend(["--with", extra])
+    return subprocess.run(
+        args,
+        check=False,
+        env=client.environment,
+        input=sql,
+        text=True,
+        capture_output=True,
+    )
+
+
+def make_delivery(
+    root,
+    assay=ASSAY,
+    *,
+    paired=False,
+    platform="illumina_sr",
+    calls=None,
+    rule="pilot-3",
+    caveat=None,
+    sample_defect="",
+    extra_sql=None,
+):
     root.mkdir(exist_ok=True)
-    bindings = {"SR": {"assay_id": assay, "plan_sha256": plan(1), "calls_sha256": sha(b"calls")}}
-    if paired:
-        bindings["SR"]["assay_id"] = ASSAY
-        bindings["HIFI"] = {
-            "assay_id": assay,
+    calls_sha = calls or sha(b"calls")
+    assays = {
+        assay: {
+            "platform": platform,
             "plan_sha256": plan(1),
-            "calls_sha256": sha(b"other"),
+            "calls_sha256": calls_sha,
+            "alignment_sha256": None,
+        }
+    }
+    if paired:
+        assays = {
+            ASSAY: {
+                "platform": "illumina_sr",
+                "plan_sha256": plan(1),
+                "calls_sha256": sha(b"calls"),
+                "alignment_sha256": None,
+            },
+            assay: {
+                "platform": "pacbio_hifi",
+                "plan_sha256": plan(1),
+                "calls_sha256": sha(b"other"),
+                "alignment_sha256": None,
+            },
         }
     manifest = {
-        "schema": "genome-engine/v6-delivery/1",
-        "contract": "m2-pillar1/1",
+        "schema": DELIVERY_SCHEMA,
+        "contract": WIRE_CONTRACT,
         "delivery_mode": "v6_native",
         "sample_id": SAMPLE,
         "donor_id": "tester",
-        "assays": list(bindings),
-        "primary_assay": "SR",
-        "assay_bindings": bindings,
+        "assays": assays,
         "withdrawals": EMPTY,
         "rule": rule,
     }
-    with duckdb.connect(str(root / DB), config={"threads": "1"}) as db:
-        db.execute("CREATE TABLE claims AS SELECT 'GENE' AS gene, 'value' AS status, 7 AS val, "
-                   "'gene/GENE' AS claim_id, ?::VARCHAR AS caveat", [caveat])
-        db.execute("CREATE TABLE snapshot_info AS SELECT 1::BIGINT AS generation, ? AS rule", [rule])
+    db_file = root / DB
+    if db_file.exists():
+        db_file.unlink()
+    with duckdb.connect(str(db_file), config={"threads": "1"}) as db:
+        db.execute(
+            "CREATE TABLE _internal_claims AS SELECT 'GENE' AS gene, 'value' AS status, 7 AS val, "
+            "'gene/GENE' AS claim_id, ?::VARCHAR AS caveat, false AS is_withdrawn, 'signed_claim' AS evidence_tier",
+            [caveat],
+        )
+        db.execute(
+            "CREATE TABLE _internal_metadata AS SELECT 1::BIGINT AS generation, ? AS rule, 'signed_claim' AS evidence_tier",
+            [rule],
+        )
+        db.execute(
+            "CREATE TABLE _internal_prs (claim_id VARCHAR, status VARCHAR, score DOUBLE, evidence_tier VARCHAR)"
+        )
+        db.execute(
+            "CREATE TABLE _internal_withdrawals (target VARCHAR, reason VARCHAR, evidence_tier VARCHAR)"
+        )
+        db.execute("CREATE VIEW claims AS SELECT * FROM _internal_claims")
+        db.execute("CREATE VIEW snapshot_info AS SELECT generation, rule, evidence_tier FROM _internal_metadata")
+        if paired:
+            db.execute(
+                "CREATE TABLE primary_sample (assay_id VARCHAR, sample_id VARCHAR, lineage VARCHAR, "
+                "source_sha256 VARCHAR, ploidy_basis VARCHAR, evidence_tier VARCHAR)"
+            )
+            for aid, binding in sorted(assays.items()):
+                db.execute(
+                    "INSERT INTO primary_sample VALUES (?, ?, 'deepvariant', ?, 'unresolved', 'donor_observation')",
+                    [aid, SAMPLE, binding["calls_sha256"]],
+                )
+        else:
+            db.execute(
+                "CREATE TABLE primary_sample AS SELECT ? AS sample_id, 'deepvariant' AS lineage, "
+                "? AS source_sha256, ? AS ploidy_basis, 'donor_observation' AS evidence_tier",
+                [
+                    "another" if sample_defect == "sample" else SAMPLE,
+                    sha(b"bad-calls") if sample_defect == "calls" else calls_sha,
+                    "sample_swap" if sample_defect == "swap" else "unresolved",
+                ],
+            )
+        depth = 21 if platform == "pacbio_hifi" else 12
+        db.execute(
+            "CREATE TABLE observations AS SELECT ?::INTEGER AS depth, 'donor_observation' AS evidence_tier",
+            [depth],
+        )
+        db.execute(
+            "CREATE TABLE left_side AS SELECT k, x, 'derived_lookup' AS evidence_tier "
+            "FROM (VALUES (1, 1), (1, 0), (1, 0)) t(k, x)"
+        )
+        db.execute(
+            "CREATE TABLE right_side AS SELECT k, tag, 'derived_lookup' AS evidence_tier "
+            "FROM (VALUES (1, 'a')) t(k, tag)"
+        )
+        db.execute(
+            "CREATE TABLE ends AS SELECT k, o, 'derived_lookup' AS evidence_tier "
+            "FROM (VALUES (1, 10), (2, 20)) t(k, o)"
+        )
+        db.execute(
+            "CREATE TABLE link AS SELECT 1 AS a, 2 AS b, 'derived_lookup' AS evidence_tier"
+        )
+        if extra_sql:
+            db.execute(extra_sql)
         db.execute("COPY claims TO ? (FORMAT PARQUET)", [str(root / "claims.parquet")])
         db.execute("COPY (SELECT 1 AS score WHERE FALSE) TO ? (FORMAT PARQUET)", [str(root / "personal_prs.parquet")])
     objects = {
-        "v6/" + DB: (root / DB).read_bytes(),
+        "v6/" + DB: db_file.read_bytes(),
         "v6/START_HERE.md": b"test",
         "v6/shards/claims.parquet": (root / "claims.parquet").read_bytes(),
         "v6/shards/personal_prs.parquet": (root / "personal_prs.parquet").read_bytes(),
@@ -111,18 +240,27 @@ def make_delivery(root, assay=ASSAY, *, paired=False, rule="pilot-3", caveat=Non
 
 def signed(objects, manifest):
     """Independent synthetic compiler. The withdrawal applies before the files are signed."""
-    objects, manifest = objects.copy(), manifest.copy()
+    objects, manifest = objects.copy(), deepcopy(manifest)
     epoch = manifest.pop("epoch", 7)
     withdrawals = manifest["withdrawals"]
-    if withdrawals["entries"]:
-        with tempfile.TemporaryDirectory() as tmp:
-            db_file = Path(tmp) / DB
-            db_file.write_bytes(objects["v6/" + DB])
+    with tempfile.TemporaryDirectory() as tmp:
+        db_file = Path(tmp) / DB
+        db_file.write_bytes(objects["v6/" + DB])
+        if withdrawals["entries"]:
             with duckdb.connect(str(db_file), config={"threads": "1"}) as db:
-                db.execute("UPDATE claims SET status='refused', val=NULL")
+                db.execute(
+                    "UPDATE _internal_claims SET status='refused', val=NULL, is_withdrawn=true "
+                    "WHERE claim_id NOT LIKE 'controls.fingerprint/%'"
+                )
+                for target_key, reason in sorted(withdrawals["entries"].items()):
+                    db.execute(
+                        "INSERT INTO _internal_withdrawals VALUES (?, ?, 'signed_claim')",
+                        [target_key, reason],
+                    )
                 db.execute("COPY claims TO ? (FORMAT PARQUET)", [str(Path(tmp) / "claims.parquet")])
             objects["v6/" + DB] = db_file.read_bytes()
             objects["v6/shards/claims.parquet"] = (Path(tmp) / "claims.parquet").read_bytes()
+        signed_tables = signed_tables_of(db_file)
     applied = {
         "as_of": withdrawals["as_of"],
         "withdrawal_epoch": epoch,
@@ -135,12 +273,14 @@ def signed(objects, manifest):
     }
     journal_hash = sha(encode(applied, wire=True))
     objects["v6/" + JOURNAL] = encode({"journal": applied, "journal_sha256": journal_hash}, wire=True) + b"\n"
-    files = {k[3:]: sha(v) for k, v in objects.items()}
+    db_bytes = objects["v6/" + DB]
+    db_sha = sha(db_bytes)
+    files = {k[3:]: sha(v) for k, v in objects.items() if k != "v6/" + DB}
     files[".reader.lock"] = sha(b"")
-    document = {"schema": "v6/manifest/1", "files": files}
+    document = {"schema": KERNEL_MANIFEST_SCHEMA, "files": files}
     origin = Path("/compiler/β")
     record = {
-        "schema": "v6/install/4",
+        "schema": KERNEL_INSTALL_SCHEMA,
         "install_root_sha256": sha(str(origin).encode()),
         "donor_id": manifest["donor_id"],
         "generation": manifest["generation"],
@@ -151,14 +291,14 @@ def signed(objects, manifest):
         "applied_ledger": journal_hash,
         "store_digest": sha(b"store"),
         "manifest_sha256": sha(encode(document, wire=True)),
-        "answers_sha256": files[DB],
+        "manifest_signed_tables": signed_tables,
         "k_ref_digest": sha(b"reference"),
         "rule_release_digest": sha(manifest.pop("rule").encode()),
     }
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    digest = sha(encode(record, wire=True))
-    message = b"genome-engine/v6/ekernel-install/4\x00" + encode(["test", digest], wire=True)
-    proof = {"key_id": "test", "sha256": digest, "signature_hex": key.sign(message).hex()}
+    digest_hex = sha(encode(record, wire=True))
+    message = DOMAIN + encode(["test", digest_hex], wire=True)
+    proof = {"key_id": "test", "sha256": digest_hex, "signature_hex": key.sign(message).hex()}
     manifest["e_kernel"] = {
         "manifest": document,
         "install": record,
@@ -166,7 +306,7 @@ def signed(objects, manifest):
         "install_public_key": key.public_key().public_bytes_raw().hex(),
         "asset_bytes": {k[3:]: len(v) for k, v in objects.items() if k != "v6/" + DB},
     }
-    manifest["answers"] = {"bytes": len(objects["v6/" + DB]), "sha256": files[DB]}
+    manifest["database"] = {"file": DB, "bytes": len(db_bytes), "sha256": db_sha}
     return objects, manifest
 
 
@@ -192,10 +332,9 @@ def package(
     extra=(),
 ):
     objects, manifest, _ = fixture
-    bindings = {**manifest["assay_bindings"]}
-    mode = next(mode for mode, item in bindings.items() if item["assay_id"] == assay)
-    bindings[mode] = dict(bindings[mode], plan_sha256=plan(publication or number))
-    objects, body = signed(objects, dict(manifest, donor_id=client.donor, generation=number, assay_bindings=bindings))
+    assays = {k: dict(v) for k, v in manifest["assays"].items()}
+    assays[assay] = dict(assays[assay], plan_sha256=plan(publication or number))
+    objects, body = signed(objects, dict(manifest, donor_id=client.donor, generation=number, assays=assays))
     body = encode(body)
     payload = {
         **objects,
@@ -574,7 +713,7 @@ def test_monotone_rollback_and_minimum(active, delivery_bytes):
     sync(client)
     objects, manifest, claim = delivery_bytes
     changed = json.loads(encode(manifest))
-    changed["assay_bindings"]["SR"]["calls_sha256"] = sha(b"changed")
+    changed["assays"][ASSAY]["calls_sha256"] = sha(b"changed")
     package(client, (objects, changed, claim), 3, publication=1)
     sync(client, fail="immutable plan binding")
     for number, day, publication, error in [
@@ -815,15 +954,15 @@ def test_guide_links_only_the_current_report_and_evidence(fake_genome_sync, deli
     report_path.write_bytes(body)
     with pytest.raises(Refused, match="current report mismatch"):
         verify(client.destination, ASSAY)
-    assets = ("agent_index.json", "claim_manifest.json", "claim_manifest.sig.json", "report_items.json", "sources.tsv", "donor.duckdb")
-    for asset in assets:
+    report_assets = ("agent_index.json", "claim_manifest.json", "claim_manifest.sig.json", "report_items.json", "sources.tsv")
+    for asset in (*report_assets, f"v6/{DB}"):
         assert f"]({base}/{asset})" in guide
         assert (client.destination / base / asset).is_file()
     assert "labs/" not in guide
     assert "site_call ID uses a 0-based position" in guide and "VCF POS is 1-based" in guide
     assert "start0/end0 are 0-based, half-open" in guide
     assert "[gap …]" in guide and "is_withdrawn = false" in guide
-    assert "genome-sync query . ASSAY --catalog" in guide
+    assert "genome-sync query . ASSAY" in guide
     assert "SET disabled_optimizers='statistics_propagation,common_subplan'" in guide
     assert not re.search(r"genome-sync local verify(?! \S+ \S+`)", guide)
     assert all(name not in guide for name in ("caller_sv", "caller_sv_pairs", "caller_sv_genes"))
@@ -832,7 +971,7 @@ def test_guide_links_only_the_current_report_and_evidence(fake_genome_sync, deli
     sync(client)
     current = path.read_text()
     assert not report_path.exists() and "To read the report yourself" not in current
-    assert base not in current and all(f"/{asset})" not in current for asset in assets)
+    assert base not in current and all(f"/{asset})" not in current for asset in report_assets)
 
 
 def test_current_report_preserves_scope_and_disappears_on_recall(fake_genome_sync, tmp_path):
@@ -840,19 +979,20 @@ def test_current_report_preserves_scope_and_disappears_on_recall(fake_genome_syn
 
     client, root = fake_genome_sync, fake_genome_sync.destination
     fixture = make_delivery(tmp_path / "pair", "paired", paired=True)
-    files = report(tmp_path)
+    files = report(tmp_path, assays=[ASSAY, "paired"])
     for assay in (ASSAY, "paired"):
         package(client, fixture, 1, assay=assay, extra=files)
     sync(client)
     path = root / "results/donor_report.txt"
     paired = path.read_text()
     assert paired.count("Evidence index ·") == 1
-    assert f"paired (HIFI), {ASSAY} (SR)" in paired
+    assert f"paired (pacbio_hifi), {ASSAY} (illumina_sr)" in paired
     assert verify(root, ASSAY)["manifest_sha256"] == verify(root, "paired")["manifest_sha256"]
 
     # Equal prose and sample IDs from independent manifests must stay distinct.
     for assay in (ASSAY, "paired"):
-        package(client, make_delivery(tmp_path / assay, assay), 2, assay=assay, extra=files)
+        sub = tmp_path / assay
+        package(client, make_delivery(sub, assay), 2, assay=assay, extra=report(sub, assays=[assay]))
     sync(client)
     independent = path.read_text()
     assert independent.count("Evidence index ·") == 2
@@ -1048,7 +1188,9 @@ def test_native_signature_and_binding(delivery_bytes):
         ("e_kernel.proof.signature_hex", "0" * 128),
         ("e_kernel.install_public_key", "0" * 64),
         ("e_kernel.install.store_digest", "0" * 64),
-        ("e_kernel.manifest.files.answers.duckdb", "0" * 64),
+        ("e_kernel.manifest.files.START_HERE.md", "0" * 64),
+        ("e_kernel.install.manifest_signed_tables", []),
+        ("database.file", "answers.duckdb"),
     ]:
         doc = json.loads(raw)
         parts = field.split(".", 3)
@@ -1058,6 +1200,11 @@ def test_native_signature_and_binding(delivery_bytes):
         dest[parts[-1]] = change
         with pytest.raises(Refused):
             inner(encode(doc), "tester", SAMPLE)
+    # Tampering a single signed table digest inside e_kernel.install breaks Ed25519 signature verification.
+    doc = json.loads(raw)
+    doc["e_kernel"]["install"]["manifest_signed_tables"][0]["canonical_rows_sha256"] = "0" * 64
+    with pytest.raises(Refused):
+        inner(encode(doc), "tester", SAMPLE)
 
 
 def test_ledger_and_lease_barriers(active, delivery_bytes):
@@ -1229,7 +1376,7 @@ def test_bootstrap_and_interrupted_first_install(fake_genome_sync, delivery_byte
         fail="Download failed",
         environment={
             **client.environment,
-            "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "v6/answers.duckdb.zst",
+            "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": f"v6/{DB}.zst",
         },
     )
     candidate = load(root / BASE / ASSAY / "candidate.json")["install_id"]
@@ -1303,7 +1450,7 @@ def test_noop_finder_receipt_and_corrupt_repair(active):
     record = prior["active_results"][ASSAY]
     folder = target(root, ASSAY, record)
     old = load(folder / "install.json")
-    assert old["schema"] == "genome-engine/v6-install/1"
+    assert old["schema"] == INSTALL
     assert old["root"] == folder.as_uri() and len(old["journal_sha256"]) == 64
     assert old["binding"] == sha(
         encode([str(folder.parent.parent), old["withdrawals"]]) + (folder / MANIFEST).read_bytes()
@@ -1658,7 +1805,7 @@ def test_first_download_with_new_long_reads(fake_genome_sync, tmp_path, saved):
     for assay in (ASSAY, "longread"):
         assert f"](labs/{assay}/)" in guide
         assert verify(root, assay)["generation"] == 1
-        assert f"results/{assay}/v6/answers.duckdb.zst" in downloads
+        assert f"results/{assay}/v6/{DB}.zst" in downloads
 
 
 def test_zstd_stream_bounds_and_unsupported_skippable_frame():
@@ -1677,7 +1824,7 @@ def test_zstd_stream_bounds_and_unsupported_skippable_frame():
         list(decode_frame(BytesIO(b"\x50\x2a\x4d\x18\x00\x00\x00\x00"), 0))
 
 
-def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
+def test_install_v5_rejects_raw_paths_and_older_records(delivery_bytes):
     from genome_sync.native import inner
 
     objects, manifest, _ = delivery_bytes
@@ -1686,12 +1833,12 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
     assert b"/compiler/" not in raw
     parsed, _ = inner(raw, "tester", SAMPLE)
     install = parsed["e_kernel"]["install"]
-    assert install["schema"] == "v6/install/4"
+    assert install["schema"] == KERNEL_INSTALL_SCHEMA
     assert "install_root" not in install and "root" not in install
 
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 
-    def resign(mutated_install, domain=b"genome-engine/v6/ekernel-install/4\x00"):
+    def resign(mutated_install, domain=DOMAIN):
         copy = deepcopy(body)
         copy["e_kernel"]["install"] = mutated_install
         digest = sha(encode(mutated_install, wire=True))
@@ -1699,18 +1846,17 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
         copy["e_kernel"]["proof"] = {"key_id": "test", "sha256": digest, "signature_hex": sig}
         return encode(copy)
 
-    # Old v3 shape (with raw install_root/root) and old signature domain are both refused.
-    v3_install = {k: v for k, v in install.items() if k != "install_root_sha256"} | {
-        "schema": "v6/install/3",
-        "install_root": "/Users/mac/build",
-        "root": "file:///Users/mac/build",
+    # Old v4 shape (with answers_sha256) and old signature domain are both refused.
+    v4_install = {k: v for k, v in install.items() if k != "manifest_signed_tables"} | {
+        "schema": "v6/install/4",
+        "answers_sha256": body["database"]["sha256"],
     }
     with pytest.raises(Refused):
-        inner(resign(v3_install, b"genome-engine/v6/ekernel-install/3\x00"), "tester", SAMPLE)
+        inner(resign(v4_install, b"genome-engine/v6/ekernel-install/4\x00"), "tester", SAMPLE)
     with pytest.raises(Refused):
-        inner(resign(v3_install), "tester", SAMPLE)
+        inner(resign(v4_install), "tester", SAMPLE)
     with pytest.raises(Refused):
-        inner(resign(install, b"genome-engine/v6/ekernel-install/3\x00"), "tester", SAMPLE)
+        inner(resign(install, b"genome-engine/v6/ekernel-install/4\x00"), "tester", SAMPLE)
     with pytest.raises(Refused):
         inner(resign(install | {"install_root_sha256": "/Users/mac/build"}), "tester", SAMPLE)
 
@@ -1725,26 +1871,16 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
     ],
     ids=["none", "sv-only", "sv-and-genes", "all-three"],
 )
-def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync, delivery_bytes, tmp_path, tables):
-    from test_reader_evidence import bind_report, report
+def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync, tmp_path, tables):
+    from test_reader_evidence import report
 
     client = fake_genome_sync
+    extra_sql = "; ".join(
+        f"CREATE TABLE {name} (x INTEGER, evidence_tier VARCHAR)" for name in tables
+    ) or None
+    fixture = make_delivery(tmp_path / "kernel", extra_sql=extra_sql)
     files = report(tmp_path)
-    if tables:
-        db_path = tmp_path / "donor.duckdb"
-        with duckdb.connect(str(db_path)) as db:
-            for name in tables:
-                db.execute(f"CREATE TABLE {name} (x INTEGER)")
-        new_db = db_path.read_bytes()
-        by_name = {entry["path"]: data for entry, data in files}
-        by_name["donor.duckdb"] = new_db
-        index = json.loads(by_name["agent_index.json"])
-        index["files"]["donor.duckdb"] = sha(new_db)
-        new_index = encode(index)
-        by_name["agent_index.json"] = new_index
-        bind_report(by_name)
-        files = [_plain(k, v) for k, v in by_name.items()]
-    package(client, delivery_bytes, 1, extra=files)
+    package(client, fixture, 1, extra=files)
     result = _run(client, "--dest", str(client.destination), "--yes", client.donor)
     assert result.returncode == 0, result.stderr + result.stdout
 
@@ -1758,8 +1894,8 @@ def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync,
     assert "in the `docs/reader/EVIDENCE.md` entry in `sources.tsv` for its contents" in start
     assert "in `docs/reader/EVIDENCE.md` for" not in start
     assert "No `labs/` folder is delivered here for:" not in start
-    assert "donor.duckdb)" in start
-    assert "--catalog" in start and "disabled_optimizers" in start
+    assert f"v6/{DB})" in start
+    assert "disabled_optimizers" in start and "--catalog" not in start
     for name in ("caller_sv", "caller_sv_pairs", "caller_sv_genes"):
         assert (name in start) == (name in tables), (name, tables)
     if "caller_sv_pairs" in tables or "caller_sv_genes" in tables:
@@ -1804,7 +1940,7 @@ def test_start_page_links_evidence_without_lab_files(fake_genome_sync, delivery_
     assert "## What this folder leaves open for every person" in guide
     assert "small changes in coding and splice regions" in guide
     assert "Only the listed genes" in guide and "Family history keeps its weight" in guide
-    assert "single-assay reports for HLA types, marker gaps and repeat sizes" in guide
+    assert "HLA types, marker gaps and repeat sizes" in guide
 
 
 def test_start_page_links_verified_evidence_guide_and_notes_missing_labs(fake_genome_sync, tmp_path):
@@ -1829,7 +1965,7 @@ def test_start_page_links_verified_evidence_guide_and_notes_missing_labs(fake_ge
     assert "No `labs/` folder is delivered here for:" not in start
 
     # Second active assay shares the same EVIDENCE.md bytes and has no labs/ folder.
-    lr_files = report(lr_rep)
+    lr_files = report(lr_rep, assays=(ASSAY, "longread"))
     lr_comp, lr_guide = _sources_with_evidence(lr_files, b"# Evidence v1\n")
     assert lr_guide == sr_guide
     package(

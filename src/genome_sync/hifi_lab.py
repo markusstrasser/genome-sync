@@ -96,19 +96,31 @@ def _safe_lab_rel(rel: str) -> bool:
         return False
 
 
+def _hifi_binding(manifest, assay_id=None):
+    hifi_assays = {
+        aid: binding
+        for aid, binding in manifest["assays"].items()
+        if binding["platform"] == "pacbio_hifi"
+    }
+    if assay_id is not None:
+        require(assay_id in hifi_assays, "not a HiFi assay")
+        return assay_id, hifi_assays[assay_id]
+    require(len(hifi_assays) == 1, "HiFi assay ID required")
+    return next(iter(hifi_assays.items()))
+
+
 def assess_lab(
     root,
     descriptor,
     manifest,
     claims,
     *,
-    has_catalog: bool = True,
+    assay_id: str | None = None,
     verify_calls: bool = False,
     require_present: bool = False,
 ) -> LabAssessment:
     """Shared HiFi lab eligibility check for both the reader and START_HERE.md."""
-    binding = manifest["assay_bindings"]["HIFI"]
-    name = binding["assay_id"]
+    name, binding = _hifi_binding(manifest, assay_id)
     prefix = f"labs/{name}/"
     files = descriptor.get("files", {})
     has_files = any(k.startswith(prefix) for k in files)
@@ -171,8 +183,7 @@ def assess_lab(
                 return LabAssessment("invalid", reason=str(exc))
         elif not exists(calls[0][0]):
             return LabAssessment("invalid", reason="HiFi lab inventory unavailable")
-        if has_catalog:
-            return LabAssessment("provider", pins=pins, checked=[plan_file, marker_file, calls[0]])
+        return LabAssessment("provider", pins=pins, checked=[plan_file, marker_file, calls[0]])
 
     reads_rel = None
     has_ref = False
@@ -184,20 +195,17 @@ def assess_lab(
         elif reads_rel is None and rel.endswith((".cram", ".bam")):
             reads_rel = rel
     if reads_rel is not None:
-        reason = "HiFi lab records require donor.duckdb" if calls_match else "HiFi lab callset mismatch"
-        return LabAssessment("reads", reason=reason, reads_rel=reads_rel, has_ref=has_ref)
-    if calls_match:
-        return LabAssessment("missing_catalog", reason="HiFi lab records require donor.duckdb")
+        return LabAssessment("reads", reason="HiFi lab callset mismatch", reads_rel=reads_rel, has_ref=has_ref)
     return LabAssessment("callset_mismatch", reason="HiFi lab callset mismatch")
 
 
-def _inventory(root, descriptor, pin):
+def _inventory(root, descriptor, pin, assay_id=None):
     result = assess_lab(
         root,
         descriptor,
         pin.manifest,
         pin.claims,
-        has_catalog=True,
+        assay_id=assay_id or getattr(pin, "assay_id", None),
         verify_calls=True,
         require_present=True,
     )
@@ -231,12 +239,12 @@ def _find(pins, suffix, sample, calls, kind):
     return names[0]
 
 
-def install(db, root, descriptor, pin, windows, max_rows, max_bytes, *, genes=False, tables=False):
+def install(db, root, descriptor, pin, windows, max_rows, max_bytes, *, genes=False, tables=False, assay_id=None):
     """Capture immutable inputs. Recheck original paths on both sides of every SELECT."""
     try:
         if windows is not None:
             windows = _windows(windows, max_rows)
-        pins, checked = _inventory(root, descriptor, pin)
+        pins, checked = _inventory(root, descriptor, pin, assay_id=assay_id)
         if genes:
             max_rows, max_bytes = _genes(db, root, pin, pins, checked, max_rows, max_bytes)
         if tables:

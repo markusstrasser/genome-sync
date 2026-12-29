@@ -12,10 +12,9 @@ def catalogs():
         db.execute("""
             ATTACH ':memory:' AS sr;
             ATTACH ':memory:' AS hifi;
-            ATTACH ':memory:' AS hifi_answers;
             SET enable_external_access=false;
             SET lock_configuration=true;
-            CREATE TABLE hifi_answers.claims AS FROM (VALUES
+            CREATE TABLE hifi.claims AS FROM (VALUES
                 ('site_call/chr1:9:A:C', 'site_call', 'Copy count not settled.')
             ) t(claim_id, rule_class, caveat);
             CREATE TABLE hifi.base_dispositions AS FROM (VALUES

@@ -5,8 +5,9 @@ from pathlib import Path
 
 from . import updates
 from .activation import heads
+from .changes import CHANGES_FILE, decode_changes, matches_interval
 from .journal import INTERACTIVE, Journal
-from .storage import REPORT, encode, exists, load, put, read
+from .storage import DB, REPORT, Refused, encode, exists, load, put, read
 
 
 def present(store):
@@ -24,28 +25,44 @@ def present(store):
         files = descriptor["files"]
         active = descriptor["active_results"]
         current = {
-            name: [record["identity"]["generation"], files[record["local_path"] + "/v6/answers.duckdb"]["sha256"]]
+            name: [record["identity"]["generation"], files[f"{record['local_path']}/v6/{DB}"]["sha256"]]
             for name, record in active.items()
         }
         print(f"  Report: {store.root / REPORT}")
         print(f"  Guide:  {store.root / 'START_HERE.md'}")
-        if prior and prior["journal"] != latest:
+        if prior and prior.get("journal") != latest:
             print("  Results or correction notices changed since your last visit.")
-            for name in sorted(set(prior["answers"]) | set(current)):
-                old, new = prior["answers"].get(name), current.get(name)
+            prior_dbs = prior.get("databases") if isinstance(prior.get("databases"), dict) else {}
+            for name in sorted(set(prior_dbs) | set(current)):
+                old, new = prior_dbs.get(name), current.get(name)
                 if old == new:
                     continue
                 if old and new and new[0] == old[0] + 1:
-                    key = active[name]["local_path"] + "/CHANGES.md"
-                    if key in files:
-                        text = read(store.root / key, files[key]["sha256"]).decode()
-                        if (f"- Earlier answers.duckdb SHA-256 `{old[1]}`" in text.splitlines()
-                                and f"- New answers.duckdb SHA-256 `{new[1]}`" in text.splitlines()):
-                            print(f"  Changes ({name}): {store.root / key}")
+                    json_key = f"{active[name]['local_path']}/{CHANGES_FILE}"
+                    if json_key in files:
+                        try:
+                            doc = decode_changes(read(store.root / json_key, files[json_key]["sha256"]))
+                        except Refused:
+                            doc = None
+                        if (
+                            doc is not None
+                            and doc["donor_id"] == store.donor
+                            and matches_interval(
+                                doc,
+                                previous_generation=old[0],
+                                previous_db_sha256=old[1],
+                                current_generation=new[0],
+                                current_db_sha256=new[1],
+                                require_contiguous=True,
+                            )
+                        ):
+                            md_key = f"{active[name]['local_path']}/CHANGES.md"
+                            shown = md_key if md_key in files else json_key
+                            print(f"  Changes ({name}): {store.root / shown}")
                             continue
                 print(f"  {name}: no complete comparison for this interval. Recheck the current report.")
         sys.stdout.flush()
-        put(cursor, encode({"journal": latest, "answers": current}))
+        put(cursor, encode({"journal": latest, "databases": current}))
 
 
 if __name__ == "__main__":

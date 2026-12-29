@@ -417,6 +417,8 @@ finally:
 
 
 def test_interactive_summary_survives_background_queries(fake_genome_sync, delivery_bytes, tmp_path, capsys):
+    from test_reader_evidence import changes_json
+
     from genome_sync.journal import QUERIES, Journal
     from genome_sync.summary import present
 
@@ -427,11 +429,20 @@ def test_interactive_summary_survives_background_queries(fake_genome_sync, deliv
         folder = tmp_path / str(number)
         folder.mkdir()
         digest = native.sha(delivery_bytes[0]["v6/" + native.DB])
-        changes = (f"- Earlier answers.duckdb SHA-256 `{digest}`\n"
-                   f"- New answers.duckdb SHA-256 `{digest}`\n")
         extra = report(folder)
         if number > 1:
-            extra += [native._plain("CHANGES.md", changes.encode()), native._plain("changes.tsv", b"")]
+            payload = changes_json(
+                donor_id=client.donor,
+                prev_gen=number - 1,
+                curr_gen=number,
+                prev_plan=native.plan(number - 1),
+                curr_plan=native.plan(number),
+                prev_db=digest,
+                curr_db=digest,
+                prev_at=f"2026-01-{number - 1:02d}T00:00:00Z",
+                curr_at=f"2026-01-{number:02d}T00:00:00Z",
+            )
+            extra += [native._plain("CHANGES.md", b"Updates\n"), native._plain("changes.json", payload)]
         native.package(client, delivery_bytes, number, extra=extra)
         native.sync(client)
 

@@ -6,27 +6,28 @@ an ExpansionHunter component count or a phase relationship across assays.
 """
 
 
-def install(db):
-    """Offer the projection when the paired reader has both repeat sources."""
-    columns = {name for name, in db.execute("""
-        SELECT column_name FROM information_schema.columns
-        WHERE table_catalog='sr' AND table_schema='main' AND table_name='caller_repeats'
-    """).fetchall()}
+def install(db, sr_alias="sr"):
+    """Offer the projection when the multi-assay reader has both repeat sources."""
+    columns = {name for name, in db.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_catalog=? AND table_schema='main' AND table_name='caller_repeats'",
+        [sr_alias],
+    ).fetchall()}
     if not {"contig", "start0", "end0", "motifs"} <= columns:
         return
     # Use the tightest enclosing window once. Two overlapping window requests
     # must not look like duplicate records within the provider's VCF.
-    db.execute("""
+    db.execute(f"""
         CREATE TEMP VIEW pair_repeats AS
         WITH windows AS (
             SELECT s.*, w.start0 AS window_start0, w.end0 AS window_end0,
                    w.status AS trgt_status, w.source AS trgt_source, w.source_sha256 AS trgt_source_sha256,
                    w.index_sha256 AS trgt_index_sha256, w.lab_plan_sha256 AS trgt_lab_plan_sha256,
                    w.manifest_sha256 AS trgt_manifest_sha256
-            FROM sr.main.caller_repeats s
+            FROM {sr_alias}.main.caller_repeats s
             LEFT JOIN hifi_lab_sources w ON w.track='repeats' AND s.contig=w.contig
                 AND w.start0<=s.start0 AND w.end0>=s.end0
-            WHERE (SELECT verdict FROM pair_identity)='same_donor'
+            WHERE (SELECT coalesce(bool_and(verdict='same_donor'), false) FROM pair_identity)
             QUALIFY row_number() OVER (PARTITION BY s.evidence_key ORDER BY w.end0-w.start0, w.start0)=1
         ), candidates AS (
             SELECT w.evidence_key, count(*) AS n, CASE WHEN count(*)=1 THEN first(r.fields) END AS f
@@ -51,7 +52,7 @@ def install(db):
                         WHEN trgt_status!='recorded' THEN trgt_status
                         WHEN trgt_records=0 THEN 'no_matching_id'
                         WHEN trgt_records>1 OR len(ids)>1 OR len(ends)>1 OR len(units)>1 THEN 'ambiguous'
-                        WHEN trgt_end IS NULL OR trgt_end IN ('', '.') OR trgt_pos IN ('', '.')
+                        WHEN trgt_end IS NULL OR trgt_end IN ('', '.') OR trgt_pos IS NULL OR trgt_pos IN ('', '.')
                              OR trgt_motifs IS NULL OR list_has_any(trgt_motifs, ['', '.']) THEN 'missing_definition'
                         WHEN chrom IS DISTINCT FROM contig OR trgt_pos IS DISTINCT FROM start0::VARCHAR
                              OR trgt_end IS DISTINCT FROM end0::VARCHAR THEN 'span_mismatch'

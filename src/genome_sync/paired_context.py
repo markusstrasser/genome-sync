@@ -1,4 +1,4 @@
-"""Unsigned GRCh38 lookups inside an already verified paired reader."""
+"""Unsigned GRCh38 lookups inside an already verified multi-assay reader."""
 
 # Keep the projections independent. Joining transcripts to models, assertions
 # and datasets would multiply rows and could assign a score to the wrong gene.
@@ -35,20 +35,37 @@ _LOCUS = """concat_ws(':', split_part(h.allele_key, ':', 1), split_part(h.allele
                               split_part(h.allele_key, ':', 3), split_part(h.allele_key, ':', 4))"""
 
 
-def install_views(db):
-    """Use only standalone carried HiFi observations after withdrawal filtering."""
-    tables = set(db.execute("""
-        SELECT table_catalog, table_name FROM information_schema.tables
-        WHERE table_catalog IN ('sr', 'hifi') AND table_schema='main'
-    """).fetchall())
-    if ("hifi", "observed_alleles") not in tables:
+def _literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def install_views(db, aliases=None, platforms=None):
+    """Use only standalone carried HiFi observations after withdrawal filtering (single genome.duckdb per assay)."""
+    alias_map = aliases or {"sr": "sr", "hifi": "hifi"}
+    plat_map = platforms or {}
+    hifi_alias = "hifi" if "hifi" in alias_map else next(
+        (alias for alias, plat in plat_map.items() if plat == "pacbio_hifi"),
+        None,
+    )
+    if hifi_alias is None:
         return
+    hifi_id = alias_map[hifi_alias]
+    attached = list(alias_map)
+    placeholders = ", ".join("?" for _ in attached)
+    tables = set(db.execute(
+        f"SELECT table_catalog, table_name FROM information_schema.tables "
+        f"WHERE table_catalog IN ({placeholders}) AND table_schema='main'",
+        attached,
+    ).fetchall())
+    if (hifi_alias, "observed_alleles") not in tables:
+        return
+    search_order = [hifi_alias, *(a for a in attached if a != hifi_alias)]
     for view, (pack, fields) in _LOOKUPS.items():
         # Choose a whole pack. A hole in one release never borrows from another.
         sources = (pack,)
         if pack in {"k_clinvar", "k_gnomad"}:
             sources += ("public_" + pack.removeprefix("k_"),)
-        reference = next((f"{arm}.main.{source}" for arm in ("hifi", "sr")
+        reference = next((f"{arm}.main.{source}" for arm in search_order
                           for source in sources if (arm, source) in tables), None)
         if reference is None:
             continue
@@ -68,8 +85,9 @@ def install_views(db):
                         ELSE c.caveat END AS hifi_caveat,
                    '{reference}' AS reference_table, r.allele_key IS NOT NULL AS has_reference_row,
                    {fields}
-            FROM hifi.main.observed_alleles h
+            FROM {hifi_alias}.main.observed_alleles h
             LEFT JOIN {rows} r ON h.allele_key = r.allele_key
-            LEFT JOIN hifi_answers.main.claims c ON c.rule_class = 'site_call' AND c.claim_id IN (
-                'site_call/' || {_LOCUS}, 'site_call/HIFI/' || {_LOCUS})
+            LEFT JOIN {hifi_alias}.main.claims c ON c.rule_class = 'site_call' AND c.claim_id IN (
+                'site_call/' || {_LOCUS}, 'site_call/HIFI/' || {_LOCUS},
+                {_literal(f"site_call/{hifi_id}/")} || {_LOCUS})
         """)

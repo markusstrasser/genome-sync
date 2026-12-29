@@ -17,6 +17,18 @@ def _literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+_SIGNED_VIEWS = frozenset({
+    "_joined",
+    "claims",
+    "clinical_findings",
+    "personal_prs",
+    "assessed_scope",
+    "uncertain_items",
+    "blind_loci",
+    "withdrawn_claims",
+})
+
+
 def load_unsealed(db, schema, files, manifest):
     """Read only private, inventory-pinned Parquets before external access is locked."""
     if not files:
@@ -93,8 +105,8 @@ class _Source:
             parts.append("r.name")
         if self.table == "lpa_kiv2_splice_modifiers" and "result_json" in self.columns:
             parts.append("json_extract_string(try_cast(r.result_json AS JSON), '$.gene')")
-        if self.layer in ("answers", "combined"):
-            for key in ("claim_id", "question", "sr_claim", "hifi_claim"):
+        if self.layer == "answers":
+            for key in ("claim_id", "question"):
                 if key in self.columns:
                     parts.append(f"url_decode(split_part({self.col(key)}, '/', 2))")
                     parts.append(f"url_decode(split_part({self.col(key)}, '/', 3))")
@@ -110,7 +122,7 @@ class _Source:
         return f"regexp_split_to_array(upper(concat_ws('|', {', '.join(parts)})), '[,|:/_+; ]+')"
 
     def drug(self):
-        if self.layer in ("answers", "combined"):
+        if self.layer == "answers":
             field = self.col("claim_id", "question")
             parts = [f"IF(starts_with({field}, 'pgx_polypharmacy/'), url_decode(split_part({field}, '/', 2)), NULL)"]
         else:
@@ -150,7 +162,7 @@ class _Source:
                     "try_cast(split_part(segment, '-', -1) AS BIGINT)")
         if "allele_key" in self.columns:
             return _allele("r.allele_key", 1)
-        if self.layer in ("answers", "combined"):
+        if self.layer == "answers":
             field = self.col("claim_id", "question")
             return _allele(f"IF(starts_with({field}, 'site_call/'), split_part({field}, '/', -1), NULL)", 0)
         return None
@@ -176,21 +188,6 @@ class _Source:
         if "zygosity" in self.columns:
             notes.append("""IF(r.zygosity='homozygous_alt',
                 'Loss of the other copy can mimic homozygosity.', NULL)""")
-        if "case_number" in self.columns:
-            empty = []
-            for side in ("sr", "hifi"):
-                # Both sides can have reasons even for a successful call (e.g. sr/called).
-                key = self.col(side + "_claim", "question")
-                gaps = [f"{key} IN (SELECT id FROM unanswered WHERE arm='{side}')",
-                        f"{self.col(side + '_status')} IN ('refused','uncovered','withdrawn')"]
-                if self.columns.get("because") == "VARCHAR[]":
-                    gaps.append(f"""({self.col(side + '_claim')} IS NULL AND list_has_any(r.because,
-                        ['{side}/unread','{side}/refused','{side}/uncovered','{side}/site_uncovered',
-                         '{side}/no_assessed_territory','{side}/no_such_question']))""")
-                empty.append(f"({' OR '.join(gaps)})")
-            notes.append(f"""CASE WHEN r.case_number=3 THEN 'Assays differ. Do not choose a winner.'
-                WHEN {' AND '.join(empty)} THEN 'Neither assay answered this question. It is a gap and not a negative.'
-                ELSE 'Read both claim statuses. Agreement is not independent confirmation.' END""")
         if not notes:
             return "NULL::VARCHAR"
         return f"nullif(concat_ws(' ', {', '.join(notes)}), '')"
@@ -243,12 +240,12 @@ class _Source:
         caveat = self.col("caveat")
         # A gap row can itself contain raw variants. Include nested genotypes
         # and unsealed caller data in the same withdrawal check as raw calls.
-        call = (self.table in ("callable_spans", "answers", "site_facts", "lab_range_modifiers")
+        call = (self.table in ("callable_spans", "site_facts", "lab_range_modifiers")
                 or bool({"genotype", "gt", "gt_indices", "zygosity", "original_gt", "alt_dose"} & self.columns.keys())
                 or any("original_gt" in kind for kind in self.columns.values()))
         return f"""
-            SELECT '{self.arm}' AS assay, '{self.layer}' AS layer,
-                   '{self.schema if self.catalog == 'memory' else self.catalog}' AS source_db,
+            SELECT {_literal(self.arm)} AS assay, '{self.layer}' AS layer,
+                   {_literal(self.schema if self.catalog == 'memory' else self.catalog)} AS source_db,
                    {_literal(self.table)} AS source_table, {claim}::VARCHAR AS claim_id,
                    {status}::VARCHAR AS status, {reason}::VARCHAR AS reason,
                    {self.col("refusal")}::VARCHAR AS refusal,
@@ -282,22 +279,38 @@ def _overlap(coords, coverage):
 
 
 def _inventory(db, sources):
-    groups = {("combined", "main"): ("combined", "combined")}
-    for arm, (answers, donor, unsealed) in sources.items():
-        groups[answers, "main"] = arm, "answers"
-        groups[donor, "main"] = arm, "catalog"
-        groups["memory", unsealed] = arm, "unsealed"
+    """Classify tables in each unified genome.duckdb strictly by manifest_signed_tables + signed views."""
+    db_groups = {}
+    unsealed_groups = {}
+    for arm, (catalog_alias, unsealed, signed_tables) in sources.items():
+        db_groups[catalog_alias, "main"] = (arm, frozenset(signed_tables))
+        unsealed_groups["memory", unsealed] = arm
+    table_types = {
+        (cat, sch, name): kind
+        for cat, sch, name, kind in db.execute("""
+            SELECT table_catalog, table_schema, table_name, table_type
+            FROM information_schema.tables
+        """).fetchall()
+    }
     tables = {}
     for catalog, schema, name, column, kind in db.execute("""
         SELECT table_catalog, table_schema, table_name, column_name, data_type
         FROM information_schema.columns ORDER BY 1, 2, 3, ordinal_position
     """).fetchall():
-        if (catalog, schema) not in groups:
-            continue
-        arm, layer = groups[catalog, schema]
-        # Internal records supply identity keys only. Return the public
-        # projections with their current refusals, withdrawals and caveats.
-        if layer == "answers" and name.startswith("_") and name != "_internal_claims":
+        if (catalog, schema) in db_groups:
+            arm, signed_tables = db_groups[catalog, schema]
+            is_view = table_types.get((catalog, schema, name)) == "VIEW"
+            if name in signed_tables or (is_view and name in _SIGNED_VIEWS):
+                layer = "answers"
+                # Internal records supply identity keys only. Return the public
+                # projections with their current refusals, withdrawals and caveats.
+                if name.startswith("_") and name != "_internal_claims":
+                    continue
+            else:
+                layer = "catalog"
+        elif (catalog, schema) in unsealed_groups:
+            arm, layer = unsealed_groups[catalog, schema], "unsealed"
+        else:
             continue
         tables.setdefault((catalog, schema, name), _Source(arm, catalog, schema, name, {}, layer)).columns[column] = kind
     return list(tables.values())
@@ -313,7 +326,7 @@ def _by_gene(source):
         match = f"list_has_any({terms}, (SELECT list(symbol) FROM targets))"
         # A gene shared by many drug panels shouldn't expand to every panel
         # and all its other dependencies. Look those up by medication.
-        if source.table in ("answers", "claims"):
+        if source.table == "claims":
             key = source.col("claim_id", "question")
             return f"(starts_with({key}, 'pgx_polypharmacy/') IS NOT TRUE AND {match})"
         return match
@@ -325,12 +338,12 @@ def _positions(tables):
                      NULL::VARCHAR AS rsid, NULL::VARCHAR AS label WHERE false"""]
     for t in tables:
         if t.layer == "answers" and t.table == "claims" and "claim_id" in t.columns:
-            # Some answers-only releases link sites directly from the marker or drug claim.
+            # Some releases link sites directly from the marker or drug claim.
             if "gene" in t.columns:
-                rows.append(f"""SELECT '{t.arm}', upper(r.gene), {_site_allele('r.claim_id')}, {t.col('rsid')}, NULL
+                rows.append(f"""SELECT {_literal(t.arm)}, upper(r.gene), {_site_allele('r.claim_id')}, {t.col('rsid')}, NULL
                     FROM {t.relation} r WHERE starts_with(r.claim_id,'site_call/')""")
             if "inputs" in t.columns or "refused_by" in t.columns:
-                rows.append(f"""SELECT '{t.arm}', upper(split_part(url_decode(split_part(r.claim_id,'/',2)),':',1)),
+                rows.append(f"""SELECT {_literal(t.arm)}, upper(split_part(url_decode(split_part(r.claim_id,'/',2)),':',1)),
                         {_site_allele('site')}, NULL, NULL
                     FROM {t.relation} r, unnest({t.deps()}) deps(site)
                     WHERE split_part(r.claim_id,'/',1) IN ('pgx_diplotype','controls.curated','controls.marker')
@@ -347,7 +360,7 @@ def _positions(tables):
         name = t.col("star_allele", "label")
         if t.columns.get("defining_alleles") == "VARCHAR[]":
             name = "array_to_string(r.defining_alleles, '/')"
-        rows.append(f"""SELECT '{t.arm}', upper(split_part(trim(entry), ':', 1)), {key}, {t.col('rsid')}, {name}
+        rows.append(f"""SELECT {_literal(t.arm)}, upper(split_part(trim(entry), ':', 1)), {key}, {t.col('rsid')}, {name}
             FROM {t.relation} r, unnest(string_split(concat_ws(',', {', '.join(genes)}), ',')) names(entry)
             WHERE {key} IS NOT NULL""")
     return f"""positions AS MATERIALIZED (
@@ -360,8 +373,7 @@ def _positions(tables):
 
 def _position_summary():
     # Only a live signed site call can establish that a listed allele was read.
-    # Aggregate after withdrawal masking and keep the two assays separate. Long lists
-    # of unlabeled reads would bury the signed answer. Keep every unread key visible.
+    # Aggregate after withdrawal masking and keep assays separate.
     return f"""
         SELECT assay, 'summary' AS layer, 'reader' AS source_db, 'key_positions' AS source_table,
                'key_positions/' || symbol AS claim_id,
@@ -404,7 +416,7 @@ def _links(tables):
             # A refused acmg/carrier or acmg/cascade ID contains only an
             # allele digest and condition. Match its exact signed transcript.
             if {"claim_id", "record_json"} <= cols:
-                claims.append(f"""SELECT '{t.arm}', claim_id FROM {rel}
+                claims.append(f"""SELECT {_literal(t.arm)}, claim_id FROM {rel}
                     WHERE starts_with(claim_id, 'acmg/') AND concat(
                         record_json->>'$.identity.transcript.accession', '.',
                         record_json->>'$.identity.transcript.version') IN (FROM transcripts)""")
@@ -418,11 +430,11 @@ def _links(tables):
         if t.table == "k_cds_models" and "transcript_id" in cols and match:
             transcripts.append(f"SELECT r.transcript_id FROM {rel} r WHERE {match}")
         if t.table == "marker_judgments" and "entry_id" in cols and match:
-            claims.append(f"SELECT '{t.arm}', 'controls.marker/' || r.entry_id FROM {rel} r WHERE {match}")
+            claims.append(f"SELECT {_literal(t.arm)}, 'controls.marker/' || r.entry_id FROM {rel} r WHERE {match}")
         if t.table == "criterion_index" and {"claim_id", "allele_key"} <= cols:
-            claims.append(f"SELECT '{t.arm}', claim_id FROM {rel} WHERE allele_key IN (FROM alleles)")
+            claims.append(f"SELECT {_literal(t.arm)}, claim_id FROM {rel} WHERE allele_key IN (FROM alleles)")
         if t.table == "claims" and ("inputs" in cols or "refused_by" in cols):
-            claims.append(f"""SELECT '{t.arm}', unnest({t.deps()}) FROM {rel} r
+            claims.append(f"""SELECT {_literal(t.arm)}, unnest({t.deps()}) FROM {rel} r
                               WHERE {match}""")
         if t.table == "caller_sv_genes" and "sv_evidence_key" in cols and match:
             sv.append(f"SELECT r.sv_evidence_key FROM {rel} r WHERE {match}")
@@ -444,14 +456,8 @@ def _dossier_filter(t):
     if gene:
         parts.append(gene)
     if "claim_id" in t.columns:
-        parts.append(f"r.claim_id IN (SELECT id FROM linked WHERE arm='{t.arm}')")
-    if t.layer == "combined":
-        for arm in ("sr", "hifi"):
-            if arm + "_claim" in t.columns:
-                parts.append(f"r.{arm}_claim IN (SELECT id FROM linked WHERE arm='{arm}')")
-        if "question" in t.columns:
-            parts.append("r.question IN (SELECT id FROM linked)")
-    if t.layer in ("answers", "combined"):
+        parts.append(f"r.claim_id IN (SELECT id FROM linked WHERE arm={_literal(t.arm)})")
+    if t.layer == "answers":
         field = t.col("claim_id", "question")
         parts.append(f"(starts_with({field}, 'site_call/') AND {_site_allele(field)} IN (FROM alleles))")
     if not gene and "allele_key" in t.columns:
@@ -471,8 +477,6 @@ def _dossier_filter(t):
 
 
 def _authoritative(t):
-    if t.layer == "combined":
-        return t.table in ("answers", "sv_comparison")
     if t.layer == "answers":
         return t.table in ("claims", "withdrawn_claims")
     return t.layer == "unsealed" or t.table.startswith("caller_") or t.table in _GENE_CATALOG
@@ -488,26 +492,26 @@ def _medication(tables):
             if match := _by_gene(t):
                 selects.append(t.select(match))
             continue
-        if t.table not in ("answers", "claims", "withdrawn_claims", *_DRUG_TABLES):
+        if t.table not in ("claims", "withdrawn_claims", *_DRUG_TABLES):
             continue
         if direct := t.drug():
             if terms := t.genes():
                 genes.append(f"SELECT unnest({terms}) FROM {t.relation} r WHERE {direct}")
             predicate = direct
-            if t.layer in ("answers", "combined"):
+            if t.layer == "answers":
                 key = t.col("claim_id", "question")
                 predicate += f""" OR (split_part({key}, '/', 1) IN {_PGX}
                                     AND upper(url_decode(split_part({key}, '/', 2))) IN (FROM targets))"""
-                if t.layer == "answers" and t.table == "claims":
+                if t.table == "claims":
                     predicate += f""" OR (starts_with({key}, 'site_call/') AND {_site_allele(key)}
-                        IN (SELECT allele_key FROM positions WHERE assay='{t.arm}'))"""
+                        IN (SELECT allele_key FROM positions WHERE assay={_literal(t.arm)}))"""
             selects.append(t.select(predicate))
     return f"targets AS MATERIALIZED (SELECT DISTINCT symbol FROM ({_union(genes)}) WHERE symbol <> '')", selects
 
 
 def _withdrawals(tables):
-    spans = ["""SELECT NULL::VARCHAR AS arm, NULL::VARCHAR AS withdrawn_id, NULL::VARCHAR AS withdrawn_chrom,
-                       NULL::BIGINT AS lo, NULL::BIGINT AS hi WHERE false"""]
+    spans = ["""SELECT arm, NULL::VARCHAR AS withdrawn_id, contig AS withdrawn_chrom,
+                       lo, hi FROM temp.main._ledger_withdrawals"""]
     for t in tables:
         if t.layer == "answers" and t.table == "claims" and "is_withdrawn" in t.columns:
             predicate = "r.is_withdrawn"
@@ -516,22 +520,18 @@ def _withdrawals(tables):
         else:
             continue
         chrom, start, end = t.coords()
-        spans.append(f"SELECT '{t.arm}', {t.col('claim_id')}, {chrom}, {start}, {end} FROM {t.relation} r WHERE {predicate}")
+        spans.append(f"SELECT {_literal(t.arm)}, {t.col('claim_id')}, {chrom}, {start}, {end} FROM {t.relation} r WHERE {predicate}")
     return _union(spans)
 
 
 def _result(tables, selects, *, coverage=False):
-    # Raw record_alleles can retain a withdrawn genotype even after the signed
-    # claim was refused. Keep its provenance and location, never quote that value.
-    # A spanning SV is a distinct claim. For reference blocks and callable
-    # spans only the queried portion matters. Keep nested raw calls masked.
     in_query = ""
     if coverage:
         in_query = "AND (source_table NOT IN ('callable_spans','gvcf_blocks') OR (w.lo<_hi AND w.hi>_lo))"
     unanswered = ["SELECT NULL::VARCHAR AS arm, NULL::VARCHAR AS id WHERE false"]
     for t in tables:
         if t.layer == "answers" and t.table == "claims" and {"claim_id", "status"} <= t.columns.keys():
-            unanswered.append(f"""SELECT '{t.arm}', r.claim_id FROM {t.relation} r
+            unanswered.append(f"""SELECT {_literal(t.arm)}, r.claim_id FROM {t.relation} r
                 WHERE r.status IN ('uncovered','refused','withdrawn','not_applicable') OR {t.col('is_withdrawn')}""")
     return f"""
         unanswered AS ({_union(unanswered)}),
@@ -553,7 +553,7 @@ def _result(tables, selects, *, coverage=False):
             FROM (
                 SELECT *, is_withdrawn IS TRUE OR reason IN ('withdrawn','uncorrected_revision','class_revoked')
                        OR status='withdrawn' OR EXISTS (
-                           FROM withdrawals w WHERE (w.arm=assay OR assay='combined') AND (
+                           FROM withdrawals w WHERE w.arm=assay AND (
                                w.withdrawn_id=withdrawal_id OR
                                (contains_call AND source_table NOT IN {_SV} AND w.withdrawn_chrom=contig
                                 AND w.lo<end0 AND w.hi>start0 {in_query}))) AS held
@@ -570,8 +570,6 @@ def _coverage(tables, arms):
         if t.layer == "answers" and t.table == "claims" and "payload_json" in t.columns:
             selects.append(t.select("""starts_with(r.claim_id, 'scope_coverage/') AND span[1]=_chrom
                 AND span[2]::BIGINT<_hi AND span[3]::BIGINT>_lo""", scope=True))
-    # Complement the union of explicit state intervals per assay. Depth,
-    # annotations and repeat observations alone cannot close a coverage gap.
     return f"""
         WITH {_result(tables, selects, coverage=True)},
         projections AS (
@@ -607,29 +605,30 @@ def _coverage(tables, arms):
         FROM gaps WHERE start0<end0"""
 
 
-def install(db, sources, contexts=None, *, catalog_error=None):
-    """Bind the available schema once. All queries use the locked connection."""
+def install(db, sources, contexts=None, *, withdrawn_sites=None):
+    """Bind the available unified genome.duckdb schema once. All queries use the locked connection."""
     tables = _inventory(db, sources)
     db.execute("CREATE TEMP TABLE _unavailable(assay VARCHAR, evidence JSON)")
     for arm, context in (contexts or {}).items():
         if isinstance(context, dict) and context.get("unavailable"):
             db.execute("INSERT INTO temp.main._unavailable VALUES (?, ?)",
                        [arm, encode(context["unavailable"]).decode()])
-    # A failed optional catalog still needs an inline warning on every query.
-    availability = ""
-    if catalog_error:
-        availability = f"""
-            UNION ALL BY NAME
-            SELECT 'single' AS assay, 'reader' AS layer, 'donor' AS source_db,
-                   'unavailable' AS status, {_literal(catalog_error)} AS reason"""
-    db.execute(f"""
+    db.execute("CREATE TEMP TABLE _ledger_withdrawals(arm VARCHAR, contig VARCHAR, lo BIGINT, hi BIGINT)")
+    for arm, keys in (withdrawn_sites or {}).items():
+        for site_key in sorted(keys):
+            contig, pos_str, ref, _ = site_key.split(":")
+            pos0 = int(pos_str)
+            db.execute(
+                "INSERT INTO temp.main._ledger_withdrawals VALUES (?, ?, ?, ?)",
+                [arm, contig, pos0, pos0 + len(ref)],
+            )
+    db.execute("""
         CREATE TEMP MACRO unavailable_sources() AS TABLE
         SELECT assay, 'inventory' AS layer, 'agent_index' AS source_db,
                'context.unavailable' AS source_table, evidence,
                'unavailable' AS status, NULL::VARCHAR AS reason FROM temp.main._unavailable
-        {availability}
     """)
-    arms = _union([f"SELECT '{arm}' AS assay" for arm in sources])
+    arms = _union([f"SELECT {_literal(arm)} AS assay" for arm in sources])
     public = [t for t in tables if _authoritative(t)]
     selects = [t.select(pred) for t in public if (pred := _dossier_filter(t)) or t.table in _SV]
 
@@ -638,18 +637,14 @@ def install(db, sources, contexts=None, *, catalog_error=None):
         UNION ALL BY NAME
         SELECT assay, 'reader' AS layer, 'missing' AS status, {_literal(message)} AS reason
         FROM ({arms}) ANTI JOIN (FROM evidence_rows WHERE status IS DISTINCT FROM 'unplaced') USING (assay)
-        ANTI JOIN positions USING (assay)
-        {availability}"""
+        ANTI JOIN positions USING (assay)"""
 
-    # A combined row gives only a case number. Keep the signed screens behind it
-    # ahead of site and structural comparisons. The whole row breaks any tie.
     key = "coalesce(claim_id, evidence->>'question')"
     order = f"""CASE
                     WHEN regexp_matches({key},
                         '^(acmg/(criteria|[A-Z]+[0-9]+)/|controls[.](fingerprint|sample_qc)(/|$))')
                          OR evidence->>'criterion' IS NOT NULL THEN 13
-                    WHEN source_table='sv_comparison' OR (layer='combined' AND starts_with({key},'site_call/')) THEN 6
-                    WHEN layer='combined' THEN 0
+                    WHEN source_table='sv_comparison' THEN 6
                     WHEN layer='limit' OR evidence->>'row_kind' IN ('limit','method_limit') THEN 1
                     WHEN source_table='key_positions' THEN 2
                     WHEN starts_with(claim_id,'acmg/sf.') OR starts_with(claim_id,'pgx_polypharmacy/') THEN 3
@@ -661,8 +656,6 @@ def install(db, sources, contexts=None, *, catalog_error=None):
                     WHEN source_table='callable_spans' THEN 11 ELSE 10 END,
                regexp_matches({key}, '^(acmg/sf[.]|pgx_polypharmacy/)') IS NOT TRUE,
                trap_warning IS NULL, assay, source_table, {key}, COLUMNS(*)"""
-    # Summarize only after masking. Disjoint spans don't imply a continuous
-    # covered interval, so the summary has no start or end coordinates.
     db.execute(f"""
         CREATE TEMP MACRO _dossier(_gene) AS TABLE
         WITH {_links(tables)}, {_result(public, selects)}, counts AS (
@@ -695,14 +688,12 @@ def install(db, sources, contexts=None, *, catalog_error=None):
             {missing("No drug name matches. Try the generic name.")}
         ) ORDER BY {order}
     """)
-    # DuckDB resolves parameters even inside stored views. Bare chrom and
-    # gene_name collide with columns in site_facts and gtex_eqtl.
     db.execute("""
         CREATE TEMP MACRO gene_dossier(q_gene_name) AS TABLE
             FROM _dossier(nullif(upper(trim(q_gene_name)), ''));
     """)
     intervals = [t for t in tables if t.table != "_internal_claims"]
-    db.execute(f"CREATE TEMP MACRO _coverage(_chrom, _lo, _hi) AS TABLE {_coverage(intervals, arms)} {availability}")
+    db.execute(f"CREATE TEMP MACRO _coverage(_chrom, _lo, _hi) AS TABLE {_coverage(intervals, arms)}")
     db.execute("""
         CREATE TEMP MACRO coverage_at(q_chrom, q_start, q_end) AS TABLE
             FROM _coverage(trim(q_chrom), IF(trim(q_chrom)<>'' AND q_start>=1 AND q_end>=q_start

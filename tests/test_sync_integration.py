@@ -1494,6 +1494,11 @@ def test_shared_sources_follow_the_union_of_active_results(fake_genome_sync, tmp
     client = dataclasses.replace(client, environment={**client.environment, "FAKE_B2_DOWNLOAD_LOG": str(log)})
     files = report(tmp_path)
     companion = sources(files)
+    rep2_dir = tmp_path / "rep2"
+    rep2_dir.mkdir()
+    files_second = report(rep2_dir, assays=("second",))
+    companion_second = sources(files_second)
+    companions = {ASSAY: companion, "second": companion_second}
     shared = {k: v for k, v in companion.items() if k.startswith("sources/")}
     assert len(shared) == 2
 
@@ -1501,9 +1506,10 @@ def test_shared_sources_follow_the_union_of_active_results(fake_genome_sync, tmp
         return _plain(path, value) if path.endswith(".pdf") else _encoded(path, value)
 
     extras = files + [stored(k, v) for k, v in companion.items()]
+    extras_second = files_second + [stored(k, v) for k, v in companion_second.items()]
     first, second = make_delivery(tmp_path / "first"), make_delivery(tmp_path / "second", "second")
     package(client, first, 1, extra=extras)
-    package(client, second, 1, assay="second", extra=extras)
+    package(client, second, 1, assay="second", extra=extras_second)
     sync(client)
     inventory = _manifest(client)
     for path, value in shared.items():
@@ -1514,7 +1520,7 @@ def test_shared_sources_follow_the_union_of_active_results(fake_genome_sync, tmp
     for name, record in inventory["active_results"].items():
         assert record["local_path"] == f"results/{name}/{record['install_id']}"
         release = root / record["local_path"]
-        assert (release / "sources.tsv").read_bytes() == companion["sources.tsv"]
+        assert (release / "sources.tsv").read_bytes() == companions[name]["sources.tsv"]
         assert not (release / "sources").exists() and not (release / "_currency.json").exists()
 
     log.write_text("")

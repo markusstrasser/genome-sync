@@ -28,7 +28,7 @@ from test_native_activation import (
 from test_sync_integration import _manifest, _run
 
 from genome_sync import activation, cli, controls, hifi_lab, transaction
-from genome_sync.activation import collect, guides, open_store
+from genome_sync.activation import collect
 from genome_sync.reader import verify
 from genome_sync.storage import (
     BASE,
@@ -496,8 +496,8 @@ def test_first_run_validation_refusal_leaves_atomic_temp_untouched(fake_genome_s
     assert temp_high.read_bytes() == b"temp-high"
 
 
-def test_hifi_guide_explains_callset_mismatch_and_missing_catalog(tmp_path):
-    """Astra F2 / Opus F6: START_HERE.md handles callset_mismatch and distinguishes missing donor.duckdb."""
+def test_hifi_guide_explains_callset_mismatch(tmp_path):
+    """Astra F2 / Opus F6: START_HERE.md handles callset_mismatch on unified genome.duckdb."""
     work = tmp_path / "hifi"
     work.mkdir()
     client = _pairing.make_fake_genome_sync(work)
@@ -505,11 +505,11 @@ def test_hifi_guide_explains_callset_mismatch_and_missing_catalog(tmp_path):
     sync(client)
     root = client.destination
 
-    # Case 1: Complete HiFi lab with mismatched gVCF and NO CRAM/BAM reads -> callset_mismatch.
+    # Complete HiFi lab with mismatched gVCF and NO CRAM/BAM reads -> callset_mismatch.
     _sync_lab(client, {PREFIX + "s.g.vcf.gz": b"mismatched-gvcf"})
     descriptor = _manifest(client)
     lr_manifest = decode((root / descriptor["active_results"][LR]["local_path"] / "v6/manifest.json").read_bytes())
-    assessment = hifi_lab.assess_lab(root, descriptor, lr_manifest, EMPTY, has_catalog=True)
+    assessment = hifi_lab.assess_lab(root, descriptor, lr_manifest, EMPTY, assay_id=LR)
     assert assessment.status == "callset_mismatch"
 
     guide_text = (root / GUIDE).read_text()
@@ -519,51 +519,6 @@ def test_hifi_guide_explains_callset_mismatch_and_missing_catalog(tmp_path):
     assert "## HiFi lab files unavailable" in guide_text
     assert "does not match" in guide_text
     assert "incomplete or could not be verified" not in guide_text
-
-    # Case 2: Matching gVCF, NO reads, NO donor.duckdb catalog -> missing_catalog (distinct from mismatch).
-    matching_calls = sha(b"matching-calls")
-    lr_manifest_matching = {
-        **lr_manifest,
-        "assay_bindings": {
-            **lr_manifest["assay_bindings"],
-            "HIFI": {**lr_manifest["assay_bindings"]["HIFI"], "calls_sha256": matching_calls},
-        },
-    }
-    _sync_lab(client, {PREFIX + "s.g.vcf.gz": b"matching-calls"})
-    descriptor2 = _manifest(client)
-    assessment2 = hifi_lab.assess_lab(root, descriptor2, lr_manifest_matching, EMPTY, has_catalog=False)
-    assert assessment2.status == "missing_catalog"
-
-    # Regenerate START_HERE.md without donor.duckdb in descriptor files and with matching calls_sha256.
-    base = descriptor2["active_results"][LR]["local_path"]
-    no_cat_files = {k: v for k, v in descriptor2["files"].items() if k != f"{base}/donor.duckdb"}
-    manifest_bytes = encode(lr_manifest_matching)
-    manifest_path = root / base / "v6/manifest.json"
-    manifest_path.chmod(0o600)
-    manifest_path.write_bytes(manifest_bytes)
-    descriptor_no_cat = {
-        **descriptor2,
-        "files": {
-            **no_cat_files,
-            f"{base}/v6/manifest.json": {"sha256": sha(manifest_bytes), "size": len(manifest_bytes)},
-        },
-        "active_results": {
-            **descriptor2["active_results"],
-            LR: {
-                **descriptor2["active_results"][LR],
-                "identity": {
-                    **descriptor2["active_results"][LR]["identity"],
-                    "manifest_sha256": sha(manifest_bytes),
-                },
-            },
-        },
-    }
-    chain = open_store(root).replay()
-    guides(root, descriptor_no_cat, state=chain[next(reversed(chain))])
-    guide_no_cat = (root / GUIDE).read_text()
-    assert "## HiFi lab files unavailable" in guide_no_cat
-    assert "donor.duckdb" in guide_no_cat
-    assert "does not match" not in guide_no_cat
 
 
 def test_first_sync_upgrade_accepts_unmarked_legacy_mktemp_dir_and_rejects_foreign(

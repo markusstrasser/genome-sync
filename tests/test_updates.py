@@ -31,6 +31,7 @@ from genome_sync.storage import (
     SnapshotStaleWithdrawn,
     encode,
     load,
+    sha,
 )
 
 active = _native.active
@@ -271,30 +272,47 @@ def test_reader_preserves_remote_withdrawal_after_deletion(configured):
 
 
 def test_query_checks_report_and_delivers_unsigned_changes(active, delivery_bytes, tmp_path):
-    from test_reader_evidence import report
+    from test_reader_evidence import changes_json, report
     from test_sync_integration import _plain
 
     root = active.destination
-    table = (b'change\tquestion\trule\tgene\tbefore\tafter\tdropped\treason\tblocked_by\n'
-             b'confirmation\tCFTR/chr1:1:C:CAA\tunsigned\tCFTR\t"{""ClinVar"":""Pathogenic""}"\t'
-             b'"{""ClinVar"":""Benign""}"\t[]\t\t[]\n'
-             b'coverage\tregion\tscope_coverage\t\t' + b'0' * 140000 + b'\t1\t[]\t\t[]\n')
+    db_sha = sha(delivery_bytes[0]["v6/genome.duckdb"])
+    payload = changes_json(
+        donor_id=active.donor,
+        prev_gen=1,
+        curr_gen=2,
+        prev_plan=plan(1),
+        curr_plan=plan(2),
+        prev_db=db_sha,
+        curr_db=db_sha,
+        prev_at="2026-01-01T00:00:00Z",
+        curr_at="2026-01-02T00:00:00Z",
+        confirmations=[
+            {
+                "question": "CFTR/chr1:1:C:CAA",
+                "gene": "CFTR",
+                "before": {"ClinVar": "Pathogenic"},
+                "after": {"ClinVar": "Benign"},
+                "reason": None,
+            }
+        ],
+    )
     with Reader(root, ASSAY) as reader:
         reader.query("SELECT 1")
         package(active, delivery_bytes, 2, extra=report(tmp_path) + [
-            _plain("CHANGES.md", b"Updates"), _plain("changes.tsv", table)])
+            _plain("CHANGES.md", b"Updates"), _plain("changes.json", payload)])
         sync(active)
         record = load(root / SELECTOR)["active_results"][ASSAY]
         bundle = root / record["local_path"]
         freshness = reader.query("SELECT 1").freshness
-        assert freshness["answers_sha256"][ASSAY] == load(bundle / "v6/manifest.json")["answers"]["sha256"]
+        assert freshness["database_sha256"][ASSAY] == load(bundle / "v6/manifest.json")["database"]["sha256"]
         [change] = freshness["changes"]
         [update] = change["unsigned_confirmations"]
         assert update["gene"] == "CFTR" and update["after"]["ClinVar"] == "Benign"
-        for name in ("CHANGES.md", "changes.tsv"):
+        for name in ("CHANGES.md", "changes.json"):
             assert f"{record['local_path']}/{name}" in (root / "START_HERE.md").read_text()
             assert f"{record['local_path']}/{name}" in json.dumps(change)
-        for path in (root / "results/donor_report.txt", bundle / "CHANGES.md", bundle / "changes.tsv"):
+        for path in (root / "results/donor_report.txt", bundle / "CHANGES.md", bundle / "changes.json"):
             raw = path.read_bytes()
             if path.name == "donor_report.txt":
                 path.unlink()
@@ -309,18 +327,36 @@ def test_query_checks_report_and_delivers_unsigned_changes(active, delivery_byte
 
 
 def test_only_the_step_from_the_last_answer_gets_a_change_list(active, delivery_bytes, tmp_path):
-    from test_reader_evidence import report
+    from test_reader_evidence import changes_json, report
     from test_sync_integration import _plain
 
-    table = (b'change\tquestion\trule\tgene\tbefore\tafter\tdropped\treason\tblocked_by\n'
-             b'confirmation\tCFTR/chr1:1:C:CAA\tunsigned\tCFTR\t"{""ClinVar"":""Pathogenic""}"\t'
-             b'"{""ClinVar"":""Benign""}"\t[]\t\t[]\n')
+    db_sha = sha(delivery_bytes[0]["v6/genome.duckdb"])
 
     def publish(number):
         folder = tmp_path / str(number)
         folder.mkdir()
+        payload = changes_json(
+            donor_id=active.donor,
+            prev_gen=number - 1,
+            curr_gen=number,
+            prev_plan=plan(number - 1),
+            curr_plan=plan(number),
+            prev_db=db_sha,
+            curr_db=db_sha,
+            prev_at=f"2026-01-{number - 1:02d}T00:00:00Z",
+            curr_at=f"2026-01-{number:02d}T00:00:00Z",
+            confirmations=[
+                {
+                    "question": "CFTR/chr1:1:C:CAA",
+                    "gene": "CFTR",
+                    "before": {"ClinVar": "Pathogenic"},
+                    "after": {"ClinVar": "Benign"},
+                    "reason": None,
+                }
+            ],
+        )
         package(active, delivery_bytes, number, extra=report(folder) + [
-            _plain("CHANGES.md", b"Updates"), _plain("changes.tsv", table)])
+            _plain("CHANGES.md", b"Updates"), _plain("changes.json", payload)])
         sync(active)
 
     with Reader(active.destination, ASSAY) as reader:
@@ -684,7 +720,10 @@ def test_release_without_the_caveat_column_is_refused(active, tmp_path):
     objects, manifest, target = make_delivery(tmp_path / "next")
     path = tmp_path / "next" / DB
     with duckdb.connect(str(path)) as db:
-        db.execute("ALTER TABLE claims DROP caveat")
+        db.execute(
+            "DROP VIEW claims; ALTER TABLE _internal_claims DROP caveat; "
+            "CREATE VIEW claims AS SELECT * FROM _internal_claims"
+        )
     objects["v6/" + DB] = path.read_bytes()
     package(active, (objects, manifest, target), 2)
     sync(active)

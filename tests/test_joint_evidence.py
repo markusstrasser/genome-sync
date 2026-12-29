@@ -11,7 +11,7 @@ from genome_sync.joint_evidence import install_joint_views
 
 def claim(db, arm, key, kind, payload, *, reason=None, inputs=(), blockers=(), withdrawn=False, caveat=None):
     db.execute(f"""
-        INSERT INTO {arm}_answers.main.claims VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO {arm}.main.claims VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, [key, kind, 'refused' if reason else 'value', reason, withdrawn, inputs, blockers,
           'source', arm + '/' + key, json.dumps(payload), caveat])
 
@@ -28,8 +28,8 @@ def pair():
     with duckdb.connect(config={"threads": 1}) as db:
         for arm in ("sr", "hifi"):
             db.execute(f"""
-                ATTACH ':memory:' AS {arm}_answers;
-                CREATE TABLE {arm}_answers.main.claims (
+                ATTACH ':memory:' AS {arm};
+                CREATE TABLE {arm}.main.claims (
                     claim_id VARCHAR PRIMARY KEY, rule_class VARCHAR, rule_version BIGINT,
                     status VARCHAR, reason VARCHAR, is_withdrawn BOOLEAN,
                     inputs VARCHAR[], refused_by VARCHAR[], evidence_kind VARCHAR, evidence_key VARCHAR,

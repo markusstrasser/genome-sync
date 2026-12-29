@@ -3,12 +3,11 @@
 import csv
 import io
 
-from .native import authentic
 from .storage import (
-    COMBINED,
+    DB,
     Refused,
     decode,
-    fields,
+    encode,
     hexdigest,
     read,
     require,
@@ -18,7 +17,6 @@ from .storage import (
 REPORT_RECORDS = {"report_items.json", "claim_manifest.json", "claim_manifest.sig.json"}
 _REPORT = {"agent_index.json", "donor_report.txt"} | REPORT_RECORDS
 _SOURCES = {
-    "donor.duckdb",
     "qualification_research.json",
     "stage6.json",
     "survey_ranker_profile.json",
@@ -31,55 +29,6 @@ _COLUMNS = [
     "local_file", "sha256", "check", "warning", "input_sha256",
 ]
 
-_COMBINED_DOMAIN = b"genome-engine/v6/combined/2\x00"
-_COMBINED_FILES = {"answers.duckdb", "donor_report.txt", "report_items.json"}
-# The combined report names each of its two releases by these three files.
-_RELEASE = {"manifest_sha256": "v6/manifest.json", "catalog_sha256": "donor.duckdb", "report_sha256": "donor_report.txt"}
-
-
-def names_release(named, digest):
-    """Whether a combined report was made from this release. DIGEST gives the SHA-256 of one of its files."""
-    return all(named[field] == digest(path) for field, path in _RELEASE.items())
-
-
-def validate_combined(source, pins, manifest):
-    """The long reads can carry one signed report from two assays. It must name the release that it lies in."""
-    names = {name for name in pins if name.partition("/")[0].casefold() == COMBINED}
-    if not names:
-        return
-    files = _COMBINED_FILES | {"manifest.json", "manifest.sig.json"}
-    require(names == {f"{COMBINED}/{name}" for name in files}, "incomplete combined report")
-    raw, proof = (read(source / COMBINED / name, pins[f"{COMBINED}/{name}"][1]) for name in ("manifest.json", "manifest.sig.json"))
-    document, proof = decode(raw), decode(proof)
-    fields(document, "schema sources files basis")
-    fields(document["sources"], "SR HIFI")
-    fields(proof, "key_id signature_hex")
-    require(
-        document["schema"] == "genome-engine/v6-combined/2"
-        and document["files"] == {name: pins[f"{COMBINED}/{name}"][1] for name in _COMBINED_FILES},
-        "combined report file mismatch",
-    )
-    require(
-        manifest["primary_assay"] == "HIFI"
-        and names_release(document["sources"]["HIFI"], lambda path: pins[path][1] if path in pins else None),
-        "combined report of another release",
-    )
-    authentic(manifest["e_kernel"]["install_public_key"], proof["signature_hex"], _COMBINED_DOMAIN + raw,
-              "invalid signature of the combined report")
-    require(_has_question(source / COMBINED / "answers.duckdb"), "combined report without a question")
-
-
-def _has_question(path):
-    import duckdb
-
-    from .reader import _connect_readonly  # The reader imports this file.
-
-    try:
-        with _connect_readonly(path) as db:
-            return db.execute("SELECT question FROM answers LIMIT 1").fetchone() is not None
-    except duckdb.Error:
-        return False
-
 
 def _reading_list(source, pins, companions):
     """Every local copy is separately pinned. Links and citations grant no reporting authority."""
@@ -89,6 +38,7 @@ def _reading_list(source, pins, companions):
     copies = companions - _COMPANION
     listed = set()
     report_found = False
+    db_key = f"v6/{DB}"
     try:
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", newline="") as stream:
             rows = csv.reader(stream, delimiter="\t", strict=True)
@@ -99,8 +49,9 @@ def _reading_list(source, pins, companions):
                 if kind == "report":
                     require(not report_found and link == "donor_report.txt" and key == pin == report_digest, "sources report mismatch")
                     report_found = True
-                elif link.startswith("donor.duckdb#"):
-                    require("donor.duckdb" in pins and link.removeprefix("donor.duckdb#"), "missing source catalog")
+                elif link.startswith((f"{db_key}#", f"{DB}#")):
+                    fragment = link.partition("#")[2]
+                    require(db_key in pins and bool(fragment), "missing source catalog")
                 elif link == "v6/manifest.json#/e_kernel/install":
                     require("v6/manifest.json" in pins, "missing source manifest")
                 elif not link.startswith(("https://", "http://")):
@@ -108,15 +59,18 @@ def _reading_list(source, pins, companions):
                 if local == "absent":
                     require(not digest, "absent source has file digest")
                 else:
+                    source_path(local, digest)
                     require(local in copies and pins[local][1] == digest, "source copy mismatch")
                     listed.add(local)
-    except (csv.Error, UnicodeError) as error:
-        raise Refused("invalid sources table") from error
+    except (UnicodeError, csv.Error) as exc:
+        raise Refused("invalid sources table") from exc
     require(report_found, "sources missing report")
     require(copies == listed, "unlisted source copy")
+    read(source / "missing.txt", pins["missing.txt"][1])
 
 
 def validate_assets(source, pins, manifest, *, verify=True):
+    """When any report or unsigned evidence file is present, bind all of them."""
     names = pins.keys()
     supplied = (names & (_REPORT | _SOURCES)) | {k for k in names if k.startswith("unsealed/")}
     companions = {
@@ -137,11 +91,12 @@ def validate_assets(source, pins, manifest, *, verify=True):
     digest = pins["agent_index.json"][1]
     index = decode(read(source / "agent_index.json", digest))
     install = manifest["e_kernel"]["install"]
+    expected_assays = sorted(manifest["assays"])
     require(
         isinstance(index, dict)
-        and index.get("schema") == "genome-engine/agent-index/3"
+        and index.get("schema") == "genome-engine/agent-index/4"
         and index.get("can_escalate_current_run") is False
-        and index.get("assay") == manifest["primary_assay"]
+        and index.get("assays") == expected_assays
         and all(
             index.get(k) == install[field]
             for k, field in (
@@ -169,21 +124,22 @@ def validate_assets(source, pins, manifest, *, verify=True):
     for name, pin in expected.items():
         require(pins[name][1] == hexdigest(pin), "report file mismatch")
     read(source / "donor_report.txt", pins["donor_report.txt"][1])  # Pinned bytes only. The prose is never searched.
-    _report_items(read(source / "report_items.json", pins["report_items.json"][1]), manifest["primary_assay"], digest)
+    _report_items(read(source / "report_items.json", pins["report_items.json"][1]), expected_assays, digest)
 
 
-def _report_items(raw, assay, index_digest):
-    """The typed items the report was rendered from name its assay and the evidence index it was written beside."""
+def _report_items(raw, expected_assays, index_digest):
+    """The typed items the report was rendered from name its assays and the evidence index it was written beside."""
     items = decode(raw)
+    require(raw == encode(items, wire=True), "noncanonical report items")
     paragraphs = items.get("paragraphs") if isinstance(items, dict) else None
     require(
         isinstance(paragraphs, list)
-        and items.get("schema_version") == "report-items/v1"
+        and items.get("schema_version") == "report-items/v2"
         and all(isinstance(p, dict) and isinstance(p.get("section"), str) and isinstance(p.get("items"), list)
                 for p in paragraphs),
         "invalid report items",
     )
-    require(items.get("report") == assay, "report items of another assay")
+    require(items.get("assays") == expected_assays, "report items of another assay")
     require(not any(item.get("kind") == "legacy" for item in _nested(paragraphs)), "legacy report items")
     sections = [p for p in paragraphs if p["section"] == "evidence_index"]
     indexes = [item for p in sections for item in p["items"] if isinstance(item, dict) and item.get("kind") == "index"]
@@ -198,11 +154,12 @@ def _report_items(raw, assay, index_digest):
 
 
 def _nested(value):
-    """Every JSON object inside VALUE, at any depth."""
-    if isinstance(value, dict):
-        yield value
-        value = value.values()
-    elif not isinstance(value, list):
-        return
-    for child in value:
-        yield from _nested(child)
+    """Every JSON object inside VALUE, at any depth (iterative)."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            yield node
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)

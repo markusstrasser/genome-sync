@@ -160,30 +160,32 @@ def _query(arguments: list[str]) -> NoReturn:
     """Read the SQL locally. No query, paths or result values go to the publisher."""
     from .journal import PlanWithdrawn
     from .reader import (
-        CATALOG,
-        DB,
         InternalReaderError,
         InvalidSQL,
-        NotCombined,
-        PairedReader,
         Reader,
     )
-    from .storage import COMBINED
     from .updates import DeliveryError
 
     parser = argparse.ArgumentParser(prog="genome-sync query", description="Read one SELECT from stdin.")
     parser.add_argument("destination", type=Path)
-    parser.add_argument("assay", help="assay ID, short-read ID with --hifi, or combined for the one answer from both assays")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--catalog", action="store_true", help="use the unsigned evidence catalog")
-    mode.add_argument("--hifi", help="join the matching HiFi assay")
+    parser.add_argument("assay", help="active assay ID")
+    parser.add_argument(
+        "--with",
+        dest="extra_assays",
+        action="append",
+        default=[],
+        metavar="ASSAY",
+        help="join additional active assay IDs in one N-assay session",
+    )
     args = parser.parse_args(arguments)
     if not args.assay or not args.assay.strip():
         parser.error("assay requires a nonempty assay ID")
-    if args.assay == COMBINED and (args.catalog or args.hifi is not None):
-        parser.error("combined takes neither --catalog nor --hifi")
-    if args.hifi is not None and not args.hifi.strip():
-        parser.error("--hifi requires a nonempty assay ID")
+    for extra in args.extra_assays:
+        if not extra or not extra.strip():
+            parser.error("--with requires a nonempty assay ID")
+    selected = (args.assay, *args.extra_assays)
+    if len(set(selected)) != len(selected):
+        parser.error("assays must be distinct")
 
     # Serialize first, stage cursor bytes on disk, emit stdout while still holding the
     # exclusive visibility lock, and commit the cursor rename only after stdout succeeds.
@@ -195,12 +197,7 @@ def _query(arguments: list[str]) -> NoReturn:
 
     try:
         sql = sys.stdin.read()
-        reader = (
-            PairedReader(args.destination, sr=args.assay, hifi=args.hifi)
-            if args.hifi is not None
-            else Reader(args.destination, args.assay, database=CATALOG if args.catalog else DB)
-        )
-        with reader:
+        with Reader(args.destination, selected if len(selected) > 1 else args.assay) as reader:
             reader._query(sql, None, serialize, emit=emit)
     except DeliveryError as exc:
         parser.exit(1, f"genome-sync: {exc}.\n")
@@ -208,7 +205,7 @@ def _query(arguments: list[str]) -> NoReturn:
         parser.exit(1, f"genome-sync: {exc}. No local data was disclosed.\n")
     except InternalReaderError:
         parser.exit(1, "genome-sync: query withheld (internal reader error).\n")
-    except (PlanWithdrawn, NotCombined) as exc:
+    except PlanWithdrawn as exc:
         parser.exit(1, f"genome-sync: query withheld. {exc}\n")
     except Exception:  # noqa: BLE001 — never leak SQL result values or paths via CLI tracebacks.
         parser.exit(1, "genome-sync: query withheld. Check sync and local verification.\n")

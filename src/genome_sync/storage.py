@@ -21,10 +21,20 @@ SELECTOR = ".genome-manifest.json"
 HISTORY = ".genome-withdrawals.json"
 # This directory owns the withdrawal journal and locks across delivery formats.
 BASE = ".genome-state"
+DB = "genome.duckdb"
 GUIDE = "START_HERE.md"
 SCHEMA = 8
 REPORT = "results/donor_report.txt"
-COMBINED = "combined"  # One report from two assays. It travels in this folder of the long reads.
+RESERVED_ASSAY_IDS = frozenset({
+    "_retained",
+    "activations",
+    "combined",
+    "current",
+    "generations",
+    "labs",
+    "results",
+    "sources",
+})
 TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
 LEGACY_TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9]{6}")
 TEMP_MARKER = ".genome-sync-temp"

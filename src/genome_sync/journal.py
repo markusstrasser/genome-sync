@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
+from collections import defaultdict
 from copy import deepcopy
+from dataclasses import dataclass
 
 from .storage import (
     BASE,
-    COMBINED,
     GUIDE,
     HISTORY,
     REPORT,
+    RESERVED_ASSAY_IDS,
     SCHEMA,
     SELECTOR,
     SnapshotStaleWithdrawn,
@@ -58,10 +61,256 @@ COUNTERS = (
 )
 
 
+LEGACY_KIND_TO_PLATFORM = {
+    "SR": "illumina_sr",
+    "HIFI": "pacbio_hifi",
+}
+PLATFORMS = frozenset(LEGACY_KIND_TO_PLATFORM.values())
+_SITE_SCOPE_RE = re.compile(r"[A-Za-z0-9_-]+")
+_REF_BASES_RE = re.compile(r"[ACGTN]+")
+_ALT_BASES_RE = re.compile(r"[ACGT]+")
+_GRCH38_CONTIG_LENGTHS = {
+    "chr1": 248_956_422,
+    "chr2": 242_193_529,
+    "chr3": 198_295_559,
+    "chr4": 190_214_555,
+    "chr5": 181_538_259,
+    "chr6": 170_805_979,
+    "chr7": 159_345_973,
+    "chr8": 145_138_636,
+    "chr9": 138_394_717,
+    "chr10": 133_797_422,
+    "chr11": 135_086_622,
+    "chr12": 133_275_309,
+    "chr13": 114_364_328,
+    "chr14": 107_043_718,
+    "chr15": 101_991_189,
+    "chr16": 90_338_345,
+    "chr17": 83_257_441,
+    "chr18": 80_373_285,
+    "chr19": 58_617_616,
+    "chr20": 64_444_167,
+    "chr21": 46_709_983,
+    "chr22": 50_818_468,
+    "chrX": 156_040_895,
+    "chrY": 57_227_415,
+    "chrM": 16_569,
+}
+_CIRCULAR_CONTIGS = frozenset({"chrM"})
+
+
+@dataclass(frozen=True, slots=True)
+class SiteCallTarget:
+    """Parsed 0-based `site_call/[<scope>/]<contig>:<pos0>:<ref>:<alt>@<rev>` target."""
+
+    scope: str | None
+    contig: str
+    pos0: int
+    ref: str
+    alt: str
+    revision: str
+
+    @property
+    def site_key(self) -> str:
+        return f"{self.contig}:{self.pos0}:{self.ref}:{self.alt}"
+
+    @property
+    def head(self) -> str:
+        if self.scope is None:
+            return f"site_call/{self.site_key}"
+        return f"site_call/{self.scope}/{self.site_key}"
+
+
+def _parse_site_key(key: str) -> tuple[str, int, str, str]:
+    parts = key.split(":")
+    require(len(parts) == 4 and parts[1].isascii() and parts[1].isdigit(), "invalid site_call withdrawal key")
+    contig, pos_text, ref, alt = parts
+    require(contig in _GRCH38_CONTIG_LENGTHS, f"invalid site_call contig {contig!r}")
+    pos0 = int(pos_text)
+    require(pos_text == str(pos0), "noncanonical site_call position")
+    limit = _GRCH38_CONTIG_LENGTHS[contig]
+    require(0 <= pos0 < limit, "site_call position out of bounds")
+    require(
+        _REF_BASES_RE.fullmatch(ref) is not None
+        and _ALT_BASES_RE.fullmatch(alt) is not None
+        and ref != alt,
+        "invalid site_call allele bases",
+    )
+    if contig not in _CIRCULAR_CONTIGS:
+        require(pos0 + len(ref) <= limit, "site_call allele exceeds contig length")
+    return contig, pos0, ref, alt
+
+
+def parse_site_call_target(target: str) -> SiteCallTarget:
+    """Validate and parse a 0-based `site_call/[<scope>/]<contig>:<pos0>:<ref>:<alt>@<rev>` target."""
+    require(type(target) is str and target.count("@") == 1, "invalid site_call target")
+    head, _, revision = target.partition("@")
+    require(bool(revision) and revision == revision.strip() and head.startswith("site_call/"), "invalid site_call target")
+    segments = head.removeprefix("site_call/").split("/")
+    require(len(segments) in (1, 2), "invalid site_call withdrawal scope")
+    if len(segments) == 1:
+        scope, key = None, segments[0]
+    else:
+        scope, key = segments
+        require(
+            _SITE_SCOPE_RE.fullmatch(scope) is not None and scope.casefold() not in RESERVED_ASSAY_IDS,
+            f"invalid site_call withdrawal scope {scope!r}",
+        )
+    contig, pos0, ref, alt = _parse_site_key(key)
+    return SiteCallTarget(scope, contig, pos0, ref, alt, revision)
+
+
+def resolve_site_call_scopes(target: str, assays, *, known_assay_ids=None, require_known_scope: bool = True) -> frozenset[str]:
+    """Map a `site_call/` withdrawal target to every affected `assay_id` fail-closed.
+
+    - Unscoped (`site_call/<key>@<rev>`) applies to every assay in `assays`.
+    - Legacy kind scopes (`SR`, `HIFI`) map fail-closed to every `assay_id` of the
+      corresponding platform (`illumina_sr`, `pacbio_hifi`), plus literal `SR`/`HIFI` if present.
+    - Explicit `assay_id` scopes apply to that exact `assay_id`; unknown scopes fail closed.
+    """
+    parsed = parse_site_call_target(target)
+    if parsed.scope is None:
+        return frozenset(assays.keys())
+    if parsed.scope in LEGACY_KIND_TO_PLATFORM:
+        target_platform = LEGACY_KIND_TO_PLATFORM[parsed.scope]
+        affected = set()
+        for aid, binding in assays.items():
+            platform = binding.get("platform") if isinstance(binding, dict) else None
+            require(type(platform) is str and platform in PLATFORMS, f"unknown assay platform {platform!r}")
+            if platform == target_platform:
+                affected.add(aid)
+        if parsed.scope in assays:
+            affected.add(parsed.scope)
+        return frozenset(affected)
+    if parsed.scope in assays:
+        return frozenset({parsed.scope})
+    if known_assay_ids is not None and parsed.scope in known_assay_ids:
+        return frozenset()
+    if require_known_scope:
+        require(False, f"unknown site_call withdrawal scope {parsed.scope!r}")
+    return frozenset()
+
+
+def validate_site_call_withdrawals(ledger_obj, assays, *, known_assay_ids=None, require_known_scope: bool = True) -> None:
+    """Validate every `site_call/` entry and correction in a withdrawal ledger fail-closed."""
+    for target in ledger_obj["entries"]:
+        if target.startswith("site_call/"):
+            resolve_site_call_scopes(
+                target, assays, known_assay_ids=known_assay_ids, require_known_scope=require_known_scope,
+            )
+    for new_target, edges in ledger_obj["corrections"].items():
+        for old_target in edges:
+            if new_target.startswith("site_call/") or old_target.startswith("site_call/"):
+                parsed_new = parse_site_call_target(new_target)
+                parsed_old = parse_site_call_target(old_target)
+                require(parsed_new.revision != "*", "correction new_target cannot use wildcard revision")
+                require(parsed_new.head == parsed_old.head, "mismatched site_call correction head")
+                resolve_site_call_scopes(
+                    new_target, assays, known_assay_ids=known_assay_ids, require_known_scope=require_known_scope,
+                )
+
+
+def _target_resolves_withdrawals(candidate: str, targets: set[str], replaced_by_new) -> bool:
+    if candidate in targets:
+        return False
+    resolved = set()
+    queue = list(replaced_by_new.get(candidate, ()))
+    seen = set(queue)
+    while queue:
+        current = queue.pop()
+        resolved.add(current)
+        for earlier in replaced_by_new.get(current, ()):
+            if earlier not in seen:
+                seen.add(earlier)
+                queue.append(earlier)
+    return not (targets - resolved)
+
+
+def _head_is_withdrawn(head: str, targets: set[str], replaced_by_new, revision_id: str | None = None) -> bool:
+    if f"{head}@*" in targets:
+        return True
+    if revision_id is None:
+        return not any(_target_resolves_withdrawals(candidate, targets, replaced_by_new) for candidate in replaced_by_new)
+    return not _target_resolves_withdrawals(f"{head}@{revision_id}", targets, replaced_by_new)
+
+
+def assay_site_withdrawals(ledger_obj, assays, *, known_assay_ids=None) -> dict[str, frozenset[str]]:
+    """Return active (unreinstated) withdrawn 0-based site keys per `assay_id`, expanding legacy SR/HIFI scopes."""
+    validate_site_call_withdrawals(ledger_obj, assays, known_assay_ids=known_assay_ids, require_known_scope=True)
+    entries_by_head: dict[str, set[str]] = defaultdict(set)
+    parsed_by_head: dict[str, SiteCallTarget] = {}
+    for target in ledger_obj["entries"]:
+        if target.startswith("site_call/"):
+            parsed = parse_site_call_target(target)
+            entries_by_head[parsed.head].add(target)
+            parsed_by_head[parsed.head] = parsed
+    corrections_by_head: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for new_target, edges in ledger_obj["corrections"].items():
+        if new_target.startswith("site_call/"):
+            head = new_target.partition("@")[0]
+            corrections_by_head[head][new_target].update(edges)
+    per_assay: dict[str, set[str]] = {aid: set() for aid in assays}
+    for head, targets in entries_by_head.items():
+        if not _head_is_withdrawn(head, targets, corrections_by_head.get(head, {})):
+            continue
+        parsed = parsed_by_head[head]
+        sample_target = next(iter(targets))
+        for aid in resolve_site_call_scopes(sample_target, assays, known_assay_ids=known_assay_ids):
+            per_assay[aid].add(parsed.site_key)
+    return {aid: frozenset(keys) for aid, keys in sorted(per_assay.items())}
+
+
+def site_call_withdrawn(ledger_obj, assays, aid: str, site_key: str, revision_id: str | None = None, *, known_assay_ids=None) -> bool:
+    """Return True iff `site_key` on `aid` (at optional `revision_id`) is withdrawn under `ledger_obj`."""
+    require(aid in assays, f"unknown assay {aid!r}")
+    contig, pos0, ref, alt = _parse_site_key(site_key)
+    canonical_key = f"{contig}:{pos0}:{ref}:{alt}"
+    validate_site_call_withdrawals(ledger_obj, assays, known_assay_ids=known_assay_ids, require_known_scope=True)
+    entries_by_head: dict[str, set[str]] = defaultdict(set)
+    for target in ledger_obj["entries"]:
+        if not target.startswith("site_call/"):
+            continue
+        parsed = parse_site_call_target(target)
+        if parsed.site_key != canonical_key:
+            continue
+        if aid in resolve_site_call_scopes(target, assays, known_assay_ids=known_assay_ids):
+            entries_by_head[parsed.head].add(target)
+    if not entries_by_head:
+        return False
+    corrections_by_head: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for new_target, edges in ledger_obj["corrections"].items():
+        head = new_target.partition("@")[0]
+        if head in entries_by_head:
+            corrections_by_head[head][new_target].update(edges)
+    return any(
+        _head_is_withdrawn(head, targets, corrections_by_head.get(head, {}), revision_id=revision_id)
+        for head, targets in entries_by_head.items()
+    )
+
+
+def row_withdrawn_for_assays(ledger_obj, assays, site_key: str, source_assays, revision_by_assay=None, *, known_assay_ids=None) -> bool:
+    """Return True iff ANY contributing assay of a cross-assay row is withdrawn at `site_key`."""
+    contributing = tuple(source_assays)
+    require(len(contributing) > 0, "empty source_assays")
+    for aid in contributing:
+        require(aid in assays, f"unknown assay {aid!r}")
+    return any(
+        site_call_withdrawn(
+            ledger_obj,
+            assays,
+            aid,
+            site_key,
+            revision_id=revision_by_assay.get(aid) if revision_by_assay is not None else None,
+            known_assay_ids=known_assay_ids,
+        )
+        for aid in contributing
+    )
+
+
 def assay_id(value):
     remote_path(segment(value))
     require(
-        value.casefold() not in {REPORT.split("/")[1], SEQUENCE, QUERIES, INTERACTIVE, UPDATES, COMBINED},
+        value.casefold() not in (RESERVED_ASSAY_IDS | {REPORT.split("/")[1], SEQUENCE, QUERIES, INTERACTIVE, UPDATES}),
         "reserved assay",
     )
     return value
