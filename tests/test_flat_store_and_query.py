@@ -319,7 +319,9 @@ def test_s06_withdrawal_unlinks_report_before_commit_and_mid_query_hold(
 
     monkeypatch.setattr(store, "put", spy_put)
     store.accept_control(client.destination, wd_raw, pubkeys=TEST_PUBKEYS)
-    assert report_existed_when_state_written == [False], "donor_report.txt must be unlinked BEFORE state commit!"
+    assert report_existed_when_state_written and not any(
+        report_existed_when_state_written
+    ), "donor_report.txt must be unlinked BEFORE state commit!"
     assert not (client.destination / REPORT).exists()
     guide = (client.destination / GUIDE).read_text(encoding="utf-8")
     assert "WITHDRAWN" in guide and "wrong variant call" in guide and "[EVIDENCE.md](EVIDENCE.md)" in guide
@@ -858,3 +860,299 @@ def test_s16_lab_only_sync_still_records_visible_withdrawal(
     _run_sync(client, "--only", "lab")
     assert not (client.destination / REPORT).exists()
     assert store.load_local_state(client.destination)["status"] == "WITHDRAWN"
+
+
+def test_s17_query_rich_types_duplicate_columns_scrubbing_and_intermediate_symlink(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """R2 regressions (#148 #1-2, #150 #7): Decimal/date/bytes, dup columns, error scrubbing, intermediate symlinks."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    _run_sync(client)
+
+    # Decimal, date, timestamp, blob serialize cleanly with exit 0
+    res = _run_query_cli(
+        client,
+        "SELECT 1.25 AS dec_v, DATE '2026-12-29' AS d, "
+        "TIMESTAMP '2026-12-29 12:30:00' AS ts, '\\xde\\xad'::BLOB AS b",
+    )
+    assert res.returncode == 0, res.stderr
+    row = json.loads(res.stdout)["rows"][0]
+    assert row == {
+        "dec_v": "1.25",
+        "d": "2026-12-29",
+        "ts": "2026-12-29T12:30:00",
+        "b": "dead",
+    }
+
+    # Duplicate SQL column names disambiguated without dropping values
+    dup = _run_query_cli(client, "SELECT 1 AS id, 2 AS id, 3 AS id_2")
+    assert dup.returncode == 0, dup.stderr
+    assert json.loads(dup.stdout)["rows"] == [{"id": 1, "id_3": 2, "id_2": 3}]
+
+    # Non-finite float & conversion error -> exit 2 with literal row values scrubbed!
+    nan_res = _run_query_cli(client, "SELECT 'nan'::DOUBLE AS bad")
+    assert nan_res.returncode == 2 and "Folder verification is intact" in nan_res.stderr
+    conv_res = _run_query_cli(client, "SELECT CAST('SECRET_PATIENT_VALUE' AS INTEGER)")
+    assert conv_res.returncode == 2 and "SECRET_PATIENT_VALUE" not in conv_res.stderr
+
+    # Intermediate symlink in `--allow-dir` is REFUSED fail-closed!
+    real_parent = tmp_path / "real_parent"
+    (real_parent / "sub").mkdir(parents=True)
+    ((real_parent / "sub") / "data.csv").write_text("a\n1\n", encoding="utf-8")
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+    inter = _run_query_cli(
+        client,
+        f"SELECT * FROM read_csv('{sym_parent / 'sub' / 'data.csv'}')",
+        "--allow-dir",
+        str(sym_parent / "sub"),
+    )
+    assert inter.returncode == 3 and "QUERY WITHHELD" in inter.stderr
+
+    # Unchanged remote_current_provider performs ZERO writes to .genome-sync/state.json!
+    raw_current = store.current_path(client.destination).read_bytes()
+    before_mtime = store.state_path(client.destination).lstat().st_mtime_ns
+    before_bytes = store.state_path(client.destination).read_bytes()
+    ans = query.run_query(
+        client.destination,
+        "SELECT 1 AS ok",
+        pubkeys=TEST_PUBKEYS,
+        remote_current_provider=lambda: raw_current,
+    )
+    assert ans.rows == [{"ok": 1}]
+    assert store.state_path(client.destination).read_bytes() == before_bytes
+    assert store.state_path(client.destination).lstat().st_mtime_ns == before_mtime
+
+
+def test_s18_at_rest_withdrawal_deletion_sticky_status_and_dry_run_label(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """R2 regressions (#150 #1, #2, #5): immediate at-rest DB deletion, sticky WITHDRAWN, accurate dry-run label."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _run_sync(client)
+    state1 = store.load_local_state(client.destination)
+    gen1_dir = store.generation_dir(client.destination, state1["active_prefix"])
+    assert (gen1_dir / DB).is_file()
+
+    # Publish withdrawal with empty notices=[] and verify --dry-run reports WITHDRAWN (never ACTIVE!)
+    wd_raw = publish_withdrawal(
+        remote_root,
+        donor=client.donor,
+        control_seq=2,
+        minimum_generation=2,
+        notices=[],
+        withdrawn_generations=[{
+            "generation": 1,
+            "manifest_sha256": state1["active_manifest_sha256"],
+            "reason": "recalled",
+            "withdrawn_at": "2026-12-29T13:00:00Z",
+        }],
+    )
+    dry = _run_sync(client, "--dry-run", "--only", "results")
+    assert "Remote status is WITHDRAWN" in dry.stdout
+    assert (gen1_dir / DB).is_file()  # dry run did not mutate local files
+
+    # Real accept_control deletes generations/g1-<sha>/genome.duckdb at rest immediately!
+    st1 = store.accept_control(client.destination, wd_raw, pubkeys=TEST_PUBKEYS)
+    assert st1["status"] == "WITHDRAWN"
+    assert not (client.destination / REPORT).exists()
+    assert not gen1_dir.exists()
+
+    # Re-accepting identical withdrawal bytes (even with notices=[]) stays sticky WITHDRAWN!
+    st2 = store.accept_control(client.destination, wd_raw, pubkeys=TEST_PUBKEYS)
+    assert st2["status"] == "WITHDRAWN"
+    assert "WITHDRAWN" in (client.destination / GUIDE).read_text(encoding="utf-8")
+
+
+def test_s19_realistic_start_here_cross_parent_activate_and_readonly_staging_sweep(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """R2 regressions (#148 #3, #150 #3): START_HERE budget on realistic HiFi metadata, cross-parent activate, 0555 staging sweep."""
+    monkeypatch.setenv("XDG_STATE_HOME", fake_genome_sync.environment["XDG_STATE_HOME"])
+
+    # Realistic 3 assays + long BAM/BAI paths never crash and always fit <= 2048 B
+    rendered = store.render_start_here(
+        "ACTIVE",
+        donor_id="donor-long-identifier",
+        generation=1,
+        manifest_prefix="g1-abcdef012345",
+        assays=["illumina_sr_primary", "pacbio_hifi_revio_01", "pacbio_hifi_revio_02"],
+        lab_paths=[
+            "labs/pacbio_hifi_revio_01/donor_long_sample_hifi_reads.bam",
+            "labs/pacbio_hifi_revio_01/donor_long_sample_hifi_reads.bam.bai",
+        ],
+    )
+    assert len(rendered.encode("utf-8")) <= store.START_HERE_MAX_BYTES
+    assert "[EVIDENCE.md](EVIDENCE.md)" in rendered
+
+    # Cross-parent activate_generation (staged dir outside generations/) succeeds cleanly!
+    pub = publish_generation(tmp_path / "remote2", donor="cross-donor", generation=1, compress_db=False)
+    staged_outside = tmp_path / "remote2" / "cross-donor" / pub["manifest_prefix"]
+    dest = tmp_path / "dest_cross"
+    st = store.activate_generation(
+        dest,
+        pub["raw_current"],
+        pub["raw_manifest"],
+        staged_outside,
+        pubkeys=TEST_PUBKEYS,
+        expected_donor_id="cross-donor",
+    )
+    assert st["status"] == "ACTIVE" and (dest / REPORT).is_file()
+
+    # Read-only 0o555 `.staging-*` dir inside generations/ is swept cleanly without PermissionError!
+    stuck = dest / GENERATIONS_DIR / ".staging-g2-deadbeef0000"
+    stuck.mkdir(parents=True)
+    (stuck / "partial.bin").write_bytes(b"abc")
+    store._chmod_readonly_tree(stuck)
+    assert transaction.sweep_temp_dirs(dest) is True
+    assert not stuck.exists()
+
+
+def test_s20_e2e_changes_interval_enforced_prune_scope_damaged_lab_retain_and_waiting_setup(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """R2 regressions (#148 #4-7): e2e Gen1->Gen2 changes check, --only results --prune, damaged BAM retention, WAITING setup."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+
+    # 1. Initial `setup` on WAITING (active_generation: null) saves config & creds cleanly!
+    wait_remote = tmp_path / "wait_remote"
+    wait_dest = tmp_path / "wait_dest"
+    wait_cfg = tmp_path / "wait_cfg"
+    wait_env = {
+        **client.environment,
+        **SETUP_KEYS,
+        "FAKE_B2_ROOT": str(wait_remote),
+        "XDG_CONFIG_HOME": str(wait_cfg),
+    }
+    wait_cur = wire.sign_envelope(
+        {
+            "schema_version": wire.CURRENT_SCHEMA,
+            "donor_id": "wait-donor",
+            "control_seq": 1,
+            "active_generation": None,
+            "active_manifest_sha256": None,
+            "manifest_prefix": None,
+            "minimum_generation": 0,
+            "withdrawn_generations": [],
+            "notices": [],
+            "published_at": "2026-12-29T12:00:00Z",
+        },
+        domain=wire.CURRENT_DOMAIN,
+        key_id=TEST_ACTIVE_KEY_ID,
+        private_key=TEST_ACTIVE_SEED,
+    )
+    (wait_remote / "wait-donor").mkdir(parents=True)
+    (wait_remote / "wait-donor" / "CURRENT.json").write_bytes(wait_cur)
+    setup_proc = subprocess.run(
+        [str(client.command), "setup", "--yes", "-d", str(wait_dest), "wait-donor"],
+        env=wait_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert setup_proc.returncode == 0, setup_proc.stdout + setup_proc.stderr
+    assert (wait_cfg / "genome-sync" / "config.json").is_file()
+    # Follow-up `genome-sync sync --yes` activates Gen 1 using saved config!
+    publish_generation(wait_remote, donor="wait-donor", generation=1, control_seq=2)
+    sync_proc = subprocess.run(
+        [str(client.command), "sync", "--yes"],
+        env={k: v for k, v in wait_env.items() if k not in SETUP_KEYS},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert sync_proc.returncode == 0, sync_proc.stdout + sync_proc.stderr
+    assert store.load_local_state(wait_dest)["active_generation"] == 1
+
+    # 2. Replacing a damaged managed lab file WITHOUT --prune retains damaged bytes in _retained/!
+    _run_sync(client)
+    cram = client.destination / "labs/sr_1/reads.cram"
+    cram.write_bytes(b"CORRUPTED-LOCAL-CRAM-1")
+    _run_sync(client, "--only", "lab")
+    assert cram.read_bytes() == client.payloads["labs/sr_1/reads.cram"]
+    ret_cram = client.destination / RETAINED_DIR / "labs/sr_1/reads.cram"
+    assert ret_cram.is_file() and ret_cram.read_bytes() == b"CORRUPTED-LOCAL-CRAM-1"
+    # Second distinct damage retains under digest-suffixed path without overwriting first!
+    cram.write_bytes(b"CORRUPTED-LOCAL-CRAM-2")
+    _run_sync(client, "--only", "lab")
+    assert ret_cram.read_bytes() == b"CORRUPTED-LOCAL-CRAM-1"
+    assert len(store.load_local_state(client.destination)["retained_labs"]) == 2
+
+    # 3. `--only results --prune` MUST NOT delete `_retained/` lab files!
+    _run_sync(client, "--only", "results", "--prune")
+    assert ret_cram.is_file() and len(store.load_local_state(client.destination)["retained_labs"]) == 2
+
+    # 4. Real end-to-end `_run_sync` Gen 1 -> Gen 2 enforces `changes.json` interval (fails on bad prev_db_sha)!
+    state1 = store.load_local_state(client.destination)
+    probe2 = publish_generation(remote_root / "_probe_e2e", donor=client.donor, generation=2, control_seq=2)
+    prebuilt2 = (
+        probe2["db_raw"],
+        probe2["manifest"]["manifest_signed_tables"],
+        probe2["manifest"]["manifest_signed_views"],
+    )
+    bad_changes = build_changes_doc(
+        donor_id=client.donor,
+        prev_gen=1,
+        prev_plan_sha=state1["active_plan_sha256"],
+        prev_db_sha="0" * 64,
+        curr_gen=2,
+        curr_plan_sha=probe2["plan_sha256"],
+        curr_db_sha=probe2["db_sha256"],
+    )
+    publish_generation(
+        remote_root,
+        donor=client.donor,
+        generation=2,
+        control_seq=2,
+        prebuilt_db=prebuilt2,
+        changes_bytes=bad_changes,
+    )
+    bad_sync = _run_sync(client, "--only", "results", expect_ok=False)
+    assert "changes.json interval mismatch" in (bad_sync.stdout + bad_sync.stderr)
+
+
+def test_s21_summary_rejects_corrupt_cursor_and_ignores_same_gen_control_bump(
+    fake_genome_sync: FakeGenomeSync, monkeypatch, capsys
+) -> None:
+    """R2 secondary hardening: corrupt interactive cursor fails closed; same-gen notice bump is quiet."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _run_sync(client)
+    summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)
+    assert "Report:" in capsys.readouterr().out
+
+    # Notice-only control_seq bump on same Gen 1 does NOT falsely emit "No complete comparison"!
+    state1 = store.load_local_state(client.destination)
+    cur2 = wire.sign_envelope(
+        {
+            "schema_version": wire.CURRENT_SCHEMA,
+            "donor_id": client.donor,
+            "control_seq": 2,
+            "active_generation": 1,
+            "active_manifest_sha256": state1["active_manifest_sha256"],
+            "manifest_prefix": state1["active_prefix"],
+            "minimum_generation": 1,
+            "withdrawn_generations": [],
+            "notices": [{"notice_id": "n-info", "severity": "info", "text": "informational note"}],
+            "published_at": "2026-12-29T13:45:00Z",
+        },
+        domain=wire.CURRENT_DOMAIN,
+        key_id=TEST_ACTIVE_KEY_ID,
+        private_key=TEST_ACTIVE_SEED,
+    )
+    (remote_root / client.donor / "CURRENT.json").write_bytes(cur2)
+    store.accept_control(client.destination, cur2, pubkeys=TEST_PUBKEYS)
+    summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)
+    out = capsys.readouterr().out
+    assert "Report:" in out and "No complete comparison" not in out
+
+    # Corrupt interactive cursor raises Refused instead of silently resetting!
+    (store.state_dir(client.destination) / summary.INTERACTIVE_CURSOR).write_bytes(b"{}")
+    with pytest.raises(Refused, match="corrupt interactive summary cursor"):
+        summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)

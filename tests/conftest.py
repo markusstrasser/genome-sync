@@ -715,9 +715,9 @@ def publish_generation(
         "donor_id": donor,
         "generation": generation,
         "plan_sha256": plan_sha,
-        "assays": assays,
+        "assays": sorted(assays, key=lambda a: a["assay_id"]),
         "files": sorted(files_entries, key=lambda e: e["logical_path"]),
-        "labs": lab_entries,
+        "labs": sorted(lab_entries, key=lambda e: (e["assay_id"], e["local_path"])),
         "manifest_signed_tables": signed_tables,
         "manifest_signed_views": signed_views,
         "report_items_schema": wire.REPORT_ITEMS_SCHEMA,
@@ -755,8 +755,11 @@ def publish_generation(
         "active_manifest_sha256": manifest_sha,
         "manifest_prefix": prefix,
         "minimum_generation": minimum_generation,
-        "withdrawn_generations": list(withdrawn_generations or ()),
-        "notices": list(notices or ()),
+        "withdrawn_generations": sorted(
+            withdrawn_generations or (),
+            key=lambda e: (e["generation"], e["manifest_sha256"]),
+        ),
+        "notices": sorted(notices or (), key=lambda e: e["notice_id"]),
         "published_at": f"2026-12-29T12:{control_seq:02d}:00Z",
     }
     raw_current = wire.sign_envelope(

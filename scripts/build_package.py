@@ -97,7 +97,7 @@ def smoke(work, archive, revision):
     check("version 4.7.1 ", runtime / "bin/b2", "version")
     check("--hours {24,72,120}", command, "invite", "--help")
     check("72", runtime / "bin/python3", "-I", "-c",
-          "import duckdb, pysam, keyring, backports.zstd, genome_sync.reader; "
+          "import duckdb, keyring, backports.zstd, genome_sync.wire, genome_sync.store, genome_sync.query; "
           "from genome_sync.enrollment import redeem; from genome_sync.invites import DEFAULT_HOURS; print(DEFAULT_HOURS)")
 
 

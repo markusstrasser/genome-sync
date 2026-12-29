@@ -273,6 +273,45 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
     with pytest.raises(Refused, match="colliding lab index"):
         wire.verify_manifest(raw_man5, pubkeys=pubkeys)
 
+    # Unsorted assays, unsorted files, wrong remote_path, bytes=0, duplicate lab sha256 -> REFUSED
+    man_unsorted_assays = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man_unsorted_assays["assays"].reverse()
+    with pytest.raises(Refused, match="unsorted assays"):
+        wire.validate_manifest(man_unsorted_assays)
+
+    man_unsorted_files = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man_unsorted_files["files"].reverse()
+    with pytest.raises(Refused, match="unsorted files"):
+        wire.validate_manifest(man_unsorted_files)
+
+    man_bad_rpath = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man_bad_rpath["files"][0]["remote_path"] = "renamed_report.txt"
+    with pytest.raises(Refused, match="uncompressed file"):
+        wire.validate_manifest(man_bad_rpath)
+
+    man_zero_bytes = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man_zero_bytes["files"][0]["bytes"] = 0
+    man_zero_bytes["files"][0]["compressed_bytes"] = 0
+    with pytest.raises(Refused, match="invalid integer"):
+        wire.validate_manifest(man_zero_bytes)
+
+    man_dup_lab_sha = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man_dup_lab_sha["labs"][1]["sha256"] = man_dup_lab_sha["labs"][0]["sha256"]
+    man_dup_lab_sha["labs"][1]["remote_path"] = (
+        f"labs/{man_dup_lab_sha['labs'][0]['sha256'][:16]}/reads.cram"
+    )
+    with pytest.raises(Refused, match="duplicate lab sha256"):
+        wire.validate_manifest(man_dup_lab_sha)
+
+    # Unsorted notices / withdrawn_generations -> REFUSED
+    cur_unsorted_notices = copy.deepcopy(gv["current_gen1"]["payload"])
+    cur_unsorted_notices["notices"] = [
+        {"notice_id": "n-2", "severity": "info", "text": "b"},
+        {"notice_id": "n-1", "severity": "info", "text": "a"},
+    ]
+    with pytest.raises(Refused, match="unsorted notices"):
+        wire.validate_current(cur_unsorted_notices)
+
     # Noncanonical base64 padding / whitespace
     env = decode(gv["current_gen1"]["envelope_raw"].encode("utf-8"))
     env["payload_b64"] = base64.b64encode(b"{}").decode("ascii") + "\n"
@@ -331,13 +370,17 @@ def test_current_transition_monotonicity_conflicts_and_rebinding() -> None:
 # 4. canonical_table_digest & live DuckDB 2.0.1 verify_signed_database
 # ---------------------------------------------------------------------------
 
-def test_canonical_table_digest_rejects_nonfinite() -> None:
+def test_canonical_table_digest_rejects_nonfinite_and_bad_types() -> None:
     with pytest.raises(Refused, match="nonfinite"):
         wire.canonical_table_digest(["x"], [[float("nan")]])
     with pytest.raises(Refused, match="nonfinite"):
         wire.canonical_table_digest(["x"], [[float("inf")]])
     with pytest.raises(Refused, match="nonfinite"):
         wire.canonical_table_digest(["x"], [[Decimal("NaN")]])
+    with pytest.raises(Refused, match="non-string dict key"):
+        wire.canonical_table_digest(["x"], [[{1: "a"}]])
+    with pytest.raises(Refused, match="unsupported cell type"):
+        wire.canonical_table_digest(["x"], [[object()]])
 
 
 def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path) -> None:
@@ -463,11 +506,27 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         st_h, sv_h = wire.verify_signed_database(manifest, db)
         assert st_h == wire.REQUIRED_SIGNED_TABLES and sv_h == frozenset({"claims", "clinical_findings"})
 
-    # 0-row unlisted base table with DEFAULT ('signed_claim'::VARCHAR) -> REFUSED
+    # 0-row unlisted base table with DEFAULT ('signed_claim'::VARCHAR) or concat expression -> REFUSED
     d = _copy_db("unlisted_signed_cast_default")
     with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
         db.execute("CREATE TABLE sneaky_cast (id VARCHAR, evidence_tier VARCHAR DEFAULT ('signed_claim'::VARCHAR))")
         with pytest.raises(Refused, match="unlisted signed table default"):
+            wire.verify_signed_database(manifest, db)
+
+    d = _copy_db("unlisted_signed_concat_default")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("CREATE TABLE sneaky_concat (id VARCHAR, evidence_tier VARCHAR DEFAULT ('sign' || 'ed_claim'))")
+        with pytest.raises(Refused, match="unsupported non-literal evidence_tier default"):
+            wire.verify_signed_database(manifest, db)
+
+    # Mixed-case unlisted core signed view (`Personal_PRS`) -> REFUSED (case-insensitive check)
+    d = _copy_db("unlisted_mixed_core_view")
+    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute(
+            f'CREATE VIEW "Personal_PRS" AS {GUARD_CTE}'
+            "SELECT p.pgs_id, p.z_score FROM main._internal_prs AS p CROSS JOIN _guard"
+        )
+        with pytest.raises(Refused, match="unlisted core signed view"):
             wire.verify_signed_database(manifest, db)
 
     # Rogue LEFT / RIGHT / FULL JOIN with _guard on preserved side -> REFUSED

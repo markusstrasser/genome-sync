@@ -1212,8 +1212,41 @@ fi
 sync_bridge plan "$RAWJSON" "$DONOR" "$ONLY" "$EXCLUDE" "$BUCKET" "$CONTROL_DIR" "$B2_VERSION" "$DEST_ABS" "$CLIENT_SRC" "$DRYRUN" "$PRUNE" > "$VERIFIED" \
   || { say "\n${R}  The remote listing or signed control evidence violated delivery-wire-v1.${X}"; exit 1; }
 
+save_setup_state() {
+  [ "$DRYRUN" -eq 0 ] || return 0
+  if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ "$COMMAND" = "setup" ] || [ "$COMMAND" = "sync" ]; }; then
+    preference_only="$ONLY"
+    preference_exclude="$EXCLUDE"
+    if [ "$COMMAND" = "sync" ]; then
+      preference_only="$configured_only"
+      preference_exclude="$configured_exclude"
+    fi
+    if [ "$COMMAND" = "setup" ]; then
+      GENOME_SYNC_KEY_ID="$KEY_ID" GENOME_SYNC_APPLICATION_KEY="$APP_KEY" \
+        credential_store set "$DONOR" \
+        || { say "\n${R}  Could not store the credential securely.${X}"; exit 1; }
+    fi
+    if ! config_write "$DONOR" "$DEST_ABS" "$preference_only" "$preference_exclude"; then
+      if [ "$COMMAND" = "setup" ] && [ "$SETUP_REPEATED" -eq 0 ]; then
+        credential_store delete "$DONOR" >/dev/null 2>&1 || true
+      fi
+      say "${Y}  Data synchronized, but the saved configuration could not be updated.${X}"
+      exit 1
+    fi
+    if [ -n "$ENROLL" ]; then
+      "${PY[@]}" -I -m genome_sync.enrollment finish "$CONFIG_ROOT" "$KEY_ID" >/dev/null ||
+        say "  Access saved. Could not remove the temporary setup entry."
+    fi
+    if [ "$COMMAND" = "setup" ]; then
+      say "  ${G}securely configured future syncs for ${DEST_ABS}${X}"
+    fi
+  fi
+  unset KEY_ID APP_KEY B2_APPLICATION_KEY_ID B2_APPLICATION_KEY
+}
+
 if [ -f "$CONTROL_DIR/inactive" ]; then
   inactive_status="$(cat "$CONTROL_DIR/inactive")"
+  save_setup_state
   say "\n${Y}  Remote status is ${inactive_status} (no active generation). Check ${DEST_ABS}/START_HERE.md.${X}"
   log_event "finish status=${inactive_status}"
   persist_log >/dev/null 2>&1 || true
@@ -1741,34 +1774,7 @@ fs_guard validate-tree || exit 1
 list_remote || { say "${R}Could not recheck package currency; local activation withheld.${X}"; exit 1; }
 sync_bridge activate "$RAWJSON" "$DONOR" "$BUCKET" "$CONTROL_DIR" "$B2_VERSION" "$DEST_ABS" "$CLIENT_SRC" "$PRUNE" || exit 1
 
-if [ -z "${GENOME_SYNC_QUERY_ROOT:-}" ] && { [ "$COMMAND" = "setup" ] || [ "$COMMAND" = "sync" ]; }; then
-  preference_only="$ONLY"
-  preference_exclude="$EXCLUDE"
-  if [ "$COMMAND" = "sync" ]; then
-    preference_only="$configured_only"
-    preference_exclude="$configured_exclude"
-  fi
-  if [ "$COMMAND" = "setup" ]; then
-    GENOME_SYNC_KEY_ID="$KEY_ID" GENOME_SYNC_APPLICATION_KEY="$APP_KEY" \
-      credential_store set "$DONOR" \
-      || { say "\n${R}  Could not store the credential securely.${X}"; exit 1; }
-  fi
-  if ! config_write "$DONOR" "$DEST_ABS" "$preference_only" "$preference_exclude"; then
-    if [ "$COMMAND" = "setup" ] && [ "$SETUP_REPEATED" -eq 0 ]; then
-      credential_store delete "$DONOR" >/dev/null 2>&1 || true
-    fi
-    say "${Y}  Data synchronized, but the saved configuration could not be updated.${X}"
-    exit 1
-  fi
-  if [ -n "$ENROLL" ]; then
-    "${PY[@]}" -I -m genome_sync.enrollment finish "$CONFIG_ROOT" "$KEY_ID" >/dev/null ||
-      say "  Access saved. Could not remove the temporary setup entry."
-  fi
-  if [ "$COMMAND" = "setup" ]; then
-    say "  ${G}securely configured future syncs for ${DEST_ABS}${X}"
-  fi
-fi
-unset KEY_ID APP_KEY B2_APPLICATION_KEY_ID B2_APPLICATION_KEY
+save_setup_state
 
 log_event "finish status=success manifest=${DEST_ABS}/${MANIFEST}"
 persist_log || { say "${Y}  Sync succeeded, but the local log could not be saved.${X}"; }

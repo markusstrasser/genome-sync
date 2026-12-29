@@ -187,8 +187,8 @@ def plan(args: list[str]) -> None:
     _emit_local_index(root, control_dir / "local-content-index.tsv", control_dir / "managed.txt")
 
     if current["active_generation"] is None:
-        state = store.load_local_state(root)
-        status = state["status"] if state else ("WITHDRAWN" if current["withdrawn_generations"] else "WAITING")
+        prior_state = store.load_local_state(root)
+        status, _ = store._effective_status(current, prior_state)
         (control_dir / "inactive").write_text(status, encoding="utf-8")
         return
 
@@ -328,7 +328,7 @@ def activate(args: list[str]) -> None:
         store.accept_control(root, raw_current_recheck, expected_donor_id=donor)
         raise Refused("remote CURRENT.json changed during download; run genome-sync again")
 
-    with transaction.replacing(root, control_dir):
+    with transaction.replacing(root, control_dir, retain_replaced=not prune_labs) as extra_retained:
         if meta["want_results"]:
             staged_dir = root / meta["stage_rel_prefix"]
             store.activate_generation(
@@ -339,6 +339,7 @@ def activate(args: list[str]) -> None:
                 expected_donor_id=donor,
                 labs_synced=meta["want_labs"],
                 prune_labs=prune_labs,
+                extra_retained=extra_retained,
             )
         elif meta["want_labs"]:
             _, manifest, _ = wire.verify_manifest(
@@ -355,6 +356,7 @@ def activate(args: list[str]) -> None:
                     prior_state,
                     labs_synced=True,
                     prune_labs=prune_labs,
+                    extra_retained=extra_retained,
                 )
                 if prior_state is not None:
                     prior_state["owned_labs"] = owned_labs

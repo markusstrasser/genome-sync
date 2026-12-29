@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from . import store
+from . import store, wire
 from .changes import CHANGES_FILE, decode_changes, matches_interval
 from .storage import (
     GUIDE,
@@ -40,29 +40,50 @@ def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None)
 
     cursor_path = store.state_dir(root) / INTERACTIVE_CURSOR
     prior = load(cursor_path) if exists(cursor_path) else None
+    if prior is not None and not (
+        isinstance(prior, dict)
+        and isinstance(prior.get("generation"), int)
+        and isinstance(prior.get("plan_sha256"), str)
+        and isinstance(prior.get("db_sha256"), str)
+    ):
+        raise Refused("corrupt interactive summary cursor")
     current_snap = {
-        "control_seq": info["control_seq"],
         "generation": info["generation"],
         "plan_sha256": info["plan_sha256"],
         "db_sha256": info["db_sha256"],
     }
 
     incomplete = False
-    if isinstance(prior, dict) and prior != current_snap:
+    if prior is not None and (
+        prior["generation"],
+        prior["plan_sha256"],
+        prior["db_sha256"],
+    ) != (
+        current_snap["generation"],
+        current_snap["plan_sha256"],
+        current_snap["db_sha256"],
+    ):
         print("  Results or correction notices changed since your last visit.")
-        prev_gen = prior.get("generation")
-        prev_plan = prior.get("plan_sha256")
-        prev_db = prior.get("db_sha256")
+        prev_gen = prior["generation"]
+        prev_plan = prior["plan_sha256"]
+        prev_db = prior["db_sha256"]
         gen_dir = store.generation_dir(root, info["active_prefix"])
         changes_path = gen_dir / CHANGES_FILE
+        raw_manifest = read(gen_dir / "manifest.json", info["manifest_sha256"])
+        _, manifest, _ = wire.verify_manifest(
+            raw_manifest,
+            pubkeys=pubkeys,
+            expected_donor_id=donor_id,
+            expected_generation=info["generation"],
+            expected_manifest_sha256=info["manifest_sha256"],
+        )
+        expected_changes_sha = manifest["changes_sha256"]
         if (
-            isinstance(prev_gen, int)
-            and isinstance(prev_plan, str)
-            and isinstance(prev_db, str)
-            and info["generation"] == prev_gen + 1
+            info["generation"] == prev_gen + 1
+            and expected_changes_sha is not None
             and exists(changes_path)
         ):
-            doc = decode_changes(read(changes_path))
+            doc = decode_changes(read(changes_path, expected_changes_sha))
             if not (
                 doc["donor_id"] == donor_id
                 and matches_interval(
@@ -82,8 +103,7 @@ def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None)
             print(f"  Changes: {shown}")
         else:
             print("  No complete comparison for this interval. Recheck the current report.")
-            if prev_gen is not None:
-                incomplete = True
+            incomplete = True
 
     sys.stdout.flush()
     if not incomplete:

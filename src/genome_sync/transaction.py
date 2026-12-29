@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import signal
@@ -10,6 +11,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from . import store
 from .storage import (
@@ -25,6 +27,7 @@ from .storage import (
     load,
     put,
     read,
+    regular,
     remove,
     require,
     sha,
@@ -228,15 +231,16 @@ def sweep_temp_dirs(root: Path, *, require_rollback_recovery: bool = False) -> b
             if removed:
                 sync(fd)
 
-    # Also sweep orphaned `.staging-*` directories inside `generations/`.
+    # Also sweep orphaned `.staging-*` or `.install-*` directories inside `generations/` (even if 0o555!).
     gens_root = root / GENERATIONS_DIR
     if gens_root.is_dir() and not gens_root.is_symlink():
         with directory(gens_root) as gfd:
-            for name in sorted(os.listdir(gfd)):
-                if name.startswith(".staging-"):
+            names = sorted(os.listdir(gfd))
+            for name in names:
+                if name.startswith((".staging-", ".install-")):
                     st = os.stat(name, dir_fd=gfd, follow_symlinks=False)
                     if stat.S_ISDIR(st.st_mode):
-                        shutil.rmtree(name, dir_fd=gfd)
+                        store._remove_readonly_tree(gens_root / name)
                         removed = True
             if removed:
                 sync(gfd)
@@ -275,15 +279,22 @@ def reuse_files(root: Path, work: Path) -> None:
 
 
 @contextmanager
-def replacing(root: Path, work: Path):
-    """Atomically swap checked lab files; roll back unless `.genome-sync/state.json` advanced."""
+def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
+    """Atomically swap checked lab files; roll back unless `.genome-sync/state.json` advanced.
+
+    When `retain_replaced` is True, copy each replaced original/damaged lab file into
+    `_retained/<rel>` before unlinking its `.old` backup and yield a dict of retained metadata.
+    """
     queue = work / "replacements.tsv"
     rows = [line.split("\t") for line in queue.read_text(encoding="utf-8").splitlines()] if queue.exists() else []
+    retained_out: dict[str, dict[str, Any]] = {}
     if not rows:
         with _trap_termination():
-            yield
+            yield retained_out
         return
 
+    prior_state = store.load_local_state(root)
+    prior_owned_labs = dict(prior_state.get("owned_labs", {})) if prior_state else {}
     prior_state_sha = _state_digest(root)
     planned = []
     backup_groups: dict[Path, list[dict[str, str]]] = {}
@@ -293,7 +304,7 @@ def replacing(root: Path, work: Path):
         target, temporary = root / rel, Path(temporary_text)
         old = temporary.with_name(temporary.name + ".old")
         require(not exists(old), "backup path already exists")
-        planned.append((target, temporary, old))
+        planned.append((rel, target, temporary, old))
         backup_groups.setdefault(old.parent, []).append({"rel": rel, "backup": old.name})
 
     for backup_dir, entries in backup_groups.items():
@@ -309,15 +320,34 @@ def replacing(root: Path, work: Path):
     kept = []
     with _trap_termination():
         try:
-            for target, temporary, old in planned:
+            for rel, target, temporary, old in planned:
                 with directory(target.parent) as fd, directory(old.parent) as backup_fd:
-                    kept.append((old, target))
+                    kept.append((rel, old, target))
                     os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
                     sync(backup_fd)
                     os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                     sync(fd)
                     sync(backup_fd)
-            yield
+            if retain_replaced:
+                prior_retained = dict(prior_state.get("retained_labs", {})) if prior_state else {}
+                for rel, old, _ in kept:
+                    if exists(old):
+                        with regular(old) as src:
+                            observed_sha = hashlib.file_digest(src, "sha256").hexdigest()
+                            observed_size = os.fstat(src.fileno()).st_size
+                        retained_rel = store._retained_slot(
+                            root, rel, observed_sha, {**prior_retained, **retained_out}
+                        )
+                        copy(old, root / retained_rel, observed_sha, mode=0o400)
+                        expected_sha = prior_owned_labs.get(rel, {}).get("sha256", observed_sha)
+                        retained_out[retained_rel] = {
+                            "original_path": rel,
+                            "expected_sha256": expected_sha,
+                            "observed_sha256": observed_sha,
+                            "bytes": observed_size,
+                            "damaged": observed_sha != expected_sha,
+                        }
+            yield retained_out
         except BaseException:
             with _defer_signals():
                 try:
@@ -325,14 +355,14 @@ def replacing(root: Path, work: Path):
                 except Exception:  # noqa: BLE001
                     unchanged = True
                 if unchanged:
-                    for old, target in reversed(kept):
+                    for _rel, old, target in reversed(kept):
                         if exists(old):
                             with directory(target.parent) as fd, directory(old.parent) as backup_fd:
                                 os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                                 sync(fd)
                                 sync(backup_fd)
                 else:
-                    for old, _ in kept:
+                    for _rel, old, _ in kept:
                         if exists(old):
                             remove(old)
                 for backup_dir in backup_groups:
@@ -343,7 +373,7 @@ def replacing(root: Path, work: Path):
             raise
         else:
             with _defer_signals():
-                for old, _ in kept:
+                for _rel, old, _ in kept:
                     if exists(old):
                         remove(old)
                 for backup_dir in backup_groups:

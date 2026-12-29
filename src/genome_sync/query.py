@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
@@ -9,6 +10,8 @@ import tempfile
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +47,7 @@ _ALLOWED_STATEMENT_TYPES = frozenset({
     duckdb.StatementType.EXPLAIN,
 })
 _PATH_RE = re.compile(r"(?:/[^\s'\"`,;()]+)+")
+_QUOTED_LIT_RE = re.compile(r"'(?:[^']|'')*'")
 
 _BASE_CONFIG: dict[str, str] = {
     # DuckDB 2.0.1 optimizer bug guards (duckdb#29456 & duckdb#30706).
@@ -83,7 +87,8 @@ class QueryResult:
 def _sanitize_sql_error(exc: Exception) -> tuple[str, str]:
     """Return (ErrorType, sanitized single-line message) with no filesystem paths or row values."""
     first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-    cleaned = _PATH_RE.sub("<path>", first_line).strip()
+    cleaned = _PATH_RE.sub("<path>", first_line)
+    cleaned = _QUOTED_LIT_RE.sub("'<redacted>'", cleaned).strip()
     if len(cleaned) > 220:
         cleaned = cleaned[:217] + "..."
     return type(exc).__name__, cleaned
@@ -95,13 +100,12 @@ def _resolve_allowed_dirs(allowed_directories: Sequence[Path | str]) -> list[str
         raw = Path(item).expanduser()
         if not raw.is_absolute():
             raw = Path.cwd() / raw
-        require(not raw.is_symlink(), "symlink allowed directory forbidden")
-        p = raw.resolve()
-        require(p.is_absolute() and p.is_dir(), f"invalid allowed directory: {item}")
-        with directory(p):
-            st = p.lstat()
+        require(".." not in raw.parts, "traversal in allowed directory forbidden")
+        # Walk from `/` with O_NOFOLLOW on EVERY path component — rejects both leaf and intermediate symlinks!
+        with directory(raw):
+            st = raw.lstat()
             require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), "symlink allowed directory forbidden")
-        resolved.append(str(p))
+        resolved.append(str(raw))
     return resolved
 
 
@@ -143,6 +147,53 @@ def _validate_single_select(db, sql: str) -> None:
         raise SQLQueryError("InvalidInputException", "only read-only SELECT statements are permitted")
 
 
+def _unique_columns(raw_columns: Sequence[str]) -> list[str]:
+    """Disambiguate duplicate SQL column names deterministically without dropping values."""
+    reserved = set(raw_columns)
+    seen: dict[str, int] = {}
+    used: set[str] = set()
+    out: list[str] = []
+    for col in raw_columns:
+        if col not in used:
+            used.add(col)
+            seen[col] = 1
+            out.append(col)
+        else:
+            n = seen.get(col, 1) + 1
+            candidate = f"{col}_{n}"
+            while candidate in reserved or candidate in used:
+                n += 1
+                candidate = f"{col}_{n}"
+            seen[col] = n
+            used.add(candidate)
+            out.append(candidate)
+    return out
+
+
+def _jsonify_value(value: Any) -> Any:
+    """Convert DuckDB result values (Decimal, date, datetime, bytes, etc.) into JSON-safe values."""
+    t = type(value)
+    if value is None or t is bool or t is int or t is str:
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise SQLQueryError("ConversionException", "non-finite float in query result")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise SQLQueryError("ConversionException", "non-finite decimal in query result")
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [_jsonify_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _jsonify_value(v) for k, v in value.items()}
+    return str(value)
+
+
 def _snapshot_stamp(db_path: Path) -> tuple[int, int, int, int]:
     st = db_path.lstat()
     require(stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode), "unsafe database file")
@@ -166,7 +217,11 @@ def run_query(
     def _check_currency(*, run_db_verify: bool) -> dict[str, Any]:
         if remote_current_provider is not None:
             raw_remote = remote_current_provider()
-            store.accept_control(root, raw_remote, pubkeys=pubkeys)
+            local_raw, _ = store.load_local_current(root, pubkeys=pubkeys)
+            # Zero read-side disk writes when remote CURRENT.json is unchanged;
+            # accept immediately whenever control_seq/withdrawals advance.
+            if raw_remote != local_raw:
+                store.accept_control(root, raw_remote, pubkeys=pubkeys)
         return store.verify_local(root, pubkeys=pubkeys, verify_db=run_db_verify)
 
     # 1. Pre-SQL currency, anti-rollback floor, and active generation verification.
@@ -198,7 +253,7 @@ def run_query(
             try:
                 _validate_single_select(db, sql)
                 cursor = db.execute(sql, parameters) if parameters is not None else db.execute(sql)
-                columns = [col[0] for col in (cursor.description or ())]
+                columns = _unique_columns([col[0] for col in (cursor.description or ())])
                 total_bytes = 0
                 while True:
                     batch = cursor.fetchmany(1024)
@@ -207,7 +262,10 @@ def run_query(
                     for raw_row in batch:
                         if len(rows) >= MAX_ROWS:
                             raise SQLQueryError("OutOfRangeException", f"result exceeded {MAX_ROWS} rows")
-                        record = dict(zip(columns, raw_row, strict=True))
+                        record = {
+                            col: _jsonify_value(val)
+                            for col, val in zip(columns, raw_row, strict=True)
+                        }
                         total_bytes += len(encode(record, wire=True))
                         if total_bytes > MAX_RESULT_BYTES:
                             raise SQLQueryError("OutOfRangeException", f"result exceeded {MAX_RESULT_BYTES} bytes")

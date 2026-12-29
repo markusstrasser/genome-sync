@@ -320,9 +320,10 @@ def validate_current(payload: dict[str, Any], *, expected_donor_id: str | None =
     withdrawn = payload["withdrawn_generations"]
     require(type(withdrawn) is list, "invalid withdrawn_generations")
     withdrawn_by_gen: dict[int, str] = {}
+    withdrawn_keys: list[tuple[int, str]] = []
     for entry in withdrawn:
         fields(entry, "generation manifest_sha256 reason withdrawn_at")
-        gen = integer(entry["generation"], 0)
+        gen = integer(entry["generation"], 1)
         digest_hex = hexdigest(entry["manifest_sha256"])
         require(_text(entry["reason"]), "invalid withdrawn_generations reason")
         instant(entry["withdrawn_at"])
@@ -333,10 +334,13 @@ def validate_current(payload: dict[str, Any], *, expected_donor_id: str | None =
             )
             raise Refused(f"duplicate withdrawn generation {gen}")
         withdrawn_by_gen[gen] = digest_hex
+        withdrawn_keys.append((gen, digest_hex))
+    require(withdrawn_keys == sorted(withdrawn_keys), "unsorted withdrawn_generations")
 
     notices = payload["notices"]
     require(type(notices) is list, "invalid notices")
     seen_notices: set[str] = set()
+    notice_ids: list[str] = []
     for notice in notices:
         fields(notice, "notice_id severity text")
         nid = notice["notice_id"]
@@ -347,6 +351,8 @@ def validate_current(payload: dict[str, Any], *, expected_donor_id: str | None =
         )
         require(_text(notice["text"]), "invalid notice text")
         seen_notices.add(nid)
+        notice_ids.append(nid)
+    require(notice_ids == sorted(notice_ids), "unsorted notices")
 
     active_gen = payload["active_generation"]
     active_sha = payload["active_manifest_sha256"]
@@ -540,6 +546,7 @@ def validate_manifest(
     # Assays
     assays = payload["assays"]
     require(type(assays) is list and len(assays) > 0, "manifest missing assays")
+    assay_ids_list: list[str] = []
     assay_ids: set[str] = set()
     folded_ids: set[str] = set()
     seen_calls: set[str] = set()
@@ -559,9 +566,11 @@ def validate_manifest(
         calls = hexdigest(item["calls_sha256"])
         require(aid.casefold() not in folded_ids, f"duplicate assay_id {aid}")
         require(calls not in seen_calls, "duplicate calls_sha256")
+        assay_ids_list.append(aid)
         assay_ids.add(aid)
         folded_ids.add(aid.casefold())
         seen_calls.add(calls)
+    require(assay_ids_list == sorted(assay_ids_list), "unsorted assays")
 
     # Files (remote_path is relative to CURRENT.json["manifest_prefix"])
     files = payload["files"]
@@ -580,23 +589,28 @@ def validate_manifest(
         logical = _safe_rel_path(entry["logical_path"], allow_nested=True)
         remote = _safe_rel_path(entry["remote_path"], allow_nested=True)
         first = alias(logical.split("/", 1)[0])
+        remote_first = alias(remote.split("/", 1)[0])
         require(
-            first not in {alias(".genome-sync"), alias("generations"), alias("_retained"), alias("labs")},
+            first not in {alias(".genome-sync"), alias("generations"), alias("_retained"), alias("labs")}
+            and remote_first not in {alias(".genome-sync"), alias("generations"), alias("_retained"), alias("labs")},
             f"illegal file logical_path {logical}",
         )
         comp = entry["compression"]
         require(type(comp) is str and comp in COMPRESSIONS, f"invalid compression {comp!r}")
         comp_sha = hexdigest(entry["compressed_sha256"])
-        comp_bytes = integer(entry["compressed_bytes"], 0)
+        comp_bytes = integer(entry["compressed_bytes"], 1)
         plain_sha = hexdigest(entry["sha256"])
-        plain_bytes = integer(entry["bytes"], 0)
+        plain_bytes = integer(entry["bytes"], 1)
         if comp == "none":
             require(
-                comp_sha == plain_sha and comp_bytes == plain_bytes,
-                f"uncompressed file digest/size mismatch for {logical}",
+                remote == logical and comp_sha == plain_sha and comp_bytes == plain_bytes,
+                f"uncompressed file digest/size/path mismatch for {logical}",
             )
         else:
-            require(comp_bytes > 0, f"empty zstd stream for {logical}")
+            require(
+                remote == logical + ".zst",
+                f"zstd remote_path must be logical_path + '.zst': {remote}",
+            )
         folded_logical = alias(logical)
         folded_remote = alias(remote)
         require(folded_logical not in seen_logical_folded, f"duplicate file logical_path {logical}")
@@ -606,6 +620,7 @@ def validate_manifest(
         logical_paths.append(logical)
         remote_paths.append(remote)
         files_by_logical[logical] = entry
+    require(logical_paths == sorted(logical_paths), "unsorted files")
     distinct(logical_paths)
     distinct(remote_paths)
     for required_file in (DB, "report_items.json", REPORT):
@@ -625,10 +640,12 @@ def validate_manifest(
     # Labs
     labs = payload["labs"]
     require(type(labs) is list, "invalid manifest labs")
+    lab_sort_keys: list[tuple[str, str]] = []
     lab_local_paths: list[str] = []
     lab_remote_paths: list[str] = []
     seen_lab_local: set[str] = set()
     seen_lab_remote: set[str] = set()
+    seen_lab_sha: set[str] = set()
     for entry in labs:
         fields(
             entry,
@@ -641,18 +658,20 @@ def validate_manifest(
         remote_p = _safe_rel_path(entry["remote_path"])
         lab_sha = hexdigest(entry["sha256"])
         integer(entry["bytes"], 1)
-        require(local_p.startswith(f"labs/{aid}/"), f"lab local_path outside labs/{aid}/")
-        fname = local_p.rsplit("/", 1)[-1]
+        lparts = local_p.split("/")
+        require(len(lparts) == 3 and lparts[0] == "labs" and lparts[1] == aid, f"lab local_path invalid: {local_p}")
         require(
-            remote_p == f"labs/{lab_sha[:16]}/{fname}",
+            remote_p == f"labs/{lab_sha[:16]}/{lparts[2]}",
             f"lab remote_path must be content-addressed labs/<sha16>/<filename>: {remote_p}",
         )
         folded_local = alias(local_p)
         folded_remote = alias(remote_p)
         require(folded_local not in seen_lab_local, f"duplicate lab local_path {local_p}")
         require(folded_remote not in seen_lab_remote, f"duplicate lab remote_path {remote_p}")
+        require(lab_sha not in seen_lab_sha, f"duplicate lab sha256 {lab_sha}")
         seen_lab_local.add(folded_local)
         seen_lab_remote.add(folded_remote)
+        seen_lab_sha.add(lab_sha)
         lab_local_paths.append(local_p)
         lab_remote_paths.append(remote_p)
 
@@ -668,20 +687,27 @@ def validate_manifest(
             idx_remote = _safe_rel_path(entry["index_remote_path"])
             idx_sha = hexdigest(entry["index_sha256"])
             integer(entry["index_bytes"], 1)
-            require(idx_local.startswith(f"labs/{aid}/"), f"lab index outside labs/{aid}/")
-            idx_fname = idx_local.rsplit("/", 1)[-1]
+            ilparts = idx_local.split("/")
             require(
-                idx_remote == f"labs/{idx_sha[:16]}/{idx_fname}",
+                len(ilparts) == 3 and ilparts[0] == "labs" and ilparts[1] == aid,
+                f"lab index local_path invalid: {idx_local}",
+            )
+            require(
+                idx_remote == f"labs/{idx_sha[:16]}/{ilparts[2]}",
                 f"lab index remote_path not content-addressed: {idx_remote}",
             )
             folded_idx_local = alias(idx_local)
             folded_idx_remote = alias(idx_remote)
             require(folded_idx_local not in seen_lab_local, f"colliding lab index local_path {idx_local}")
             require(folded_idx_remote not in seen_lab_remote, f"colliding lab index remote_path {idx_remote}")
+            require(idx_sha not in seen_lab_sha, f"colliding lab index sha256 {idx_sha}")
             seen_lab_local.add(folded_idx_local)
             seen_lab_remote.add(folded_idx_remote)
+            seen_lab_sha.add(idx_sha)
             lab_local_paths.append(idx_local)
             lab_remote_paths.append(idx_remote)
+        lab_sort_keys.append((aid, local_p))
+    require(lab_sort_keys == sorted(lab_sort_keys), "unsorted labs")
     distinct(lab_local_paths)
     distinct(lab_remote_paths)
 
@@ -690,6 +716,7 @@ def validate_manifest(
     require(type(signed_tables) is list and len(signed_tables) > 0, "invalid manifest_signed_tables")
     table_names: list[str] = []
     seen_tables: set[str] = set()
+    seen_tables_folded: set[str] = set()
     for entry in signed_tables:
         fields(entry, "table evidence_tier row_count canonical_rows_sha256")
         table = entry["table"]
@@ -703,8 +730,9 @@ def validate_manifest(
         )
         integer(entry["row_count"], 0)
         hexdigest(entry["canonical_rows_sha256"])
-        require(table not in seen_tables, f"duplicate signed table {table}")
+        require(table.casefold() not in seen_tables_folded, f"duplicate signed table {table}")
         seen_tables.add(table)
+        seen_tables_folded.add(table.casefold())
         table_names.append(table)
     require(table_names == sorted(table_names), "unsorted manifest_signed_tables")
     require(REQUIRED_SIGNED_TABLES <= seen_tables, "missing required signed tables")
@@ -713,7 +741,7 @@ def validate_manifest(
     signed_views = payload["manifest_signed_views"]
     require(type(signed_views) is list, "invalid manifest_signed_views")
     view_names: list[str] = []
-    seen_views: set[str] = set()
+    seen_views_folded: set[str] = set()
     for entry in signed_views:
         fields(entry, "view normalized_sql normalized_sql_sha256")
         view = entry["view"]
@@ -721,7 +749,7 @@ def validate_manifest(
             _text(view) and _TABLE_NAME_RE.fullmatch(view) is not None,
             f"invalid signed view name {view!r}",
         )
-        require(view not in seen_tables, f"signed view {view} collides with signed base table")
+        require(view.casefold() not in seen_tables_folded, f"signed view {view} collides with signed base table")
         norm_sql = entry["normalized_sql"]
         require(_text(norm_sql) and normalize_view_sql(norm_sql) == norm_sql, f"non-normalized SQL for {view}")
         sql_sha = hexdigest(entry["normalized_sql_sha256"])
@@ -730,8 +758,8 @@ def validate_manifest(
             f"normalized_sql_sha256 mismatch for {view}",
         )
         _validate_guard_sql(norm_sql, view)
-        require(view not in seen_views, f"duplicate signed view {view}")
-        seen_views.add(view)
+        require(view.casefold() not in seen_views_folded, f"duplicate signed view {view}")
+        seen_views_folded.add(view.casefold())
         view_names.append(view)
     require(view_names == sorted(view_names), "unsorted manifest_signed_views")
 
@@ -777,9 +805,9 @@ def _normalize_cell(value: Any) -> Any:
     t = type(value)
     if value is None or t is int or t is bool:
         return value
-    if t is str:
+    if isinstance(value, str):
         return unicodedata.normalize("NFC", value)
-    if t is float:
+    if isinstance(value, float):
         require(math.isfinite(value), "nonfinite float in signed table")
         return 0.0 if value == 0.0 else value
     if isinstance(value, Decimal):
@@ -793,8 +821,12 @@ def _normalize_cell(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_normalize_cell(item) for item in value]
     if isinstance(value, dict):
-        return {unicodedata.normalize("NFC", str(k)): _normalize_cell(v) for k, v in value.items()}
-    return value
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            require(type(k) is str, "non-string dict key in signed table")
+            out[unicodedata.normalize("NFC", k)] = _normalize_cell(v)
+        return out
+    raise Refused(f"unsupported cell type {t.__name__} in signed table")
 
 
 def canonical_table_digest(columns, rows) -> tuple[int, str]:
@@ -821,6 +853,53 @@ def canonical_table_digest(columns, rows) -> tuple[int, str]:
         hasher.update(item)
         hasher.update(b"\n")
     return len(encoded_rows), hasher.hexdigest()
+
+
+_CAST_VARCHAR_RE = re.compile(
+    r"^CAST\s*\((.+)\s+AS\s+(?:(?:VAR)?CHAR(?:\s*\(\d+\))?|TEXT|STRING)\s*\)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_COLON_CAST_RE = re.compile(
+    r"^(.+?)\s*::\s*(?:(?:VAR)?CHAR(?:\s*\(\d+\))?|TEXT|STRING)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_STRING_BODY_RE = re.compile(r"(?:[^']|'')*")
+
+
+def _unwrap_default_literal(expr: str) -> str | None:
+    """Unwrap balanced parens and VARCHAR/TEXT casts from a DuckDB column_default expression."""
+    cur = expr.strip()
+    for _ in range(16):
+        if len(cur) >= 2 and cur[0] == "(" and cur[-1] == ")":
+            depth = 0
+            balanced = True
+            in_quote = False
+            for idx, ch in enumerate(cur):
+                if ch == "'":
+                    in_quote = not in_quote
+                elif not in_quote:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0 and idx < len(cur) - 1:
+                            balanced = False
+                            break
+            if balanced and depth == 0:
+                cur = cur[1:-1].strip()
+                continue
+        matched = _CAST_VARCHAR_RE.fullmatch(cur) or _COLON_CAST_RE.fullmatch(cur)
+        if matched:
+            cur = matched.group(1).strip()
+            continue
+        break
+    if cur.casefold() == "null":
+        return None
+    if len(cur) >= 2 and cur[0] == "'" and cur[-1] == "'":
+        body = cur[1:-1]
+        if _SQL_STRING_BODY_RE.fullmatch(body):
+            return body.replace("''", "'")
+    raise Refused(f"unsupported non-literal evidence_tier default {expr!r}")
 
 
 def _is_signed_tier(tier: object) -> bool:
@@ -1073,6 +1152,21 @@ def verify_signed_database(manifest: dict[str, Any], db, *, catalog: str | None 
         cols = cols_by_table.get(table, [])
         require("evidence_tier" in cols, f"missing evidence_tier on table {table}")
         tier_idx = cols.index("evidence_tier")
+        default_expr = tier_defaults.get(table)
+        if isinstance(default_expr, str) and default_expr.strip():
+            default_tier = _unwrap_default_literal(default_expr)
+            if default_tier is not None:
+                if table in expected_tables:
+                    require(
+                        default_tier == expected_tables[table][0],
+                        f"signed table {table} has wrong evidence_tier default {default_tier!r}",
+                    )
+                else:
+                    require(not _is_signed_tier(default_tier), f"unlisted signed table default on {table}")
+                    require(
+                        default_tier in unsigned_tiers,
+                        f"invalid evidence_tier default {default_tier!r} on unsigned table {table}",
+                    )
         if table in expected_tables:
             exp_tier, exp_count, exp_sha = expected_tables[table]
             rows = db.execute(f"SELECT * FROM {rel}").fetchall()
@@ -1085,25 +1179,16 @@ def verify_signed_database(manifest: dict[str, Any], db, *, catalog: str | None 
             if exp_count > 0:
                 require(tiers == {exp_tier}, f"invalid evidence_tier on signed table {table}")
         else:
-            default_expr = tier_defaults.get(table)
-            if isinstance(default_expr, str):
-                literals = [
-                    lit.replace("''", "'")
-                    for lit in re.findall(r"'((?:[^']|'')*)'", default_expr)
-                ]
-                candidates = [*literals, default_expr.strip().strip("'\"()")]
-                for candidate in candidates:
-                    require(
-                        not _is_signed_tier(candidate),
-                        f"unlisted signed table default on {table}",
-                    )
             tiers = [row[0] for row in db.execute(f"SELECT DISTINCT evidence_tier FROM {rel}").fetchall()]
             for tier in tiers:
                 require(not _is_signed_tier(tier), f"unlisted signed table {table}")
                 require(tier in unsigned_tiers, f"invalid evidence_tier {tier!r} on unsigned table {table}")
 
-    # Verify every declared signed view AND ensure no core signed view is omitted from manifest_signed_views.
-    missing_core = (views & CORE_SIGNED_VIEWS) - set(expected_views)
+    # Verify every declared signed view AND ensure no core signed view (case-insensitive) is omitted.
+    expected_views_folded = {v.casefold() for v in expected_views}
+    missing_core = {
+        v for v in views if v.casefold() in CORE_SIGNED_VIEWS and v.casefold() not in expected_views_folded
+    }
     if missing_core:
         raise Refused(f"unlisted core signed view: {min(missing_core)}")
 
