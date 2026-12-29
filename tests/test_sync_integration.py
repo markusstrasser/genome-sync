@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -772,9 +773,12 @@ def test_a_list_that_cannot_be_written_stops_the_sync(fake_genome_sync: FakeGeno
     _write_lab_snapshot(Path(client.environment["FAKE_B2_ROOT"]), client.donor, changed)
     real, tmp = Path(client.environment["PATH"].split(":")[0]) / "uvx", tmp_path / "tmp"
     tmp.mkdir()
-    real.rename(real.with_name("uvx-real"))
+    # A path that needs quotes proves that the wrapper still reaches the real fake.
+    moved = tmp_path / 'a$case"q' / "uvx-real"
+    moved.parent.mkdir()
+    real.rename(moved)
     real.write_text(f'#!/bin/bash\ncase "$*" in *"{event}"*) for d in "$TMPDIR"/genome-download.*; do touch "$d/{name}"; chmod 400 "$d/{name}"; done ;; esac\n'
-                    f'exec "{real}-real" "$@"\n')
+                    f'exec {shlex.quote(str(moved))} "$@"\n')
     real.chmod(0o755)
     run = subprocess.run(
         [client.command, "sync", "--yes", "--jobs", "1"],

@@ -23,11 +23,15 @@ delivery_bytes = _native.delivery_bytes
 
 
 def _fake_uv(directory: Path, body: str) -> Path:
-    """Install a fake `uv` on PATH so no test ever reaches the network."""
+    """Install a fake `uv` on PATH so no test ever reaches the network.
+
+    PATH may hold only this folder. So the interpreter is absolute, and a body that
+    runs there uses Bash builtins and absolute commands. Anything else exits 127.
+    """
 
     directory.mkdir(parents=True, exist_ok=True)
     executable = directory / "uv"
-    executable.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+    executable.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
     executable.chmod(0o700)
     return executable
 
@@ -40,25 +44,33 @@ def test_source_tree_is_detected_as_a_development_checkout() -> None:
 
 def test_refresh_is_skipped_for_a_development_checkout(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
-    _fake_uv(tmp_path / "bin", f"touch {shlex.quote(str(marker))}")
+    _fake_uv(tmp_path / "bin", f": > {shlex.quote(str(marker))}")
     environment = dict(os.environ, PATH=str(tmp_path / "bin"))
     with pytest.MonkeyPatch.context() as patch:
         for name, value in environment.items():
             patch.setenv(name, value)
         patch.delenv(cli.DISABLE_VARIABLE, raising=False)
         cli._refresh_from_source()
-    assert not marker.exists()
+        assert not marker.exists()
+        # The same uv does run for an installed copy, so the marker can tell the difference.
+        patch.setattr(cli, "_is_development_checkout", lambda: False)
+        cli._refresh_from_source()
+    assert marker.exists()
 
 
 def test_refresh_is_skipped_when_explicitly_disabled(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
-    _fake_uv(tmp_path / "bin", f"touch {shlex.quote(str(marker))}")
+    _fake_uv(tmp_path / "bin", f": > {shlex.quote(str(marker))}")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", str(tmp_path / "bin"))
         patch.setenv(cli.DISABLE_VARIABLE, "1")
         patch.setattr(cli, "_is_development_checkout", lambda: False)
         cli._refresh_from_source()
-    assert not marker.exists()
+        assert not marker.exists()
+        # The same uv does run without the variable, so the marker can tell the difference.
+        patch.delenv(cli.DISABLE_VARIABLE)
+        cli._refresh_from_source()
+    assert marker.exists()
 
 
 @pytest.mark.parametrize(
@@ -68,15 +80,18 @@ def test_refresh_is_skipped_when_explicitly_disabled(tmp_path: Path) -> None:
         "echo 'fatal: unable to access' >&2; exit 128",  # GitHub unreachable
     ],
 )
-def test_refresh_failure_is_never_fatal(tmp_path: Path, body: str) -> None:
+def test_refresh_failure_is_never_fatal(tmp_path: Path, capsys, body: str) -> None:
     # The donor's data lives in B2. A GitHub problem must cost them a newer
     # client, never the ability to synchronize.
-    _fake_uv(tmp_path / "bin", body)
+    marker = tmp_path / "ran"
+    _fake_uv(tmp_path / "bin", f": > {shlex.quote(str(marker))}; {body}")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", str(tmp_path / "bin"))
         patch.delenv(cli.DISABLE_VARIABLE, raising=False)
         patch.setattr(cli, "_is_development_checkout", lambda: False)
         cli._refresh_from_source()  # must return, not raise
+    assert marker.exists()
+    assert capsys.readouterr().err.splitlines()[1:] == ["genome-sync could not update itself. The installed version runs."]
 
 
 @pytest.mark.parametrize("state", ["unread update", "withdrawal beside lab files", "damaged manifest"])
@@ -180,8 +195,8 @@ def test_a_killed_download_leaves_the_command_alone(tmp_path: Path, capsys) -> N
     assert capsys.readouterr().err.splitlines()[1:] == ["genome-sync could not update itself. The installed version runs."]
 
 
-def test_refresh_timeout_is_never_fatal(tmp_path: Path) -> None:
-    _fake_uv(tmp_path / "bin", "sleep 30")
+def test_refresh_timeout_is_never_fatal(tmp_path: Path, capsys) -> None:
+    _fake_uv(tmp_path / "bin", "exec /bin/sleep 30")
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PATH", str(tmp_path / "bin"))
         patch.delenv(cli.DISABLE_VARIABLE, raising=False)
@@ -189,7 +204,9 @@ def test_refresh_timeout_is_never_fatal(tmp_path: Path) -> None:
         patch.setattr(cli, "DOWNLOAD_LIMIT_SECONDS", 1)
         started = time.monotonic()
         cli._refresh_from_source()  # must return, not hang or raise
-        assert time.monotonic() - started < 20
+        # A uv that does not start returns at once. Only a uv that still runs reaches the limit.
+        assert 1 <= time.monotonic() - started < 20
+    assert capsys.readouterr().err.splitlines()[1:] == ["genome-sync could not update itself. The installed version runs."]
 
 
 def test_refresh_without_uv_on_path_is_never_fatal(tmp_path: Path) -> None:
