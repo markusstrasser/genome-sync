@@ -1,5 +1,6 @@
 """One signed report from both assays. The long reads carry it, and it holds only for the two releases that it names."""
 
+import ast
 import json
 import re
 import shutil
@@ -21,7 +22,7 @@ from test_sync_integration import (
     _write_results_withdrawal,
 )
 
-from genome_sync.activation import MARKER, rebind
+from genome_sync.activation import COMBINED_CASES, MARKER, rebind
 from genome_sync.journal import assay_id
 from genome_sync.reader import NotCombined, Reader
 from genome_sync.storage import Refused, SnapshotStaleWithdrawn, encode, load, sha
@@ -183,10 +184,26 @@ def ask(client, sql, *args):
                           text=True, capture_output=True, check=False)
 
 
+def test_case_numbers_match_the_engine_contract_and_the_readme():
+    root = Path(__file__).resolve().parents[1]
+    table = dict(re.findall(r"^\| (\d) \| (.+) \|$", (root / "README.md").read_text(), re.MULTILINE))
+    cases = dict(re.findall(r"(\d) (.+?)(?=, \d |$)", COMBINED_CASES))
+    assert list(table) == list(cases) == list("01234567")
+    assert all(table[n].lower().startswith(cases[n]) for n in cases)
+
+    contract = next((path for parent in root.parents
+                     if (path := parent / "genome-engine/v6/contracts/combined.py").is_file()), None)
+    if contract is None:
+        pytest.skip("no genome-engine checkout beside this one")
+    sections, = (node.value for node in ast.parse(contract.read_text()).body
+                 if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "COMBINED_SECTIONS")
+    assert f"gives every question its case: {COMBINED_CASES}. " in ast.literal_eval(sections)[0]
+
+
 def test_the_query_of_the_guide_gives_both_signed_answers(client):
     guide = text(client, "START_HERE.md")
     assert "4 one assay alone" in guide and "better answer" not in guide
-    assert "6 covered together, 7 both the same, including when neither read it" in guide
+    assert f"case_number is {COMBINED_CASES}.\n" in guide
     assert "single-assay reports for HLA types, marker gaps and repeat sizes" in guide
     assert "genome-sync query . combined" in guide and "## Compare short reads and HiFi" not in guide
     first = guide.index("    SELECT")

@@ -747,6 +747,9 @@ OFFLINE = ("Without a connection you may still use this copy if `genome-sync loc
            "Give the date of the last check and say that newer corrections may exist. "
            "Do not use it after a withdrawal notice, or while an update that genome-sync has already seen is not installed.")
 
+# Copied from COMBINED_SECTIONS in the engine's v6/contracts/combined.py. A test compares the two.
+COMBINED_CASES = ("0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay alone, "
+                  "5 another change in each, 6 covered together, 7 both the same, also if neither read it")
 
 _SV_TABLES = frozenset({"caller_sv", "caller_sv_pairs", "caller_sv_genes"})
 _EVIDENCE_GUIDE = "docs/reader/EVIDENCE.md"
@@ -1245,8 +1248,7 @@ question. That also happens where the assays differ.
     LEFT JOIN hifi_answers.main.claims h ON h.claim_id = a.hifi_claim
     WHERE a.question LIKE '%/CYP2D6'
 
-case_number is 0 withheld, 1 a finding, 2 left open, 3 the assays differ, 4 one assay alone,
-5 each assay saw another change, 6 covered together, 7 both the same, including when neither read it.
+case_number is {COMBINED_CASES}.
 The case is no signed status. In case 7 one signed
 answer or both can be refused or missing. So read both statuses, reasons and withdrawn flags. Do not settle
 the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because. Two assays

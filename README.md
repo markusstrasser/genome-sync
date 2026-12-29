@@ -146,9 +146,10 @@ with Reader(root, "combined") as both:
 | 1 | A finding |
 | 2 | Left open |
 | 3 | The assays differ |
-| 4 | One assay has the better answer |
-| 5 | Each assay saw another change |
-| 7 | No difference. One signed answer or both can still be refused or missing |
+| 4 | One assay alone |
+| 5 | Another change in each |
+| 6 | Covered together |
+| 7 | Both the same, also if neither read it. One signed answer or both can still be refused or missing |
 
 The case is no signed status, so read both statuses, reasons and withdrawn flags. `because` lists the reasons. Never settle a case by choosing one assay. Agreement of two assays is no confirmation, because they share a reference genome and a caller. What the table lacks stands only in the single assays.
 
