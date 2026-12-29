@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 from . import updates
 from .assets import _COLUMNS as _SOURCES_COLUMNS
 from .assets import REPORT_RECORDS, validate_assets
-from .changes import CHANGES_FILE
+from .changes import CHANGES_FILE, decode_changes
 from .controls import check_codec
 from .journal import (
     COUNTERS,
@@ -323,6 +323,15 @@ def bundle(root, descriptor, name, *, verify=True, referenced=None):
         "inner inventory differs from logical objects",
     )
     validate_assets(source, pins, manifest, verify=verify)
+    if verify and CHANGES_FILE in pins:
+        doc = decode_changes(read(source / CHANGES_FILE, pins[CHANGES_FILE][1]))
+        require(
+            doc["donor_id"] == donor
+            and doc["current"]["generation"] == manifest["generation"]
+            and doc["current"]["plan_sha256"] == marker["plan_sha256"]
+            and doc["current"]["genome_duckdb_sha256"] == manifest["database"]["sha256"],
+            "changes.json binding mismatch",
+        )
     value = identity(
         {
             "sample_id": sample,
@@ -494,6 +503,11 @@ def prepare(root, descriptor, name, chain):
         if path != LEASE:
             copy(source / path, folder / path, expected)
     copy(source / DB, folder / DB, manifest["database"]["sha256"])
+    from .native import verify_signed_tables
+    from .reader import _connect_readonly
+
+    with _connect_readonly(folder / DB) as db:
+        verify_signed_tables(manifest, db)
     # Allocate before sealing, under the payload writer mutex. Gaps are safe.
     counter = root / BASE / SEQUENCE
     sequence = 1 + (integer(load(counter)) if exists(counter) else 0)

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import re
 from datetime import date, datetime
+from decimal import Decimal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -53,6 +56,16 @@ REQUIRED_SIGNED_TABLES = frozenset({
     "_internal_prs",
     "_internal_withdrawals",
 })
+SIGNED_VIEWS = frozenset({
+    "_joined",
+    "claims",
+    "clinical_findings",
+    "personal_prs",
+    "assessed_scope",
+    "uncertain_items",
+    "blind_loci",
+    "withdrawn_claims",
+})
 _TABLE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ASSAY_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -66,8 +79,24 @@ def _ident(name: str) -> str:
 
 
 def _normalize_cell(value):
+    t = type(value)
+    if value is None or t is int or t is bool or t is str:
+        return value
+    if t is float:
+        require(math.isfinite(value), "nonfinite float in signed table")
+        return 0.0 if value == 0.0 else value
+    if isinstance(value, Decimal):
+        require(value.is_finite(), "nonfinite decimal in signed table")
+        digits = format(value, "f") if value else "0"
+        return digits.rstrip("0").rstrip(".") if "." in digits else digits
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
     if isinstance(value, (datetime, date)):
         return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [_normalize_cell(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _normalize_cell(v) for k, v in value.items()}
     return value
 
 
@@ -126,59 +155,143 @@ def _is_signed_tier(tier) -> bool:
     return folded == "signed" or folded.startswith("signed_") or tier in SIGNED_EVIDENCE_TIERS
 
 
-def verify_signed_tables(manifest, db, *, catalog: str | None = None) -> frozenset[str]:
-    """Enforce signed-table digests and evidence_tier boundaries on one open genome.duckdb.
+def _plan_leaves(nodes) -> list[dict]:
+    leaves: list[dict] = []
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        children = node.get("children") or []
+        if not children:
+            leaves.append(node)
+        else:
+            stack.extend(children)
+    return leaves
 
-    Returns the frozenset of verified signed base table names.
-    """
+
+def _verify_signed_view_plan(db, target_catalog: str, prefix: str, view_name: str, signed_names: frozenset[str]) -> None:
+    """Prove a signed view's physical plan scans only verified signed base tables in target_catalog.main."""
+    rows = db.execute(f"EXPLAIN (FORMAT JSON) SELECT * FROM {prefix}.{_ident(view_name)}").fetchall()
+    require(bool(rows), f"unverified signed view {view_name}")
+    plan = json.loads(rows[0][1])
+    leaves = _plan_leaves(plan)
+    require(len(leaves) > 0, f"unverified signed view {view_name}")
+    expected_prefix = f"{target_catalog}.main."
+    for leaf in leaves:
+        name = leaf.get("name")
+        extra = leaf.get("extra_info") or {}
+        require(
+            name in {"SEQ_SCAN", "INDEX_SCAN"}
+            and "Function" not in extra
+            and isinstance(extra.get("Table"), str),
+            f"unverified signed view {view_name}",
+        )
+        table_ref = extra["Table"]
+        if "." in table_ref:
+            require(table_ref.startswith(expected_prefix), f"unverified signed view {view_name}")
+            tbl = table_ref.removeprefix(expected_prefix)
+        else:
+            tbl = table_ref
+        require(tbl in signed_names, f"unverified signed view {view_name}")
+
+
+def _verify_claims_view_rows(db, prefix: str, cols_by_table: dict[str, list[str]], views: set[str]) -> None:
+    """Verify claims and clinical_findings views match verified _internal_claims/_internal_withdrawals rows."""
+    internal_cols = set(cols_by_table.get("_internal_claims", ()))
+    withdraw_cols = set(cols_by_table.get("_internal_withdrawals", ()))
+    has_wd_join = {"claim_id", "is_withdrawn"} <= withdraw_cols
+    if "claims" in views and {"claim_id", "status", "is_withdrawn"} <= internal_cols:
+        claim_cols = set(cols_by_table.get("claims", ()))
+        require({"claim_id", "status", "is_withdrawn"} <= claim_cols, "signed view claims missing columns")
+        if has_wd_join:
+            expected_sql = f"""
+                SELECT raw.claim_id,
+                       CASE WHEN blocked.claim_id IS NOT NULL OR raw.is_withdrawn THEN 'refused' ELSE raw.status END,
+                       raw.is_withdrawn OR coalesce(blocked.is_withdrawn, false)
+                FROM {prefix}._internal_claims raw
+                LEFT JOIN {prefix}._internal_withdrawals blocked USING (claim_id)
+                ORDER BY 1 NULLS FIRST, 2 NULLS FIRST, 3 NULLS FIRST
+            """
+        else:
+            expected_sql = f"""
+                SELECT claim_id, status, is_withdrawn
+                FROM {prefix}._internal_claims
+                ORDER BY 1 NULLS FIRST, 2 NULLS FIRST, 3 NULLS FIRST
+            """
+        actual_sql = f"""
+            SELECT claim_id, status, is_withdrawn
+            FROM {prefix}.claims
+            ORDER BY 1 NULLS FIRST, 2 NULLS FIRST, 3 NULLS FIRST
+        """
+        require(db.execute(actual_sql).fetchall() == db.execute(expected_sql).fetchall(), "signed view claims mismatch")
+    if "clinical_findings" in views and {"claim_id", "status", "is_withdrawn"} <= internal_cols:
+        cf_cols = set(cols_by_table.get("clinical_findings", ()))
+        require({"claim_id", "status", "is_withdrawn"} <= cf_cols, "signed view clinical_findings missing columns")
+        bad_cf = db.execute(
+            f"SELECT EXISTS (FROM {prefix}.clinical_findings "
+            "WHERE status IS DISTINCT FROM 'value' OR is_withdrawn IS DISTINCT FROM false)"
+        ).fetchone()[0]
+        require(not bad_cf, "signed view clinical_findings mismatch")
+        if has_wd_join:
+            live_sql = f"""
+                SELECT raw.claim_id FROM {prefix}._internal_claims raw
+                LEFT JOIN {prefix}._internal_withdrawals blocked USING (claim_id)
+                WHERE raw.status = 'value' AND NOT raw.is_withdrawn AND blocked.claim_id IS NULL
+            """
+        else:
+            live_sql = f"""
+                SELECT claim_id FROM {prefix}._internal_claims
+                WHERE status = 'value' AND NOT is_withdrawn
+            """
+        extra_cf = db.execute(
+            f"SELECT EXISTS (SELECT claim_id FROM {prefix}.clinical_findings EXCEPT {live_sql})"
+        ).fetchone()[0]
+        require(not extra_cf, "signed view clinical_findings mismatch")
+
+
+def verify_signed_tables(manifest, db, *, catalog: str | None = None) -> frozenset[str]:
+    """Enforce signed-table digests, signed-view confinement, schema bounds, and evidence_tier boundaries."""
     install = manifest["e_kernel"]["install"]
     expected = validate_signed_tables(install["manifest_signed_tables"])
     signed_names = frozenset(expected)
     unsigned_tiers = EVIDENCE_TIERS - SIGNED_EVIDENCE_TIERS
 
-    if catalog is None:
-        base_tables = {
-            name
-            for name, in db.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = 'main' AND table_type = 'BASE TABLE'"
-            ).fetchall()
-        }
-        prefix = "main"
-    else:
-        base_tables = {
-            name
-            for name, in db.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_catalog = ? AND table_schema = 'main' AND table_type = 'BASE TABLE'",
-                [catalog],
-            ).fetchall()
-        }
-        prefix = f"{catalog}.main"
+    target_catalog = catalog if catalog is not None else db.execute("SELECT current_database()").fetchone()[0]
+    prefix = "main" if catalog is None else f"{catalog}.main"
+
+    extra_schemas = [
+        name
+        for name, in db.execute(
+            "SELECT schema_name FROM duckdb_schemas() "
+            "WHERE database_name = ? AND NOT internal AND schema_name <> 'main'",
+            [target_catalog],
+        ).fetchall()
+    ]
+    if extra_schemas:
+        raise Refused(f"unexpected schema in database: {extra_schemas[0]}")
+
+    relation_rows = db.execute(
+        "SELECT table_name, table_type FROM information_schema.tables "
+        "WHERE table_catalog = ? AND table_schema = 'main'",
+        [target_catalog],
+    ).fetchall()
+    base_tables = {name for name, kind in relation_rows if kind == "BASE TABLE"}
+    views = {name for name, kind in relation_rows if kind == "VIEW"}
 
     require(signed_names <= base_tables, "missing signed table in database")
 
+    cols_by_table: dict[str, list[str]] = {}
+    for tbl, col in db.execute(
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_catalog = ? AND table_schema = 'main' ORDER BY table_name, ordinal_position",
+        [target_catalog],
+    ).fetchall():
+        cols_by_table.setdefault(tbl, []).append(col)
+
     for table in sorted(base_tables):
         rel = f"{prefix}.{_ident(table)}"
-        if catalog is None:
-            cols = [
-                name
-                for name, in db.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",
-                    [table],
-                ).fetchall()
-            ]
-        else:
-            cols = [
-                name
-                for name, in db.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_catalog = ? AND table_schema = 'main' AND table_name = ? "
-                    "ORDER BY ordinal_position",
-                    [catalog, table],
-                ).fetchall()
-            ]
+        cols = cols_by_table.get(table, [])
         require("evidence_tier" in cols, f"missing evidence_tier on table {table}")
         tier_idx = cols.index("evidence_tier")
         if table in signed_names:
@@ -195,6 +308,12 @@ def verify_signed_tables(manifest, db, *, catalog: str | None = None) -> frozens
             for tier in tiers:
                 require(not _is_signed_tier(tier), f"unlisted signed table {table}")
                 require(tier in unsigned_tiers, f"invalid evidence_tier {tier!r} on unsigned table {table}")
+
+    signed_views = views & SIGNED_VIEWS
+    for view_name in sorted(signed_views):
+        _verify_signed_view_plan(db, target_catalog, prefix, view_name, signed_names)
+    _verify_claims_view_rows(db, prefix, cols_by_table, signed_views)
+
     return signed_names
 
 

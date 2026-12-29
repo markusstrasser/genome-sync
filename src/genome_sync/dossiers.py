@@ -6,6 +6,7 @@ assay calls and drug sources would multiply observations and lose orphan refusal
 
 from dataclasses import dataclass
 
+from .native import SIGNED_VIEWS as _SIGNED_VIEWS
 from .storage import encode, require
 
 
@@ -15,18 +16,6 @@ def _ident(name):
 
 def _literal(value):
     return "'" + value.replace("'", "''") + "'"
-
-
-_SIGNED_VIEWS = frozenset({
-    "_joined",
-    "claims",
-    "clinical_findings",
-    "personal_prs",
-    "assessed_scope",
-    "uncertain_items",
-    "blind_loci",
-    "withdrawn_claims",
-})
 
 
 def load_unsealed(db, schema, files, manifest):
@@ -510,8 +499,8 @@ def _medication(tables):
 
 
 def _withdrawals(tables):
-    spans = ["""SELECT arm, NULL::VARCHAR AS withdrawn_id, contig AS withdrawn_chrom,
-                       lo, hi FROM temp.main._ledger_withdrawals"""]
+    spans = ["""SELECT arm, NULL::VARCHAR AS withdrawn_id, site_key AS withdrawn_site_key,
+                       contig AS withdrawn_chrom, lo, hi FROM temp.main._ledger_withdrawals"""]
     for t in tables:
         if t.layer == "answers" and t.table == "claims" and "is_withdrawn" in t.columns:
             predicate = "r.is_withdrawn"
@@ -520,7 +509,10 @@ def _withdrawals(tables):
         else:
             continue
         chrom, start, end = t.coords()
-        spans.append(f"SELECT {_literal(t.arm)}, {t.col('claim_id')}, {chrom}, {start}, {end} FROM {t.relation} r WHERE {predicate}")
+        spans.append(
+            f"SELECT {_literal(t.arm)}, {t.col('claim_id')}, NULL::VARCHAR, {chrom}, {start}, {end} "
+            f"FROM {t.relation} r WHERE {predicate}"
+        )
     return _union(spans)
 
 
@@ -555,6 +547,8 @@ def _result(tables, selects, *, coverage=False):
                        OR status='withdrawn' OR EXISTS (
                            FROM withdrawals w WHERE w.arm=assay AND (
                                w.withdrawn_id=withdrawal_id OR
+                               (layer='answers' AND starts_with(claim_id, 'site_call/')
+                                AND w.withdrawn_site_key=split_part(claim_id, '/', -1)) OR
                                (contains_call AND source_table NOT IN {_SV} AND w.withdrawn_chrom=contig
                                 AND w.lo<end0 AND w.hi>start0 {in_query}))) AS held
                 FROM matched
@@ -613,14 +607,14 @@ def install(db, sources, contexts=None, *, withdrawn_sites=None):
         if isinstance(context, dict) and context.get("unavailable"):
             db.execute("INSERT INTO temp.main._unavailable VALUES (?, ?)",
                        [arm, encode(context["unavailable"]).decode()])
-    db.execute("CREATE TEMP TABLE _ledger_withdrawals(arm VARCHAR, contig VARCHAR, lo BIGINT, hi BIGINT)")
+    db.execute("CREATE TEMP TABLE _ledger_withdrawals(arm VARCHAR, site_key VARCHAR, contig VARCHAR, lo BIGINT, hi BIGINT)")
     for arm, keys in (withdrawn_sites or {}).items():
         for site_key in sorted(keys):
             contig, pos_str, ref, _ = site_key.split(":")
             pos0 = int(pos_str)
             db.execute(
-                "INSERT INTO temp.main._ledger_withdrawals VALUES (?, ?, ?, ?)",
-                [arm, contig, pos0, pos0 + len(ref)],
+                "INSERT INTO temp.main._ledger_withdrawals VALUES (?, ?, ?, ?, ?)",
+                [arm, site_key, contig, pos0, pos0 + len(ref)],
             )
     db.execute("""
         CREATE TEMP MACRO unavailable_sources() AS TABLE

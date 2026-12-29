@@ -28,9 +28,7 @@ from .activation import (
 )
 from .journal import (
     assay_site_withdrawals,
-    ledger,
     require_current,
-    row_withdrawn_for_assays,
     site_call_withdrawn,
 )
 from .native import verify_signed_tables
@@ -138,12 +136,36 @@ class _Pin:
             "missing identity basis or sample swap",
         )
         try:
-            rows = db.execute(f"""
-                SELECT claim_id, status, reason, payload_json, is_withdrawn
-                FROM {alias}.main.claims
-                WHERE starts_with(claim_id, 'controls.fingerprint/') OR reason = 'sample_swap'
-                LIMIT 2
-            """).fetchall()
+            wd_cols = {
+                name
+                for name, in db.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_catalog = ? AND table_schema = 'main' AND table_name = '_internal_withdrawals'",
+                    [alias],
+                ).fetchall()
+            }
+            if {"claim_id", "is_withdrawn"} <= wd_cols:
+                rows = db.execute(f"""
+                    SELECT raw.claim_id,
+                           CASE WHEN blocked.claim_id IS NOT NULL OR raw.is_withdrawn
+                                THEN 'refused' ELSE raw.status END AS status,
+                           coalesce(blocked.reason, raw.reason) AS reason,
+                           CASE WHEN blocked.claim_id IS NOT NULL OR raw.is_withdrawn
+                                THEN NULL ELSE raw.payload_json END AS payload_json,
+                           (raw.is_withdrawn OR coalesce(blocked.is_withdrawn, false)) AS is_withdrawn
+                    FROM {alias}.main._internal_claims raw
+                    LEFT JOIN {alias}.main._internal_withdrawals blocked USING (claim_id)
+                    WHERE starts_with(raw.claim_id, 'controls.fingerprint/')
+                       OR coalesce(blocked.reason, raw.reason) = 'sample_swap'
+                    LIMIT 2
+                """).fetchall()
+            else:
+                rows = db.execute(f"""
+                    SELECT claim_id, status, reason, payload_json, is_withdrawn
+                    FROM {alias}.main._internal_claims
+                    WHERE starts_with(claim_id, 'controls.fingerprint/') OR reason = 'sample_swap'
+                    LIMIT 2
+                """).fetchall()
         except duckdb.Error:
             raise Refused("missing signed identity control") from None
         key = "controls.fingerprint/" + self.manifest["sample_id"]
@@ -302,7 +324,7 @@ class _Snapshot:
         self._resources = ExitStack()
         self._lab_files = []
         try:
-            self._open(destination, assays)
+            self._open(destination, assays, hifi_assay=hifi_assay)
             if hifi_windows is not None or hifi_genes or hifi_tables:
                 from .hifi_lab import install
 
@@ -360,7 +382,7 @@ class _Snapshot:
                 return alias
         return None
 
-    def _open(self, destination, assays):
+    def _open(self, destination, assays, *, hifi_assay=None):
         self._store = store = open_store(destination)
         self._assays = dict(assays)
         with store.visibility():
@@ -380,9 +402,9 @@ class _Snapshot:
         _each_assay(assays, capture)
 
         self._marked = {}
-        self._open_attached(private, assays)
+        self._open_attached(private, assays, hifi_assay=hifi_assay)
 
-    def _open_attached(self, private, assays):
+    def _open_attached(self, private, assays, *, hifi_assay=None):
         from .dossiers import install
         from .joint_evidence import install_joint_views
         from .pair_identity import verify_pair
@@ -422,6 +444,7 @@ class _Snapshot:
         sources = {}
         contexts = {}
         withdrawn_sites = {}
+        withdrawn_by_id = {}
         known_ids = frozenset(self._chain[next(reversed(self._chain))]["streams"])
         for alias, name in assays.items():
             pin = self._pins[name]
@@ -431,12 +454,17 @@ class _Snapshot:
             sources[arm] = (alias, unsealed_by_alias[alias], pin.signed_tables)
             contexts[arm] = pin.context
             per_assay = assay_site_withdrawals(pin.claims, pin.manifest["assays"], known_assay_ids=known_ids)
-            withdrawn_sites[arm] = per_assay.get(name, frozenset())
+            wd_keys = per_assay.get(name, frozenset())
+            withdrawn_sites[arm] = wd_keys
+            withdrawn_by_id[name] = wd_keys
 
         if multi:
             verify_pair(db, manifests, assays)
-            install_joint_views(db, assays, platforms)
-            install_views(db, assays, platforms)
+            install_joint_views(db, assays, platforms, withdrawn_sites=withdrawn_by_id)
+            explicit_hifi_alias = next((al for al, nm in assays.items() if nm == hifi_assay), None) if hifi_assay else None
+            install_views(
+                db, assays, platforms, hifi_alias=explicit_hifi_alias, withdrawn_sites=withdrawn_by_id,
+            )
         else:
             (only_alias,) = assays
             db.execute(f"USE {only_alias}")
@@ -584,25 +612,27 @@ class _Reader(_Snapshot):
         )
 
     def row_withdrawn(self, site_key: str, source_assays, revision_by_assay=None) -> bool:
-        """Check whether ANY contributing assay of a cross-assay row is withdrawn at `site_key`."""
+        """Check whether ANY contributing assay of a cross-assay row is withdrawn under its own ledger."""
         self._check(mode=updates.refresh(self._store, self._pins))
+        contributing = tuple(source_assays)
+        require(len(contributing) > 0, "empty source_assays")
         known_ids = frozenset(self._chain[next(reversed(self._chain))]["streams"])
-        merged_assays = {}
-        dates, entries, corrections = [], {}, {}
-        for pin in self._pins.values():
-            merged_assays.update(pin.manifest["assays"])
-            dates.append(pin.claims["as_of"])
-            for key, reason in pin.claims["entries"].items():
-                entries.setdefault(key, reason)
-            for key, edges in pin.claims["corrections"].items():
-                for old, note in edges.items():
-                    corrections.setdefault(key, {}).setdefault(old, note)
-        require(bool(dates), "no active claims")
-        merged_claims = ledger({"as_of": max(dates), "entries": entries, "corrections": corrections})
-        return row_withdrawn_for_assays(
-            merged_claims, merged_assays, site_key, source_assays,
-            revision_by_assay=revision_by_assay, known_assay_ids=known_ids,
-        )
+        revs = revision_by_assay or {}
+        for aid in contributing:
+            pin = self._pins.get(aid)
+            if pin is None:
+                pin = next((p for p in self._pins.values() if aid in p.manifest["assays"]), None)
+            require(pin is not None, f"unknown assay {aid!r}")
+            if site_call_withdrawn(
+                pin.claims,
+                pin.manifest["assays"],
+                aid,
+                site_key,
+                revision_id=revs.get(aid),
+                known_assay_ids=known_ids,
+            ):
+                return True
+        return False
 
     def _query(self, sql, parameters, deliver, *, emit=None):
         if not self._busy.acquire(blocking=False):

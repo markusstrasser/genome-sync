@@ -9,15 +9,29 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _assay_sites(alias: str, assay_id: str, platform: str | None = None) -> str:
+def _withdrawn_expr(withdrawn_keys) -> str:
+    if not withdrawn_keys:
+        return "false"
+    items = ", ".join(_literal(key) for key in sorted(withdrawn_keys))
+    return f"split_part(claim_id, '/', -1) IN ({items})"
+
+
+def _assay_sites(alias: str, assay_id: str, platform: str | None = None, withdrawn_keys=()) -> str:
     legacy = _PLATFORM_TO_LEGACY.get(platform or "", "")
     prefixes = ["'site_call/' || locus", f"'site_call/{assay_id}/' || locus"]
     if legacy:
         prefixes.append(f"'site_call/{legacy}/' || locus")
+    ledger_wd = _withdrawn_expr(withdrawn_keys)
     return f"""
         SELECT {_literal(assay_id)} AS assay_id, split_part(claim_id, '/', -1) AS locus,
-               claim_id, status, reason, refused_by, is_withdrawn, evidence_kind, evidence_key,
-               CASE WHEN status='value' AND NOT is_withdrawn AND payload_json IN ('0','1','2')
+               claim_id,
+               CASE WHEN ({ledger_wd}) THEN 'refused' ELSE status END AS status,
+               CASE WHEN ({ledger_wd}) THEN coalesce(reason, 'withdrawn') ELSE reason END AS reason,
+               refused_by,
+               (is_withdrawn OR ({ledger_wd})) AS is_withdrawn,
+               evidence_kind, evidence_key,
+               CASE WHEN status='value' AND NOT is_withdrawn AND NOT ({ledger_wd})
+                         AND payload_json IN ('0','1','2')
                     THEN payload_json::INTEGER END AS copies,
                caveat
         FROM {alias}.main.claims
@@ -25,15 +39,20 @@ def _assay_sites(alias: str, assay_id: str, platform: str | None = None) -> str:
     """
 
 
-def _sites(arm: str, assay_id: str | None = None) -> str:
+def _sites(arm: str, assay_id: str | None = None, withdrawn_keys=()) -> str:
     aid = assay_id or arm
     legacy = arm.upper()
+    ledger_wd = _withdrawn_expr(withdrawn_keys)
     return f"""
         SELECT split_part(claim_id, '/', -1) AS locus, claim_id AS {arm}_claim_id,
-               status AS {arm}_status, reason AS {arm}_reason, refused_by AS {arm}_refused_by,
-               is_withdrawn AS {arm}_is_withdrawn, evidence_kind AS {arm}_evidence_kind,
+               CASE WHEN ({ledger_wd}) THEN 'refused' ELSE status END AS {arm}_status,
+               CASE WHEN ({ledger_wd}) THEN coalesce(reason, 'withdrawn') ELSE reason END AS {arm}_reason,
+               refused_by AS {arm}_refused_by,
+               (is_withdrawn OR ({ledger_wd})) AS {arm}_is_withdrawn,
+               evidence_kind AS {arm}_evidence_kind,
                evidence_key AS {arm}_evidence_key,
-               CASE WHEN status='value' AND NOT is_withdrawn AND payload_json IN ('0','1','2')
+               CASE WHEN status='value' AND NOT is_withdrawn AND NOT ({ledger_wd})
+                         AND payload_json IN ('0','1','2')
                     THEN payload_json::INTEGER END AS {arm}_copies,
                caveat AS {arm}_caveat
         FROM {arm}.main.claims
@@ -78,12 +97,14 @@ def _screens(arm: str, assay_id: str | None = None) -> str:
     """
 
 
-def install_joint_views(db, aliases=None, platforms=None):
+def install_joint_views(db, aliases=None, platforms=None, *, withdrawn_sites=None):
     """Compare immutable snapshots across any N attached assays (and legacy sr/hifi pair views when named sr+hifi)."""
     alias_map = aliases or {"sr": "sr", "hifi": "hifi"}
     plat_map = platforms or {}
+    wd_map = withdrawn_sites or {}
     unions = "\nUNION ALL\n".join(
-        _assay_sites(alias, aid, plat_map.get(alias)) for alias, aid in alias_map.items()
+        _assay_sites(alias, aid, plat_map.get(alias), wd_map.get(aid, ()))
+        for alias, aid in alias_map.items()
     )
     db.execute(f"""
         CREATE TEMP VIEW assay_site_calls AS
@@ -116,7 +137,8 @@ def install_joint_views(db, aliases=None, platforms=None):
         CREATE TEMP VIEW pair_site_calls AS
         WITH calls AS (
             SELECT *, string_split(locus, ':') AS parts
-            FROM ({_sites('sr', sr_id)}) FULL JOIN ({_sites('hifi', hifi_id)}) USING (locus)
+            FROM ({_sites('sr', sr_id, wd_map.get(sr_id, ()))})
+            FULL JOIN ({_sites('hifi', hifi_id, wd_map.get(hifi_id, ()))}) USING (locus)
         )
         SELECT 'unsealed' AS layer, parts[1] AS contig, parts[2]::BIGINT AS start0,
                concat_ws(':', contig, start0+1, parts[3], parts[4]) AS allele_key,
@@ -131,7 +153,9 @@ def install_joint_views(db, aliases=None, platforms=None):
         ), spans AS (
             SELECT gene, assay, claim_id, (payload->'counts')::BIGINT[] AS counts,
                    unnest((payload->'intervals')::VARCHAR[][]) AS span
-            FROM scopes WHERE (payload->>'assay') IN (assay, {_literal(sr_id)}, {_literal(hifi_id)})
+            FROM scopes
+            WHERE (assay = 'SR' AND (payload->>'assay') IN ('SR', {_literal(sr_id)}))
+               OR (assay = 'HIFI' AND (payload->>'assay') IN ('HIFI', {_literal(hifi_id)}))
         ), positions AS (
             SELECT *, span[1] AS contig, span[2]::BIGINT AS lo, span[3]::BIGINT AS hi,
                    span[4] AS state, hi-lo AS n,

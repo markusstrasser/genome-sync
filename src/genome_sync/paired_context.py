@@ -39,17 +39,31 @@ def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def install_views(db, aliases=None, platforms=None):
+def _allele_keys_from_sites(site_keys) -> list[str]:
+    result = []
+    for key in sorted(site_keys):
+        contig, pos0, ref, alt = key.split(":")
+        result.append(f"{contig}:{int(pos0) + 1}:{ref}:{alt}")
+    return result
+
+
+def install_views(db, aliases=None, platforms=None, *, hifi_alias=None, withdrawn_sites=None):
     """Use only standalone carried HiFi observations after withdrawal filtering (single genome.duckdb per assay)."""
     alias_map = aliases or {"sr": "sr", "hifi": "hifi"}
     plat_map = platforms or {}
-    hifi_alias = "hifi" if "hifi" in alias_map else next(
-        (alias for alias, plat in plat_map.items() if plat == "pacbio_hifi"),
-        None,
-    )
-    if hifi_alias is None:
-        return
-    hifi_id = alias_map[hifi_alias]
+    if hifi_alias is not None:
+        if hifi_alias not in alias_map:
+            return
+        selected_hifi = hifi_alias
+    elif "hifi" in alias_map:
+        selected_hifi = "hifi"
+    else:
+        hifi_candidates = [alias for alias, plat in plat_map.items() if plat == "pacbio_hifi"]
+        # Never choose an arbitrary HiFi assay by argument order when 2+ HiFi assays are open.
+        if len(hifi_candidates) != 1:
+            return
+        selected_hifi = hifi_candidates[0]
+    hifi_id = alias_map[selected_hifi]
     attached = list(alias_map)
     placeholders = ", ".join("?" for _ in attached)
     tables = set(db.execute(
@@ -57,9 +71,25 @@ def install_views(db, aliases=None, platforms=None):
         f"WHERE table_catalog IN ({placeholders}) AND table_schema='main'",
         attached,
     ).fetchall())
-    if (hifi_alias, "observed_alleles") not in tables:
+    if (selected_hifi, "observed_alleles") not in tables:
         return
-    search_order = [hifi_alias, *(a for a in attached if a != hifi_alias)]
+    wd_alleles = _allele_keys_from_sites((withdrawn_sites or {}).get(hifi_id, ()))
+    wd_filter = (
+        f"WHERE h.allele_key NOT IN ({', '.join(_literal(k) for k in wd_alleles)})"
+        if wd_alleles
+        else ""
+    )
+    claim_cols = {
+        name
+        for name, in db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_catalog = ? AND table_schema = 'main' AND table_name = 'claims'",
+            [selected_hifi],
+        ).fetchall()
+    }
+    not_withdrawn_claim = " AND NOT coalesce(c.is_withdrawn, false)" if "is_withdrawn" in claim_cols else ""
+    other_sorted = sorted((a for a in attached if a != selected_hifi), key=lambda a: alias_map[a])
+    search_order = [selected_hifi, *other_sorted]
     for view, (pack, fields) in _LOOKUPS.items():
         # Choose a whole pack. A hole in one release never borrows from another.
         sources = (pack,)
@@ -85,9 +115,10 @@ def install_views(db, aliases=None, platforms=None):
                         ELSE c.caveat END AS hifi_caveat,
                    '{reference}' AS reference_table, r.allele_key IS NOT NULL AS has_reference_row,
                    {fields}
-            FROM {hifi_alias}.main.observed_alleles h
+            FROM {selected_hifi}.main.observed_alleles h
             LEFT JOIN {rows} r ON h.allele_key = r.allele_key
-            LEFT JOIN {hifi_alias}.main.claims c ON c.rule_class = 'site_call' AND c.claim_id IN (
+            LEFT JOIN {selected_hifi}.main.claims c ON c.rule_class = 'site_call' AND c.claim_id IN (
                 'site_call/' || {_LOCUS}, 'site_call/HIFI/' || {_LOCUS},
-                {_literal(f"site_call/{hifi_id}/")} || {_LOCUS})
+                {_literal(f"site_call/{hifi_id}/")} || {_LOCUS}){not_withdrawn_claim}
+            {wd_filter}
         """)

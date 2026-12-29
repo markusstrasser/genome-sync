@@ -555,6 +555,10 @@ def admit(state, assay, candidate, chain, binding=None):
             old = entry["streams"].get(assay, {}).get("reserved")
             if old and old["plan_sha256"] == candidate["plan_sha256"]:
                 require(
+                    prior is not None and prior["plan_sha256"] == candidate["plan_sha256"],
+                    "older plan",
+                )
+                require(
                     candidate["completion_sha256"] != old["completion_sha256"]
                     and candidate["manifest_sha256"] != old["manifest_sha256"],
                     "repeated completion or manifest",

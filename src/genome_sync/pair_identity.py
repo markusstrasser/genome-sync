@@ -40,37 +40,40 @@ def _panel(db):
     """)
 
 
-def _span_filter(db, alias, assay_id, platform):
+def _table_assay_filter(db, alias, table, assay_id, platform, row_alias):
     cols = {
         name
         for name, in db.execute(
             "SELECT column_name FROM information_schema.columns "
-            "WHERE table_catalog = ? AND table_schema = 'main' AND table_name = 'callable_spans'",
-            [alias],
+            "WHERE table_catalog = ? AND table_schema = 'main' AND table_name = ?",
+            [alias, table],
         ).fetchall()
     }
     if "assay_id" in cols:
-        return "s.assay_id = ? AND s.callable", [assay_id]
+        return f"{row_alias}.assay_id = ?", [assay_id]
     if "modality" in cols:
         legacy = _PLATFORM_TO_LEGACY.get(platform, platform)
-        return "s.modality IN (?, ?, ?) AND s.callable", [platform, legacy, assay_id]
-    return "s.callable", []
+        return f"{row_alias}.modality IN (?, ?, ?)", [platform, legacy, assay_id]
+    return "true", []
 
 
 def _calls(db, alias, assay_id, platform):
     # Only a positive, unoccupied, callable interval supplies zero. The ingest
     # subtracts raw and normalized footprints, masks and withdrawn references.
     # Require a unique, biallelic PASS SNV with the audited disposition for ALT.
-    span_where, span_params = _span_filter(db, alias, assay_id, platform)
+    span_cond, span_params = _table_assay_filter(db, alias, "callable_spans", assay_id, platform, "s")
+    rec_cond, rec_params = _table_assay_filter(db, alias, "record_alleles", assay_id, platform, "r")
+    disp_cond, disp_params = _table_assay_filter(db, alias, "base_dispositions", assay_id, platform, "b")
     db.execute(f"""
         CREATE TEMP TABLE {alias}_fingerprint AS
         WITH spans AS MATERIALIZED (
             SELECT s.contig, start0, end0 FROM {alias}.main.callable_spans s
             SEMI JOIN pair_windows w ON s.contig=w.contig AND start0<=hi AND end0>lo
-            WHERE {span_where}
+            WHERE {span_cond} AND s.callable
         ), records AS MATERIALIZED (
             SELECT r.* FROM {alias}.main.record_alleles r
             SEMI JOIN pair_windows w ON r.contig=w.contig AND raw_start0<=hi AND raw_end0>lo
+            WHERE {rec_cond}
         ), hits AS (
             SELECT p.allele_key, p.contig, r.record_ordinal,
                    CASE WHEN r.allele_key=p.allele_key AND r.raw_start0=p.pos0 AND r.raw_end0=p.pos0+1
@@ -94,10 +97,10 @@ def _calls(db, alias, assay_id, platform):
         )
         SELECT allele_key, dose FROM unique_calls
         WHERE dose=0 OR (dose>0 AND allele_key IN (
-            SELECT allele_key FROM {alias}.main.base_dispositions
-            WHERE call_state='carried' AND event_member IS FALSE AND unsettled_reason IS NULL
+            SELECT b.allele_key FROM {alias}.main.base_dispositions b
+            WHERE {disp_cond} AND b.call_state='carried' AND b.event_member IS FALSE AND b.unsettled_reason IS NULL
         ))
-    """, span_params)
+    """, [*span_params, *rec_params, *disp_params])
 
 
 def _binding_for(manifest, alias, assay_id=None):

@@ -139,6 +139,7 @@ def _report_items(raw, expected_assays, index_digest):
                 for p in paragraphs),
         "invalid report items",
     )
+    hexdigest(items.get("layout_sha256"))
     require(items.get("assays") == expected_assays, "report items of another assay")
     require(not any(item.get("kind") == "legacy" for item in _nested(paragraphs)), "legacy report items")
     sections = [p for p in paragraphs if p["section"] == "evidence_index"]
