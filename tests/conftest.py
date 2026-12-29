@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import atexit
 import ctypes
 import errno
 import fcntl
@@ -13,7 +12,6 @@ import shlex
 import shutil
 import stat
 import sys
-import tempfile
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -32,16 +30,11 @@ FAKES = pytest.StashKey[Path]()
 CLEAN_EXIT = pytest.StashKey[bool]()
 
 _ACTIVE_CONFIG: pytest.Config | None = None
-_FALLBACK_FAKES: Path | None = None
-_IN_PYTEST = False
-_CLEAN_PYTEST_EXIT = False
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    global _ACTIVE_CONFIG, _IN_PYTEST, _CLEAN_PYTEST_EXIT
+    global _ACTIVE_CONFIG
     _ACTIVE_CONFIG = config
-    _IN_PYTEST = True
-    _CLEAN_PYTEST_EXIT = False
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -69,13 +62,11 @@ def pytest_configure_node(node) -> None:
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int | pytest.ExitCode) -> None:
-    global _CLEAN_PYTEST_EXIT
     passed = session.testsfailed == 0 and exitstatus in (
         pytest.ExitCode.OK,
         pytest.ExitCode.NO_TESTS_COLLECTED,
     )
     session.config.stash[CLEAN_EXIT] = passed
-    _CLEAN_PYTEST_EXIT = passed
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
@@ -277,7 +268,11 @@ FAKE_UV = """#!/bin/bash
 if [ $# -ge 2 ] && [ "$1" = tool ] && [ "$2" = install ]; then
   root="${FAKE_B2_ROOT:-}"
   while [ "${root%/}" != "$root" ]; do root="${root%/}"; done
-  [ -n "$root" ] && touch "${root%/*}/self-update-attempted"
+  if [ -n "$root" ]; then
+    parent="${root%/*}"
+    [ "$parent" = "$root" ] && parent=.
+    : >> "${parent}/self-update-attempted"
+  fi
   echo "self-update forbidden in offline tests" >&2
   exit 1
 fi
@@ -299,26 +294,21 @@ exec /bin/sleep "$@"
 """
 
 
-def _populate_fake_tools(folder: Path) -> Path:
+def _populate_fake_tools(folder: Path, *, read_only: bool = True) -> Path:
     (folder / "b2.py").write_text(FAKE_B2, encoding="utf-8")
     full_fake = shlex.join([sys.executable, "-I", "-S", str(folder / "b2.py")])
     _write_executable(folder / "uvx", f'{FAKE_UVX}exec {full_fake} "$@"\n')
     _write_executable(folder / "uv", FAKE_UV)
     _write_executable(folder / "sleep", FAKE_SLEEP)
-    for path in folder.iterdir():
-        # A test that writes through its link must fail instead of changing the fake of its neighbours.
-        path.chmod(path.stat().st_mode & ~0o222)
+    if read_only:
+        for path in folder.iterdir():
+            # A test that writes through its link must fail instead of changing the fake of its neighbours.
+            path.chmod(path.stat().st_mode & ~0o222)
     return folder
 
 
-def _cleanup_fallback_fakes() -> None:
-    if _FALLBACK_FAKES is not None and ((not _IN_PYTEST) or _CLEAN_PYTEST_EXIT):
-        shutil.rmtree(_FALLBACK_FAKES, ignore_errors=True)
-
-
-def _fake_tools() -> Path:
-    """Write the fake executables once per worker/session inside basetemp so retained dirs never dangle."""
-    global _FALLBACK_FAKES
+def _fake_tools() -> Path | None:
+    """Write the fake executables once per pytest worker inside basetemp; standalone callers populate directly."""
     config = _ACTIVE_CONFIG
     if config is not None:
         if FAKES in config.stash and config.stash[FAKES].exists():
@@ -328,11 +318,7 @@ def _fake_tools() -> Path:
             folder = factory.mktemp(f"fake-tools-{uuid.uuid4().hex[:8]}", numbered=False)
             config.stash[FAKES] = _populate_fake_tools(folder)
             return config.stash[FAKES]
-    if _FALLBACK_FAKES is None or not _FALLBACK_FAKES.exists():
-        folder = Path(tempfile.mkdtemp(prefix="genome-sync-fakes-"))
-        _FALLBACK_FAKES = _populate_fake_tools(folder)
-        atexit.register(_cleanup_fallback_fakes)
-    return _FALLBACK_FAKES
+    return None
 
 
 @pytest.fixture(scope="session")
@@ -510,8 +496,11 @@ def make_fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     tools = _fake_tools()
-    for name in ("uvx", "uv", "sleep"):
-        (fake_bin / name).symlink_to(tools / name)
+    if tools is None:
+        _populate_fake_tools(fake_bin, read_only=False)
+    else:
+        for name in ("uvx", "uv", "sleep"):
+            (fake_bin / name).symlink_to(tools / name)
 
     project_command = Path(os.environ["VIRTUAL_ENV"]) / "bin" / "genome-sync"
     home = tmp_path / "home"

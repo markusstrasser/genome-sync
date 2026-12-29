@@ -326,3 +326,46 @@ def test_console_process_receives_signals_after_exec(tmp_path: Path) -> None:
     finally:
         if process.poll() is None:
             process.kill()
+
+
+def test_standalone_fake_tools_survive_child_process_exit(tmp_path: Path) -> None:
+    tests_dir = Path(__file__).resolve().parent
+    work = tmp_path / "standalone"
+    work.mkdir()
+    script = (
+        "import sys; from pathlib import Path; "
+        f"sys.path.insert(0, {str(tests_dir)!r}); "
+        "import conftest; "
+        f"conftest.make_fake_genome_sync(Path({str(work)!r}))"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)
+    for name in ("uv", "uvx", "sleep"):
+        tool = work / "bin" / name
+        assert tool.is_file() and not tool.is_symlink()
+    env = {"FAKE_B2_ROOT": str(work / "remote"), "PATH": "/usr/bin:/bin"}
+    uv_res = subprocess.run(
+        [work / "bin" / "uv", "run", "status", "unused1", "unused2"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "credential_present=true" in uv_res.stdout
+    uvx_res = subprocess.run(
+        [work / "bin" / "uvx", "b2", "account", "authorize"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert uvx_res.returncode == 0
+    trap = subprocess.run(
+        [work / "bin" / "uv", "tool", "install"],
+        env={"FAKE_B2_ROOT": str(work / "remote"), "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert trap.returncode == 1
+    assert "self-update forbidden" in trap.stderr
+    assert (work / "self-update-attempted").is_file()
