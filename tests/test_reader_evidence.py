@@ -17,9 +17,16 @@ from test_native_activation import (
 )
 from test_sync_integration import _encoded, _manifest, _plain
 
-from genome_sync.assets import validate_assets
+from genome_sync.assets import _report_items, validate_assets
 from genome_sync.reader import Reader, verify
-from genome_sync.storage import SELECTOR, Refused, SnapshotStaleWithdrawn, encode, sha
+from genome_sync.storage import (
+    SELECTOR,
+    Refused,
+    SnapshotStaleWithdrawn,
+    decode,
+    encode,
+    sha,
+)
 
 # Two questions that DuckDB 2.0.1 answers with 0 and with 20, 20 unless two of its steps are off. They need stored tables.
 FAULTS = {
@@ -81,15 +88,44 @@ def report(tmp_path, *, defect="", withdrawals: dict[str, Any] = EMPTY, mode="SR
             "tables": {},
         }
     )
-    files.update({name: b"{}" for name in ("claim_manifest.json", "claim_manifest.sig.json", "report_items.json")})
+    files.update({name: b"{}" for name in ("claim_manifest.json", "claim_manifest.sig.json")})
     files["agent_index.json"] = index
-    digest = sha(b"another") if defect == "index" else sha(index)
-    files["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {digest}\n".encode()
+    bind_report(files, mode)
+    if defect == "index":
+        files["report_items.json"] = report_items(sha(b"another"), mode)
+    if defect == "items_missing":
+        del files["report_items.json"]
+    if defect == "items_assay":
+        files["report_items.json"] = report_items(sha(index), "HIFI" if mode == "SR" else "SR")
+    if defect == "items_legacy":
+        files["report_items.json"] = report_items(sha(index), mode, extra=[{"id": "old", "kind": "legacy", "text": "prose"}])
     if defect == "missing":
         del files["donor.duckdb"]
     if defect == "digest":
         files["donor.duckdb"] = b"[]"
     return [_plain(name, data) for name, data in files.items()]
+
+
+def report_items(index_digest, assay="SR", *, extra=(), **index_changes):
+    """The typed report-items/v1 document of a report written beside the evidence index with INDEX_DIGEST."""
+    index = {"evidence_basis": "unsigned", "id": "index", "kind": "index", "status": "value",
+             "terms": {"file": "agent_index.json", "sha256": index_digest}} | index_changes
+    return encode({
+        "layout_sha256": sha(b"layout"),
+        "paragraphs": [
+            {"items": [{"id": "finding", "kind": "finding", "members": list(extra)}], "section": "findings"},
+            {"items": [index, {"id": "note", "kind": "note"}], "section": "evidence_index"},
+        ],
+        "report": assay,
+        "schema_version": "report-items/v1",
+    }, wire=True)
+
+
+def bind_report(files, assay="SR"):
+    """Write the report and its items beside the current agent_index.json in FILES."""
+    digest = sha(files["agent_index.json"])
+    files["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {digest}\n".encode()
+    files["report_items.json"] = report_items(digest, assay)
 
 
 @pytest.mark.parametrize("defect", ["", "absent", "old_store", "knowledge", "journal", "duplicate"])
@@ -257,6 +293,9 @@ def test_catalog_packed_queries_check_one_snapshot_before_and_after(fake_genome_
         ("old", "report generation mismatch"),
         ("store", "report generation mismatch"),
         ("index", "report index mismatch"),
+        ("items_missing", "incomplete report"),
+        ("items_assay", "report items of another assay"),
+        ("items_legacy", "legacy report items"),
         ("missing", "report membership mismatch"),
         ("digest", "report file mismatch"),
     ],
@@ -269,6 +308,65 @@ def test_mixed_report_cannot_replace_the_previous_generation(fake_genome_sync, t
     package(client, fixture, 2, extra=report(tmp_path, defect=defect))
     sync(client, fail=reason)
     assert held(client.destination) == 1
+
+
+def _changed(doc, path, value):
+    """A copy of DOC with VALUE at PATH (keys and list indexes); a value of KeyError removes the key."""
+    doc = decode(encode(doc, wire=True))
+    *parents, last = path
+    node = doc
+    for step in parents:
+        node = node[step]
+    if value is KeyError:
+        del node[last]
+    else:
+        node[last] = value
+    return doc
+
+
+INDEX = sha(b"index")
+GOOD_ITEMS = decode(report_items(INDEX))
+LEGACY = {"id": "old", "kind": "legacy", "text": "prose"}
+FINDING, EVIDENCE = ("paragraphs", 0, "items"), ("paragraphs", 1, "items")
+
+
+@pytest.mark.parametrize("doc,reason", [
+    (b"not json", "invalid JSON"),
+    ([], "invalid report items"),
+    (_changed(GOOD_ITEMS, ("schema_version",), "report-items/v0"), "invalid report items"),
+    (_changed(GOOD_ITEMS, ("paragraphs",), KeyError), "invalid report items"),
+    (_changed(GOOD_ITEMS, ("paragraphs", 1, "items"), {}), "invalid report items"),
+    (_changed(GOOD_ITEMS, ("paragraphs", 1, "section"), None), "invalid report items"),
+    (_changed(GOOD_ITEMS, ("report",), "COMBINED"), "report items of another assay"),
+    (_changed(GOOD_ITEMS, ("report",), KeyError), "report items of another assay"),
+    (_changed(GOOD_ITEMS, (*FINDING, 0, "members"), [{"members": [LEGACY]}]), "legacy report items"),
+    (_changed(GOOD_ITEMS, (*FINDING, 0), LEGACY), "legacy report items"),
+    (_changed(GOOD_ITEMS, ("paragraphs", 1, "section"), "findings"), "report index mismatch"),
+    (_changed(GOOD_ITEMS, ("paragraphs", 0, "section"), "evidence_index"), "report index mismatch"),
+    (_changed(GOOD_ITEMS, (*EVIDENCE, 1), GOOD_ITEMS["paragraphs"][1]["items"][0]), "report index mismatch"),
+    (_changed(GOOD_ITEMS, (*EVIDENCE, 0, "status"), "refused"), "report index mismatch"),
+    (_changed(GOOD_ITEMS, (*EVIDENCE, 0, "evidence_basis"), "signed"), "report index mismatch"),
+    (_changed(GOOD_ITEMS, (*EVIDENCE, 0, "terms", "file"), "donor.duckdb"), "report index mismatch"),
+    (_changed(GOOD_ITEMS, (*EVIDENCE, 0, "terms", "sha256"), sha(b"another")), "report index mismatch"),
+    (_changed(GOOD_ITEMS, (*EVIDENCE, 0, "terms", "extra"), "x"), "report index mismatch"),
+], ids=["bytes", "list", "schema", "no-paragraphs", "items-object", "no-section", "combined", "no-report",
+        "nested-legacy", "legacy", "no-index", "two-index-sections", "two-index-items", "refused-index",
+        "signed-index", "other-file", "other-digest", "extra-term"])
+def test_report_items_bind_assay_and_evidence_index(doc, reason):
+    _report_items(encode(GOOD_ITEMS, wire=True), "SR", INDEX)
+    with pytest.raises(Refused, match=reason):
+        _report_items(doc if isinstance(doc, bytes) else encode(doc, wire=True), "SR", INDEX)
+
+
+def test_report_prose_is_never_searched(fake_genome_sync, tmp_path):
+    """The items bind the index. Report text naming another index (or none) is pinned bytes only."""
+    client = fake_genome_sync
+    fixture = make_delivery(tmp_path / "kernel")
+    files = {entry["path"]: data for entry, data in report(tmp_path)}
+    files["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(b'another')}\n".encode()
+    package(client, fixture, 1, extra=[_plain(name, data) for name, data in files.items()])
+    sync(client)
+    assert verify(client.destination, ASSAY)["generation"] == 1
 
 
 def test_catalog_must_belong_to_this_sample(fake_genome_sync, tmp_path):
@@ -388,9 +486,7 @@ def test_survey_ranker_profile_accepted_and_pinned(fake_genome_sync, tmp_path):
     index_obj["files"]["survey_ranker_profile.json"] = sha(profile)
     file_map["survey_ranker_profile.json"] = profile
     file_map["agent_index.json"] = encode(index_obj)
-    file_map["donor_report.txt"] = (
-        f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(file_map['agent_index.json'])}\n".encode()
-    )
+    bind_report(file_map)
     extra = [_plain(name, data) for name, data in file_map.items()]
     package(client, fixture, 1, extra=extra)
     sync(client)
@@ -411,8 +507,6 @@ def test_survey_ranker_profile_accepted_and_pinned(fake_genome_sync, tmp_path):
     unlisted_idx["files"]["unexpected.json"] = sha(b"{}")
     unlisted["unexpected.json"] = b"{}"
     unlisted["agent_index.json"] = encode(unlisted_idx)
-    unlisted["donor_report.txt"] = (
-        f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(unlisted['agent_index.json'])}\n".encode()
-    )
+    bind_report(unlisted)
     package(client, fixture, 3, extra=[_plain(name, data) for name, data in unlisted.items()])
     sync(client, fail="invalid evidence inventory")

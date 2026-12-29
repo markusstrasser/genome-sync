@@ -1726,7 +1726,7 @@ def test_install_v4_rejects_raw_paths_and_v3_records(delivery_bytes):
     ids=["none", "sv-only", "sv-and-genes", "all-three"],
 )
 def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync, delivery_bytes, tmp_path, tables):
-    from test_reader_evidence import report
+    from test_reader_evidence import bind_report, report
 
     client = fake_genome_sync
     files = report(tmp_path)
@@ -1742,7 +1742,7 @@ def test_start_page_obeys_r2_a4_for_labs_catalog_and_sv_tables(fake_genome_sync,
         index["files"]["donor.duckdb"] = sha(new_db)
         new_index = encode(index)
         by_name["agent_index.json"] = new_index
-        by_name["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {sha(new_index)}\n".encode()
+        bind_report(by_name)
         files = [_plain(k, v) for k, v in by_name.items()]
     package(client, delivery_bytes, 1, extra=files)
     result = _run(client, "--dest", str(client.destination), "--yes", client.donor)

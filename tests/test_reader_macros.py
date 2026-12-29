@@ -11,7 +11,7 @@ import test_combined_report as combined
 from conftest import clone, clone_file, make_fake_genome_sync, once
 from test_native_activation import ASSAY, make_delivery, package, sync
 from test_paired_reader import LR
-from test_reader_evidence import report
+from test_reader_evidence import bind_report, report
 from test_sync_integration import _manifest, _plain, _write_results_withdrawal
 
 from genome_sync.activation import open_store, target
@@ -304,8 +304,7 @@ def _build_release(root):
     for key in (CATALOG, "unsealed/manifest.json"):
         index["files"][key] = sha(assets[key])
     assets["agent_index.json"] = encode(index)
-    digest = sha(assets["agent_index.json"])
-    assets["donor_report.txt"] = f"Evidence index · agent_index.json · unsigned · SHA-256 {digest}\n".encode()
+    bind_report(assets)
     package(client, (objects, manifest, target), 1, extra=[_plain(k, v) for k, v in assets.items()])
     sync(client)
 

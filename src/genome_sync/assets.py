@@ -168,8 +168,41 @@ def validate_assets(source, pins, manifest, *, verify=True):
     require(supplied == _REPORT | expected.keys(), "report membership mismatch")
     for name, pin in expected.items():
         require(pins[name][1] == hexdigest(pin), "report file mismatch")
-    report = read(source / "donor_report.txt", pins["donor_report.txt"][1])
+    read(source / "donor_report.txt", pins["donor_report.txt"][1])  # Pinned bytes only. The prose is never searched.
+    _report_items(read(source / "report_items.json", pins["report_items.json"][1]), manifest["primary_assay"], digest)
+
+
+def _report_items(raw, assay, index_digest):
+    """The typed items the report was rendered from name its assay and the evidence index it was written beside."""
+    items = decode(raw)
+    paragraphs = items.get("paragraphs") if isinstance(items, dict) else None
     require(
-        ("Evidence index · agent_index.json · unsigned · SHA-256 " + digest).encode() in report.splitlines(),
+        isinstance(paragraphs, list)
+        and items.get("schema_version") == "report-items/v1"
+        and all(isinstance(p, dict) and isinstance(p.get("section"), str) and isinstance(p.get("items"), list)
+                for p in paragraphs),
+        "invalid report items",
+    )
+    require(items.get("report") == assay, "report items of another assay")
+    require(not any(item.get("kind") == "legacy" for item in _nested(paragraphs)), "legacy report items")
+    sections = [p for p in paragraphs if p["section"] == "evidence_index"]
+    indexes = [item for p in sections for item in p["items"] if isinstance(item, dict) and item.get("kind") == "index"]
+    require(len(sections) == 1 and len(indexes) == 1, "report index mismatch")
+    (index,) = indexes
+    require(
+        index.get("status") == "value"
+        and index.get("evidence_basis") == "unsigned"
+        and index.get("terms") == {"file": "agent_index.json", "sha256": index_digest},
         "report index mismatch",
     )
+
+
+def _nested(value):
+    """Every JSON object inside VALUE, at any depth."""
+    if isinstance(value, dict):
+        yield value
+        value = value.values()
+    elif not isinstance(value, list):
+        return
+    for child in value:
+        yield from _nested(child)
