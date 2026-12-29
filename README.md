@@ -79,7 +79,7 @@ Check scope, evidence, missingness, dependencies and withdrawal status before ci
 
 ## Look up a gene, medication or interval
 
-`DonorView` and `Reader` are two names for the same reader. The CLI, Python reader and `PairedReader` all install these temporary table macros. Each call uses the current snapshot and preserves duplicate source rows.
+`DonorView` and `Reader` are two names for the same reader. The CLI, Python reader and `PairedReader` all install these temporary table macros. Dossiers omit mirror views and collapse exact duplicates within each source and assay. Query the attached tables directly for raw rows.
 
 ```python
 from genome_sync.reader import DonorView
@@ -92,13 +92,14 @@ with DonorView(root, "shortread") as view:  # or "combined" for the current repo
 
 | Positional call | Matching rule |
 | --- | --- |
-| `gene_dossier(gene_name)` | Case-insensitive whole gene symbols, including gene lists, annotated alleles, linked claims, transcript IDs and named caller regions. |
-| `medication_dossier(drug_name)` | Case-insensitive literal substring, including medication names in signed links, catalog guidance and drug-response annotations. Follows required genes even when the link is refused. Read all matches and blockers before interpreting a recommendation. |
+| `gene_dossier(gene_name)` | Case-insensitive whole gene symbols, including gene lists, annotated alleles, linked claims, transcript IDs and named caller regions. Combined cases and signed claims precede caller and exploratory evidence. Callable span counts are grouped by assay and state. |
+| `medication_dossier(drug_name)` | Case-insensitive literal substring. Returns matching drug claims, guidance and medication evidence first, then linked diplotypes, private loss-of-function claims and StarPhase calls. Follows required genes even when the link is refused. |
 | `coverage_at(chrom, start_pos, end_pos)` | Exact contig name and **1-based inclusive** bounds. Equal endpoints ask about one base. Returned `start0` and `end0` are zero-based and half-open. |
+| `unavailable_sources()` | Returns the reasons for missing inputs from each assay's `agent_index.json` and any optional catalog failure. |
 
 Read `assay`, `layer`, `source_db` and `source_table` together. The `evidence` JSON preserves source-specific fields such as allele pairs, activity scores, depth, conflicts and dependency IDs. A source can appear in several projections. Read `status`, `reason`, `refusal`, `is_withdrawn`, `caveat` and `trap_warning` with each row. Only quote signed values from the answers layer with `status='value'` and `is_withdrawn=false`. A withdrawal can leave historical genotypes in raw tables. The macros flag withdrawn calls and withhold their payloads. Never use a raw call to fill a refusal.
 
-`coverage_state` describes the source interval. `covered_ref` denotes a positive callable reference span or a zero-copy site answer for the specified allele. A depth count, a block or a callable gene target alone cannot establish that answer. Keep overlapping observations separate. A `reader` row marked `missing` identifies an assay without a match or an interval without an explicit state. A missing row, an uncovered or blind interval and a refusal each leave the question open. When provided, an `inventory` row gives the assay's `agent_index.json` reasons for unavailable tables.
+`coverage_state` describes the source interval. `covered_ref` denotes a positive callable reference span or a zero-copy site answer for the specified allele. A depth count, a block or a callable gene target alone cannot establish that answer. Keep overlapping observations separate. A `reader` row marked `missing` identifies an assay without a match or an interval without an explicit state. A missing row, an uncovered or blind interval and a refusal each leave the question open.
 
 For structural calls the reader uses the compiler's bounds where available and fills missing bounds from the caller's VCF coordinates. Either end of a breakend can match. The returned interval identifies the matching end and the JSON retains both original locations. A row marked `unplaced` warns that neither location could be resolved. It appears even when overlap is unknown and cannot establish coverage or a gene match. Withdrawing a site call does not withdraw a separate deletion that spans it.
 
@@ -122,7 +123,7 @@ When the single-assay default reader cannot validate the optional catalog, signe
 
 ## Ask the report of both assays
 
-If `START_HERE.md` has the section "One answer from both assays", ask this table first. It gives each question one case and names the signed answers behind it. A claim ID is NULL where that assay signed no answer to the question. That also happens where the assays differ.
+If `START_HERE.md` has the section "One answer from both assays", start with the lookup macros above in a `combined` session. For a closer look at a combined case, join the `answers` table to the signed claims behind it. A claim ID is NULL where that assay signed no answer to the question. That also happens where the assays differ.
 
 ```python
 with Reader(root, "combined") as both:

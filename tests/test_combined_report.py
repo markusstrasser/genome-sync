@@ -186,6 +186,12 @@ def ask(client, sql, *args):
 def test_the_query_of_the_guide_gives_both_signed_answers(client):
     guide = text(client, "START_HERE.md")
     assert "genome-sync query . combined" in guide and "## Compare short reads and HiFi" not in guide
+    first = guide.index("    SELECT")
+    assert guide.startswith("    SELECT * FROM gene_dossier(", first)
+    for macro in ("gene_dossier", "medication_dossier", "coverage_at"):
+        assert guide.index(f"FROM {macro}(") < guide.index("- Active assay")
+    assert "unavailable_sources()" in guide
+    assert "What this table lacks" not in guide and "Ask it before" not in guide
     sql, = re.findall(r"^    SELECT a\.question.*?\n(?=\n)", guide, re.MULTILINE | re.DOTALL)
     done = ask(client, sql, "combined")
     assert done.returncode == 0, done.stderr
@@ -222,6 +228,7 @@ def test_newer_short_reads_leave_the_single_assays_to_ask(client, tmp_path):
     sync(client)
     guide = text(client, "START_HERE.md")
     assert "query . combined" not in guide and "## Compare short reads and HiFi" in guide
+    assert guide.index("FROM gene_dossier(") < guide.index("## Compare short reads and HiFi")
     with pytest.raises(NotCombined):
         Reader(client.destination, "combined")
     done = ask(client, "SELECT 1", "combined")

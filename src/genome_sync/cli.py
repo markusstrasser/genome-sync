@@ -159,7 +159,7 @@ def _local(arguments: list[str]) -> NoReturn:
 def _query(arguments: list[str]) -> NoReturn:
     """Read the SQL locally. No query, paths or result values go to the publisher."""
     from .journal import PlanWithdrawn
-    from .reader import CATALOG, DB, NotCombined, PairedReader, Reader
+    from .reader import CATALOG, DB, InvalidSQL, NotCombined, PairedReader, Reader
     from .storage import COMBINED
     from .updates import DeliveryError
 
@@ -196,6 +196,8 @@ def _query(arguments: list[str]) -> NoReturn:
             reader._query(sql, None, serialize, emit=emit)
     except DeliveryError as exc:
         parser.exit(1, f"genome-sync: {exc}.\n")
+    except InvalidSQL as exc:
+        parser.exit(1, f"genome-sync: {exc}. No local data was disclosed.\n")
     except (PlanWithdrawn, NotCombined) as exc:
         parser.exit(1, f"genome-sync: query withheld. {exc}\n")
     except Exception:  # noqa: BLE001 — never leak SQL result values or paths via CLI tracebacks.

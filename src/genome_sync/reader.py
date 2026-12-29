@@ -53,6 +53,10 @@ class QueryRefused(Refused):
     """The SELECT failed. Both snapshot checks passed."""
 
 
+class InvalidSQL(QueryRefused):
+    """DuckDB could not parse or bind the submitted SELECT."""
+
+
 class NotCombined(SnapshotStaleWithdrawn):
     """No single report speaks for both assays. The query CLI may show this text."""
 
@@ -565,10 +569,12 @@ class _Reader(_Snapshot):
         failure = None
         try:
             rows = self._select(sql, parameters)
+        except (duckdb.ParserException, duckdb.BinderException, duckdb.CatalogException):
+            failure = InvalidSQL("invalid SQL (syntax, table, or column error)")
         except Refused as exc:
-            failure = str(exc)
+            failure = QueryRefused(str(exc))
         except Exception:  # noqa: BLE001 — DuckDB can include result values and paths in SQL errors.
-            failure = "SELECT failed"
+            failure = QueryRefused("SELECT failed")
         # Leave the exception handler before checking currency. A withdrawal
         # must take priority without chaining any SQL exception to its traceback.
         if failure is None:
@@ -583,7 +589,7 @@ class _Reader(_Snapshot):
                 emit=emit,
             )
         self._check(mode=mode)
-        raise QueryRefused(failure)
+        raise failure
 
 
 class Reader(_Reader):

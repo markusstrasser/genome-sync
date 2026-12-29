@@ -12,7 +12,7 @@ from test_paired_reader import LR
 from test_reader_evidence import report
 from test_sync_integration import _manifest, _plain, _write_results_withdrawal
 
-from genome_sync.activation import open_store
+from genome_sync.activation import open_store, target
 from genome_sync.dossiers import install, load_unsealed
 from genome_sync.reader import (
     CATALOG,
@@ -34,6 +34,29 @@ def damage(path):
     path.chmod(0o600)
     path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
     os.utime(path, ns=(stamp, stamp))
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT refusal, '/private/secret' FROM claims",
+    "SELECT * FROM private_missing_table",
+    "SELECT 'private value' FROM (",
+])
+def test_cli_sanitizes_invalid_sql(client, sql):
+    result = combined.ask(client, sql, ASSAY)
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr.endswith("genome-sync: invalid SQL (syntax, table, or column error). No local data was disclosed.\n")
+    assert "private" not in result.stderr and "query withheld" not in result.stderr
+
+
+def test_cli_withholds_damaged_snapshot_even_for_invalid_sql(client):
+    active = _manifest(client)["active_results"][ASSAY]
+    damage(target(client.destination, ASSAY, active) / DB)
+    with pytest.raises(Refused, match="SHA-256"):
+        Reader(client.destination, ASSAY)
+    result = combined.ask(client, "SELECT refusal FROM claims", ASSAY)
+    assert result.returncode == 1 and not result.stdout
+    assert "query withheld" in result.stderr and "invalid SQL" not in result.stderr
+    assert str(client.destination) not in result.stderr
 
 
 def test_pin_rechecks_first_file_after_copying_second(client, tmp_path):
@@ -170,9 +193,13 @@ def release(tmp_path_factory):
                 ('pgx_polypharmacy/other', 'value', NULL, false, NULL, '{}',
                     ['pgx_diplotype/CYP2C19','pgx_diplotype/CYP2B6'], []),
                 ('pgx_diplotype/CYP2C19', 'value', NULL, false, 'Panel only.', '{"alleles":["*1","*2"]}', [], []),
+                ('acmg/PP3/digest', 'value', NULL, false, NULL, '{"gene":"CYP2C19"}', [], []),
                 ('pgx_private_lof/CYP2C19', 'refused', 'class_unmeasured', false, NULL, NULL, [], []),
                 ('pgx_diplotype/CYP2B6', 'value', NULL, false, NULL, '{}', [], [])
             ) t(claim_id, status, reason, is_withdrawn, caveat, payload_json, inputs, refused_by);
+            CREATE VIEW assessed_scope AS FROM claims;
+            CREATE VIEW clinical_findings AS FROM claims WHERE status='value';
+            CREATE VIEW uncertain_items AS FROM claims WHERE status<>'value';
             CREATE TABLE _internal_claims AS SELECT 'acmg/carrier/digest/condition' claim_id,
                 '{"identity":{"transcript":{"accession":"ENST1","version":2}}}' record_json
         """)
@@ -185,10 +212,13 @@ def release(tmp_path_factory):
             CREATE TABLE carrier_answers AS FROM (VALUES
                 ('HFE','listing'),('HFE','listing'),('HFE','coverage_gap'),('HFE','method_limit'),
                 ('HFE2','other')) t(gene,row_kind);
-            CREATE TABLE marker_judgments AS SELECT 'CUR:opaque' entry_id, 'HFE' gene, ['gap'] AS limits;
+            CREATE TABLE marker_judgments AS SELECT 'CUR:opaque' entry_id, 'HFE' gene, 'approved' status;
+            CREATE TABLE allele_model_contacts AS SELECT 'chr6:26092913:G:A' allele_key, 'homozygous_alt' zygosity,
+                'chr6' contig, 26092684 start0, 26092960 end0, 'HFE' gene;
             CREATE TABLE k_cds_models AS SELECT 'HFE' gene, 'ENST1.2' transcript_id;
             CREATE TABLE callable_spans AS FROM (VALUES
-                ('chr6',99,100,true),('chr6',100,101,false),('chr6',104,105,true)) t(contig,start0,end0,callable);
+                ('chr6',99,100,true),('chr6',100,101,false),('chr6',104,105,true),
+                ('chr6',26092684,26092912,true)) t(contig,start0,end0,callable);
             CREATE TABLE read_depth AS SELECT 'chr6' contig, 99 start0, 104 end0, 20 fragments;
             CREATE TABLE caller_repeats AS SELECT 'FXS_FMR1' locus_id, 'chr6' contig, 99 start0,
                 100 end0, 'failed' refusal;
@@ -204,6 +234,9 @@ def release(tmp_path_factory):
                 'CYP2C19' required_gene, 'conflict' genetic_status, 'conflicting_methods' blocker_reason,
                 'check both' limitations, 1.5 activity_score, 'uncertain' recommendation;
             CREATE TABLE k_gtex_eqtl AS SELECT 'HFE' gene_name;
+            CREATE TABLE k_esm_cambrian_6b AS SELECT 'CYP2C19' gene;
+            CREATE TABLE caller_pgx_guidance AS FROM (VALUES
+                ('clopidogrel','CYP2C19',NULL), ('other','CYP2C19',true)) t(chemical,gene,listed);
             CREATE VIEW gtex_eqtl AS SELECT gene_name FROM k_gtex_eqtl;
             CREATE TABLE caller_starphase_pgx AS SELECT 'CYP2C19' gene, ['*2/*2'] allele_pairs,
                 2 compared_changes, NULL::INTEGER places, 'unverified' caveat;
@@ -245,11 +278,14 @@ def test_single_all_sources_readonly(release):
                 with pytest.raises(QueryRefused):
                     view.query(sql)
             rows = view.query("FROM gene_dossier('hFe')")
-            inventory, = [r for r in rows if r["layer"] == "inventory"]
+            inventory, = view.query("FROM unavailable_sources()")
             assert json.loads(inventory["evidence"])["caller_hla"]["reason"] == "pack_not_delivered"
-            assert any(r["source_table"] == "gtex_eqtl" for r in rows)
+            assert {r["source_table"] for r in rows} == {
+                "claims", "carrier_answers", "caller_sawfish", "research", "coverage_gaps"}
+            assert not any(r["status"] == "approved" for r in rows)
+            assert view.query("FROM donor.main.gtex_eqtl") == [{"gene_name": "HFE"}]
             assert sorted(json.loads(r["evidence"])["row_kind"] for r in rows if r["source_table"] == "carrier_answers") == [
-                "coverage_gap", "listing", "listing", "method_limit"]
+                "coverage_gap", "listing", "method_limit"]
             assert any(r["claim_id"] == "controls.marker/CUR:opaque" and r["reason"] == "unassessed_base" for r in rows)
             assert any(r["caveat"] == "Limited scope." and r["status"] == "uncovered" for r in rows)
             assert any(r["claim_id"] == "acmg/carrier/digest/condition" and r["reason"] == "phase_open" for r in rows)
@@ -265,6 +301,9 @@ def test_single_all_sources_readonly(release):
 def test_medication_follows_refused_dependencies_without_other_drugs(release):
     with DonorView(release.destination, ASSAY) as view:
         rows = view.query("FROM medication_dossier(?)", [" PiDoG "])
+        assert [r["source_table"] for r in rows[:3]] == ["claims", "caller_pgx_guidance", "medication_genetic_evidence"]
+        assert json.loads(rows[1]["evidence"])["listed"] is None
+        assert [r["source_table"] for r in rows[3:]] == ["claims", "claims", "caller_starphase_pgx"]
         assert {r["claim_id"] for r in rows if r["claim_id"]} == {
             "pgx_diplotype/CYP2C19", "pgx_polypharmacy/clopidogrel", "pgx_private_lof/CYP2C19"}
         assert any(r["reason"] == "dependency_refused" for r in rows)
@@ -277,6 +316,50 @@ def test_medication_follows_refused_dependencies_without_other_drugs(release):
         assert med["status"] == "conflict" and json.loads(med["evidence"])["activity_score"] == 1.5
         assert med["reason"] == "conflicting_methods" and med["trap_warning"] == "check both"
         assert view.query("FROM medication_dossier('%') WHERE layer='reader'")[0]["status"] == "missing"
+        assert view.query("SELECT claim_id FROM gene_dossier('CYP2C19') WHERE claim_id LIKE 'acmg/%'") == [
+            {"claim_id": "acmg/PP3/digest"}]
+
+
+def test_model_contact_matches_variant_not_exon(release):
+    with DonorView(release.destination, ASSAY) as view:
+        clean = view.query("FROM coverage_at('chr6',26092900,26092900)")
+        assert any(r["coverage_state"] == "covered_ref" for r in clean)
+        assert not any(r["source_table"] in ("allele_model_contacts", "context.unavailable") for r in clean)
+        assert "homozygous_alt" not in str(clean) and "mimic homozygosity" not in str(clean)
+        hit, = view.query("FROM coverage_at('chr6',26092913,26092913) WHERE source_table='allele_model_contacts'")
+        assert (hit["start0"], hit["end0"]) == (26092912, 26092913)
+        assert json.loads(hit["evidence"])["zygosity"] == "homozygous_alt"
+        assert "mimic homozygosity" in hit["trap_warning"]
+
+
+def test_gene_dossier_prioritizes_calls_and_summarizes_disjoint_spans():
+    with duckdb.connect() as db:
+        db.execute("""
+            ATTACH ':memory:' AS combined;
+            ATTACH ':memory:' AS sr_answers;
+            ATTACH ':memory:' AS sr;
+            CREATE SCHEMA memory.sr_unsealed;
+            CREATE TABLE combined.answers AS SELECT 'gene/HFE' question, 3 case_number;
+            CREATE TABLE sr_answers.claims AS SELECT 'gene/HFE' claim_id, 'value' status;
+            CREATE TABLE sr.caller_repeats AS SELECT 'HFE' gene;
+            CREATE TABLE memory.sr_unsealed.research AS SELECT 'HFE' gene;
+            CREATE TABLE sr.k_cds_models AS SELECT 'chr6' contig, 100 start0, 200 end0, 'HFE' gene;
+            CREATE TABLE sr.callable_spans AS FROM (VALUES
+                ('chr6',100,110,true), ('chr6',190,200,true), ('chr6',200,300,true)
+            ) t(contig,start0,end0,callable);
+            CREATE TABLE sr.base_dispositions AS SELECT 'HFE' gene;
+            CREATE VIEW sr.sites AS FROM sr.base_dispositions;
+            CREATE VIEW sr.base_sites AS FROM sr.base_dispositions;
+            CREATE VIEW sr.dispositions AS FROM sr.base_dispositions;
+            CREATE VIEW sr.observed_alleles AS FROM sr.base_dispositions;
+        """)
+        install(db, {"sr": ("sr_answers", "sr", "sr_unsealed")})
+        rows = db.execute("SELECT source_table,start0,end0,evidence FROM gene_dossier('HFE')").fetchall()
+        assert [row[0] for row in rows] == [
+            "answers", "claims", "caller_repeats", "research", "base_dispositions", "callable_spans"]
+        assert rows[-1][1:3] == (None, None)
+        assert json.loads(rows[-1][-1]) == {"spans": 2}
+        assert db.execute("FROM unavailable_sources()").fetchall() == []
 
 
 def test_coverage_boundaries_gaps_and_withdrawal(release):
@@ -306,7 +389,7 @@ def test_coverage_boundaries_gaps_and_withdrawal(release):
                 view.query("FROM coverage_at('chr6', ?, ?)", [start, end])
 
 
-@pytest.mark.parametrize("macro", ["_dossier('HFE',NULL)", "_coverage('chr6',99,100)"])
+@pytest.mark.parametrize("macro", ["_dossier('HFE')", "_coverage('chr6',99,100)"])
 def test_helper_caveat_when_projection_omits_claims(release, macro):
     with Reader(release.destination, ASSAY) as view:
         rows = view.query(f"SELECT evidence FROM {macro} WHERE source_table='research'")
@@ -431,7 +514,7 @@ def test_dual_macros_follow_sv_keys_and_show_both_sides_of_a_conflict():
         assert db.execute("""
             SELECT source_table, count(*) FROM gene_dossier('LDLR') GROUP BY 1 ORDER BY 1
         """).fetchall() == [("caller_sawfish", 1), ("caller_sv_genes", 1), ("caller_sv_pairs", 1),
-                           ("k_clinvar", 1), ("regulatory", 2), ("sv_comparison", 1)]
+                           ("regulatory", 2), ("sv_comparison", 1)]
         assert db.execute("""
             SELECT assay, sr_caveat, hifi_caveat, trap_warning FROM medication_dossier('clopidogrel')
             WHERE source_table='answers' OR caveat IS NOT NULL ORDER BY assay

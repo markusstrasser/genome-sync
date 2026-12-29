@@ -957,10 +957,30 @@ def guides(root, descriptor, waiting=False, state=None):
     modalities = {"SR": [], "HIFI": []}
     hifi_assays = {}
     if active:
+        scope = (
+            "Each query checks both assays for combined findings and conflicts, signed claims, "
+            "unsigned caller results and unsealed evidence."
+            if both else "Use an active assay ID from the list below. Each query checks that assay's signed claims, "
+            "unsigned caller results and unsealed evidence."
+        )
         index.append(f"""The `genome-sync` command that made this folder also answers questions from it.
-Give it one SELECT on standard input as `genome-sync query . {COMBINED if both else min(active)}`.
-{"This asks both assays at once, see below. For the rest use" if both else "Use"} the assay ID you need from the list below. Include freshness.changes and
-any freshness.warning with every answer. {OFFLINE}
+
+## Start with a gene, medication or interval
+
+Give `genome-sync query . {COMBINED if both else min(active)}` one SELECT on standard input.
+{scope}
+
+    SELECT * FROM gene_dossier('HFE')
+    SELECT * FROM medication_dossier('clopidogrel')
+    SELECT * FROM coverage_at('chr6', 26092913, 26092913)
+
+Medication names use a case-insensitive literal substring. Both input positions are 1-based and inclusive.
+Read assay, layer, status, reason, refusal, coverage_state, caveat and trap_warning with the evidence JSON.
+Only live value claims from the answers layer give signed values. Catalog and unsealed rows are exploratory.
+Missing, uncovered, refused and withdrawn never mean negative.
+Run `SELECT * FROM unavailable_sources()` for the full list of unavailable inputs and reasons.
+
+Include freshness.changes and any freshness.warning with every answer. {OFFLINE}
 Stop if the reader withholds it.
 """)
     if exists(root / REPORT):
@@ -1198,9 +1218,8 @@ missing files and InsufficientData leave questions open. Files are unsigned.
         index.append(f"""
 ## One answer from both assays
 
-The report was made from `{both["sr"]}` (SR) and `{both["hifi"]}` (HIFI). Its table answers gives
-each question one case and the claim IDs of the signed answers behind it. Ask it before you ask a single
-assay. The same query reads these answers. A claim ID is NULL where that assay signed no answer to the
+The report was made from `{both["sr"]}` (SR) and `{both["hifi"]}` (HIFI). To inspect a combined case
+in detail, join its entry in answers to the signed claims. A claim ID is NULL where that assay signed no answer to the
 question. That also happens where the assays differ.
 
     SELECT a.question, a.case_number, a.because,
@@ -1220,8 +1239,7 @@ the cases 0, 2, 3 and 5 yourself by choosing one assay. Say why with because. Tw
 that agree are no confirmation. They share a reference genome and a caller and can make the same mistake,
 above all in duplicated sequence.
 
-What this table lacks stands only in the single assays, for example coverage, HLA and KIR typing. Ask each
-by its ID and name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
+Name the assay in your answer. In Python the table opens as Reader(destination, "{COMBINED}").
 `genome-sync local verify . ASSAY` takes one assay ID and checks the results alone. Verify both.
 {sv_comparison_note}""")
     elif modalities["SR"] and modalities["HIFI"]:
@@ -1295,17 +1313,6 @@ Quote values only for status = 'value' and is_withdrawn = false, each with its c
 A site_call ID uses a 0-based position (POS0).
 VCF POS is 1-based. For the same allele, VCF POS = POS0 + 1.
 scope_coverage payload.intervals and catalog start0/end0 are 0-based, half-open [start0, end0).
-
-Run one of these SELECTs with the assay ID or the current combined report.
-
-    SELECT * FROM gene_dossier('HFE')
-    SELECT * FROM medication_dossier('clopidogrel')
-    SELECT * FROM coverage_at('chr6', 26092913, 26092913)
-
-Medication names use a case-insensitive literal substring. Both input positions are 1-based and inclusive.
-Read assay, layer, status, reason, refusal, coverage_state, caveat and trap_warning with the evidence JSON.
-Check inventory rows for unavailable sources. Missing, uncovered, refused and withdrawn never mean negative.
-Only live value claims from the answers layer give signed values. Catalog and unsealed rows are exploratory.
 
 Use `genome-sync query . ASSAY --catalog` or Reader(destination, assay, database="donor.duckdb") for an available unsigned catalog.
 If you open donor.duckdb directly in DuckDB, first run `SET disabled_optimizers='statistics_propagation,common_subplan'`.
