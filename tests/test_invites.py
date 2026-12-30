@@ -314,11 +314,12 @@ def test_substitution_and_redirect_are_refused(cloud, monkeypatch):
 
 @pytest.mark.parametrize("choice", ["", "r"])
 def test_private_terminal_first_download_and_repeat(cloud, fake_genome_sync, tmp_path, choice):
-    """End-to-end PTY enrollment, first delivery-wire-v1 download, and Gen-2 repeat sync."""
+    """End-to-end PTY enrollment (zero GENOME_SYNC_OPERATOR_KEYS env!), first download, and Gen-2 repeat sync."""
     client = fake_genome_sync
     remote_root = Path(client.environment["FAKE_B2_ROOT"])
     cloud.token = "T" * 612
-    code, _ = cloud.issue()
+    pinned_grant = Grant(GRANT.donor, GRANT.key_id, GRANT.application_key, pubkeys=TEST_PUBKEYS)
+    code, _ = cloud.issue(pinned_grant)
     assert 880 <= len(code) <= invites.MAX_CODE
     blob = tmp_path / "offline-invitation"
     blob.write_text(json.dumps({"objects": {k: v.decode() for k, v in cloud.objects.items()},
@@ -372,6 +373,8 @@ finally:
         SHIM=str(shim),
         OFFLINE_STORAGE=str(blob),
     )
+    # BLOCK 1: exercise real enrolled operator-keys.json without any env-var crutch!
+    env.pop("GENOME_SYNC_OPERATOR_KEYS", None)
     transcript = io.StringIO()
 
     def start():
@@ -410,6 +413,9 @@ finally:
     assert "Report:" in transcript.getvalue()
     assert code[:60] not in transcript.getvalue() and code[60:] not in transcript.getvalue()
     assert json.loads(client.config_file.read_bytes())["only"] == ("results" if choice else "")
+    enrolled_keys_file = Path(env["XDG_CONFIG_HOME"]) / "genome-sync" / "operator-keys.json"
+    assert enrolled_keys_file.is_file() and (enrolled_keys_file.stat().st_mode & 0o777) == 0o600
+    assert json.loads(enrolled_keys_file.read_bytes()) == TEST_PUBKEYS
     for path in client.payloads:
         assert (client.destination / path).exists() == (not choice)
     assert json.loads((tmp_path / "mock-secure").read_text()) == {}
@@ -448,31 +454,144 @@ finally:
         assert "since your last visit" in transcript.getvalue()
 
 
-def test_operator_prints_verified_code_only_and_reports_expiry(cloud, monkeypatch, capsys):
+def test_operator_prints_verified_code_only_and_reports_expiry(cloud, monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(invites.sys.stdout, "isatty", lambda: True)
+    monkeypatch.delenv("GENOME_SYNC_OPERATOR_KEYS", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-cfg"))
+
+    # BLOCK 1: refusing to issue an unverifiable invitation when no operator keys exist (before prompting!)
+    monkeypatch.setattr(invites, "secret", lambda _: pytest.fail("prompted without pinned pubkeys"))
+    with pytest.raises(SystemExit) as missing_err:
+        invites.operator([])
+    assert missing_err.value.code == 1
+    assert "--pubkeys" in capsys.readouterr().err
+
     inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER] * 2)
     monkeypatch.setattr(invites, "secret", lambda _: next(inputs))
-    invites.operator([])
+    invites.operator(["--pubkeys", json.dumps(TEST_PUBKEYS)])
     text = capsys.readouterr().out
     code = text.splitlines()[-1]
     assert "activate until" in text and all(k not in text for k in (*ISSUER, GRANT.application_key))
-    assert invites.redeem(code) == GRANT
+    assert invites.redeem(code) == Grant(GRANT.donor, GRANT.key_id, GRANT.application_key, pubkeys=TEST_PUBKEYS)
     assert next(iter(cloud.permissions.values()))[1] == cloud.now + 72 * 3600
     with pytest.raises(SystemExit) as error:
-        invites.operator([])
+        invites.operator(["--pubkeys", json.dumps(TEST_PUBKEYS)])
     assert error.value.code == 1 and not capsys.readouterr().out
 
 
-def test_failed_readback_never_prints_code(cloud, monkeypatch, capsys):
+def test_failed_readback_never_prints_code(cloud, monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(invites.sys.stdout, "isatty", lambda: True)
+    monkeypatch.delenv("GENOME_SYNC_OPERATOR_KEYS", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-cfg"))
     inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER])
     monkeypatch.setattr(invites, "secret", lambda _: next(inputs))
     monkeypatch.setattr(invites.Invitation, "download", lambda self: b"wrong")
     with pytest.raises(SystemExit):
-        invites.operator(["--hours", "120"])
+        invites.operator(["--hours", "120", "--pubkeys", json.dumps(TEST_PUBKEYS)])
     assert next(iter(cloud.permissions.values()))[1] == cloud.now + 120 * 3600
     output = capsys.readouterr()
     assert not output.out and "readback" in output.err
+
+
+def test_b2_renewal_without_pubkeys_preserves_existing_operator_keys(cloud, fake_genome_sync, tmp_path):
+    """BLOCK 2: `genome-sync activate` with an invitation omitting pubkeys MUST NOT delete operator-keys.json."""
+    import subprocess
+
+    client = fake_genome_sync
+    # Issue a renewal grant with pubkeys=None (legacy/keyless renewal invitation)
+    code, _ = cloud.issue(GRANT)
+    blob = tmp_path / "renew-invitation"
+    blob.write_text(json.dumps({"objects": {k: v.decode() for k, v in cloud.objects.items()},
+                                "permissions": cloud.permissions}))
+    tools = Path(client.environment["PATH"].split(os.pathsep)[0])
+    shim = tools / "python-for-renew"
+    shim.write_text("""#!/bin/bash
+if [ "$3" = genome_sync.enrollment ]; then
+    exec "$REAL_PYTHON" -I "$FIXTURE" "$@"
+fi
+exec "$REAL_PYTHON" "$@"
+""")
+    shim.chmod(0o700)
+    bash = tools / "bash"
+    bash.write_text('#!/bin/bash\nexport REAL_PYTHON="$GENOME_SYNC_PYTHON"\nexport GENOME_SYNC_PYTHON="$SHIM"\nexec /bin/bash "$@"\n')
+    bash.chmod(0o700)
+    fixtures = tmp_path / "offline_renew.py"
+    fixtures.write_text(r'''
+import sys, os, json
+from pathlib import Path
+sys.path.insert(0, os.environ["TESTS"])
+from test_invites import enrollment, invites, Storage, Store
+class FakeStore(Store):
+    def __init__(self):
+        super().__init__()
+        self.file = Path(os.environ["MOCK_KEYCHAIN"])
+        if self.file.exists():
+            self.values = {(enrollment.PENDING, k): v for k, v in json.loads(self.file.read_text()).items()}
+    def save(self):
+        self.file.write_text(json.dumps({k: v for (_, k), v in self.values.items()}))
+store = FakeStore()
+cloud = Storage()
+data = json.loads(Path(os.environ["OFFLINE_STORAGE"]).read_text())
+cloud.objects = {k: v.encode() for k, v in data["objects"].items()}
+cloud.permissions = data["permissions"]
+invites.request = cloud.request
+invites.time = type("Clock", (), {"time": lambda: cloud.now})
+enrollment.keyring.get_keyring = lambda: store
+enrollment.secure = lambda _: True
+sys.argv = sys.argv[3:]
+try:
+    enrollment.main()
+finally:
+    store.save()
+''')
+    env = dict(
+        client.environment,
+        FIXTURE=str(fixtures),
+        TESTS=str(Path(__file__).parent.absolute()),
+        MOCK_KEYCHAIN=str(tmp_path / "mock-secure"),
+        SHIM=str(shim),
+        OFFLINE_STORAGE=str(blob),
+    )
+    env.pop("GENOME_SYNC_OPERATOR_KEYS", None)
+    # Seed existing enrolled operator-keys.json (0o600 inside private 0o700 config dir)
+    cfg_dir = Path(env["XDG_CONFIG_HOME"]) / "genome-sync"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg_dir, 0o700)
+    key_file = cfg_dir / "operator-keys.json"
+    key_file.write_text(json.dumps(TEST_PUBKEYS, sort_keys=True), encoding="utf-8")
+    os.chmod(key_file, 0o600)
+
+    # Run `genome-sync activate` (ENROLL=replace) with the keyless renewal code
+    p = pexpect.spawn(str(client.command), ["activate"], env=env, encoding="utf-8", timeout=45)
+    p.expect_exact("Activation code (hidden): ")
+    p.sendline(code)
+    p.expect_exact("Save your genome data where?")
+    p.sendline(str(client.destination))
+    p.expect_exact("Download everything")
+    p.sendline("")
+    p.expect(pexpect.EOF)
+    p.close()
+    assert p.exitstatus == 0
+
+    # Existing operator-keys.json MUST still exist, and offline verify + query MUST work without env keys!
+    assert key_file.is_file() and json.loads(key_file.read_bytes()) == TEST_PUBKEYS
+    ver = subprocess.run(
+        [str(client.command), "local", "verify", str(client.destination)],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert ver.returncode == 0, ver.stdout + ver.stderr
+    q = subprocess.run(
+        [str(client.command), "query", str(client.destination)],
+        input="SELECT claim_id FROM clinical_findings",
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert q.returncode == 0, q.stdout + q.stderr
 
 
 def test_replacement_cannot_lose_pending_grant(cloud, monkeypatch):

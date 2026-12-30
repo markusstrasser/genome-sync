@@ -14,13 +14,13 @@ Paste your time-limited activation code (`GS1....END`) into the hidden prompt. C
 ## Commands
 
 - `genome-sync` / `genome-sync sync [--only results|lab] [--exclude results|lab] [--prune] [--dry-run]` — verify and synchronize signed deliveries from Backblaze B2.
-- `genome-sync query <folder> [--allow-dir DIR]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private `0700` spill storage (`2 GB`), and pre-/post-SQL currency and withdrawal checks:
+- `genome-sync query <folder> [--allow-dir DIR] [--max-age-hours HOURS] [--strict-open]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private `0700` spill storage (`2 GB`), and pre-/post-SQL currency and withdrawal checks (`--strict-open` adds full file SHA-256 + signed-table/view EXPLAIN verification):
   - Exit `0`: verified JSON `{"freshness": {...}, "rows": [...]}`.
   - Exit `2`: SQL syntax/binder/catalog/permission error (`Folder verification is intact; fix your SQL and retry.`).
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
 - `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection.
 - `genome-sync doctor` — offline check of the OS credential store.
-- `genome-sync invite [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation.
+- `genome-sync invite --pubkeys @operator-keys.json [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation carrying pinned operator public keys.
 
 ## Local Folder Layout
 

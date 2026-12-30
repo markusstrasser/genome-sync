@@ -26,12 +26,5 @@ if [[ "$target" == linux-* && ( -x /usr/bin/gnome-keyring-daemon || "${GITHUB_AC
   export GENOME_SYNC_TEST_PACKAGE="$unpack/genome-sync/bin/genome-sync"
 fi
 uv run --no-sync python3 -m pytest -o addopts= -q -n 3 --dist worksteal --tb=short --durations=5 \
-  tests/test_invites.py tests/test_large_listing.py tests/test_cli.py tests/test_platforms.py \
-  tests/test_updates.py::test_unattended_refresh_preserves_access_failure \
-  tests/test_sync_integration.py::test_interactive_setup_and_sync_ask_only_for_sections \
-  tests/test_sync_integration.py::test_repeated_setup_prefills_and_commits_only_after_confirmation \
-  tests/test_sync_integration.py::test_first_setup_suggests_the_downloads_folder_else_home \
-  tests/test_sync_integration.py::test_denied_destination_explains_itself_without_a_traceback \
-  tests/test_sync_integration.py::test_first_setup_on_linux_follows_a_relocated_xdg_download_folder \
-  tests/test_sync_integration.py::test_windows_shells_and_wsl1_stop_before_setup \
-  tests/test_sync_integration.py::test_wsl2_prefers_linux_home_and_refuses_windows_mount
+  tests/test_delivery_wire_v1.py tests/test_flat_store_and_query.py \
+  tests/test_invites.py tests/test_cli.py tests/test_platforms.py

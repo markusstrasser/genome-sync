@@ -10,7 +10,6 @@ import os
 import re
 import stat
 import sys
-import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -32,16 +31,6 @@ GUIDE = "START_HERE.md"
 REPORT = "donor_report.txt"
 EVIDENCE_GUIDE = "EVIDENCE.md"
 
-RESERVED_ASSAY_IDS = frozenset({
-    "_retained",
-    "activations",
-    "combined",
-    "current",
-    "generations",
-    "labs",
-    "results",
-    "sources",
-})
 TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
 TEMP_MARKER = ".genome-sync-temp"
 TEMP_MARKER_BYTES = b"genome-sync-temp/v1\n"
@@ -123,13 +112,6 @@ def decode(data: bytes | str):
         raise Refused("invalid JSON") from exc
 
 
-def fields(obj: object, keys: str) -> None:
-    require(
-        isinstance(obj, dict) and set(obj) == set(keys.split()),
-        f"expected fields {keys}",
-    )
-
-
 def integer(n: object, minimum: int = 0) -> int:
     require(type(n) is int and n >= minimum, "invalid integer")
     assert isinstance(n, int)
@@ -169,21 +151,6 @@ def canonical(path: object, *, bound: bool = True, selected: bool = True) -> str
     )
     assert isinstance(path, str)
     return path
-
-
-def alias(name: str) -> str:
-    return unicodedata.normalize("NFD", name).casefold()
-
-
-def distinct(paths, *, bound: bool = True) -> None:
-    seen: dict[str, str] = {}
-    for path in paths:
-        prefix = ""
-        for part in canonical(path, bound=bound).split("/"):
-            prefix += "/" + part
-            require(
-                seen.setdefault(alias(prefix), prefix) == prefix, f"case alias {path}"
-            )
 
 
 @contextmanager

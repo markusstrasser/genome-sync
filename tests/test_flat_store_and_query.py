@@ -24,7 +24,7 @@ from conftest import (
     publish_withdrawal,
 )
 
-from genome_sync import hifi_lab, query, store, summary, transaction, wire
+from genome_sync import query, store, summary, transaction, wire
 from genome_sync.storage import (
     DB,
     EVIDENCE_GUIDE,
@@ -778,43 +778,196 @@ def test_s13_partial_download_and_sigkill_lab_rollback_recovery(
 
 
 # ---------------------------------------------------------------------------
-# Scenario 14: hifi_lab.assess_lab on delivery-wire-v1 manifests
+# Scenario 14: Opus review closures (BLOCK 3 disk space, WARN 1 floor conflict,
+# WARN 2 notice-only withdrawal changes, WARN 3 staged-lab rollback preservation)
 # ---------------------------------------------------------------------------
 
-def test_s14_hifi_lab_assess_lab(tmp_path: Path) -> None:
-    remote_root = tmp_path / "remote"
-    bam_bytes = b"BAM-HIFI-PAYLOAD" * 8
-    bai_bytes = b"BAI-HIFI-INDEX" * 4
-    pub = publish_generation(
+def test_s14_staged_lab_disk_estimate_and_retained_copy_space_guard(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """BLOCK 3: staged labs renamed in place need 0 extra bytes in NEED_KB, while _retained/ copies still count."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    big_cram = b"C" * (8 * 1024 * 1024)  # 8 MiB
+    small_crai = b"CRAI-IDX-" + b"B" * 32
+    publish_generation(
         remote_root,
-        donor="hifi-donor",
+        donor=client.donor,
         generation=1,
-        assays=[
-            {"assay_id": "lr_1", "platform": "pacbio_hifi", "calls_sha256": "4" * 64},
-        ],
-        labs={"labs/lr_1/reads.bam": ("lr_1", bam_bytes, bai_bytes)},
+        control_seq=1,
+        labs={"labs/sr_1/reads.cram": ("sr_1", big_cram, small_crai)},
     )
-    manifest = pub["manifest"]
-    root = tmp_path / "folder"
-    (root / "labs/lr_1").mkdir(parents=True)
 
-    # Incomplete before files installed
-    assert hifi_lab.assess_lab(root, manifest).status == "incomplete"
+    # Interrupt sync on .crai -> 8 MiB .cram lands durably in .genome-sync/staged-labs/
+    _run_sync(
+        client,
+        "--jobs",
+        "1",
+        env_extra={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "reads.cram.crai"},
+        expect_ok=False,
+    )
+    assert list((client.destination / ".genome-sync/staged-labs").iterdir())
 
-    # Installed reads + index pass hash check
-    (root / "labs/lr_1/reads.bam").write_bytes(bam_bytes)
-    (root / "labs/lr_1/reads.bam.bai").write_bytes(bai_bytes)
-    res = hifi_lab.assess_lab(root, manifest, verify_hashes=True)
-    assert res.status == "reads"
-    assert res.reads_rel == "labs/lr_1/reads.bam"
-    assert res.index_rel == "labs/lr_1/reads.bam.bai"
+    # Fake `df` reporting only 2 MiB free (plenty for 41 B .crai + 3 KB results, < 8 MiB staged .cram)
+    df_dir = tmp_path / "fake_df_bin"
+    df_dir.mkdir()
+    fake_df = df_dir / "df"
+    fake_df.write_text(
+        '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+        'echo "/dev/fake 1048576 1046528 ${FAKE_FREE_KB:-2048} 99% /"\n',
+        encoding="utf-8",
+    )
+    fake_df.chmod(0o755)
+    df_env = {
+        "PATH": f"{df_dir}{os.pathsep}{client.environment['PATH']}",
+        "FAKE_FREE_KB": "2048",
+    }
 
-    # Withdrawn returns withdrawal_review
-    assert hifi_lab.assess_lab(root, manifest, withdrawn=True).status == "withdrawal_review"
+    # Resuming with only 2 MiB free MUST SUCCEED because staged-labs/ is renamed in place!
+    _run_sync(client, "--jobs", "1", env_extra=df_env)
+    assert (client.destination / "labs/sr_1/reads.cram").read_bytes() == big_cram
 
-    # Tampered BAM fails verify_hashes
-    (root / "labs/lr_1/reads.bam").write_bytes(b"TAMPERED")
-    assert hifi_lab.assess_lab(root, manifest, verify_hashes=True).status == "invalid"
+    # Control: retire 8 MiB lab into _retained/ (Gen 2), then re-add it (Gen 3 -> real copy from _retained/)
+    publish_generation(remote_root, donor=client.donor, generation=2, control_seq=2, labs={})
+    _run_sync(client)
+    assert (client.destination / RETAINED_DIR / "labs/sr_1/reads.cram").is_file()
+    publish_generation(
+        remote_root,
+        donor=client.donor,
+        generation=3,
+        control_seq=3,
+        labs={"labs/sr_1/reads.cram": ("sr_1", big_cram, small_crai)},
+    )
+    low_space = _run_sync(client, "--jobs", "1", env_extra=df_env, expect_ok=False)
+    assert "Not enough free disk space" in (low_space.stdout + low_space.stderr)
+    _run_sync(client, "--jobs", "1", env_extra={**df_env, "FAKE_FREE_KB": "20480"})
+    assert (client.destination / "labs/sr_1/reads.cram").read_bytes() == big_cram
+
+
+def test_s14b_floor_equal_seq_conflict_notice_withdrawal_changes_and_staged_rollback(
+    fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
+) -> None:
+    """WARN 1 (floor last_current_sha256), WARN 2 (notice-only withdrawal changes), WARN 3 (staged-lab rollback)."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+
+    # WARN 1: Two conflicting signed CURRENT.json envelopes at control_seq=1 -> fresh folder REFUSED by external floor!
+    pub_a = publish_generation(
+        tmp_path / "w1_a",
+        donor="w1-donor",
+        generation=1,
+        control_seq=1,
+        notices=[{"notice_id": "n-1", "severity": "info", "text": "version A"}],
+        compress_db=False,
+    )
+    pub_b = publish_generation(
+        tmp_path / "w1_b",
+        donor="w1-donor",
+        generation=1,
+        control_seq=1,
+        notices=[{"notice_id": "n-1", "severity": "info", "text": "version B"}],
+        compress_db=False,
+    )
+    store.accept_control(tmp_path / "w1_dest_a", pub_a["raw_current"], pubkeys=TEST_PUBKEYS)
+    assert store.load_floor("w1-donor")["last_current_sha256"] == sha(pub_a["raw_current"])
+    with pytest.raises(Refused, match="anti-rollback floor conflict"):
+        store.accept_control(tmp_path / "w1_dest_b", pub_b["raw_current"], pubkeys=TEST_PUBKEYS)
+
+    # WARN 2: Gen 2 withdrawn ONLY by scoped target_generation=2 notice (not in withdrawn_generations, min_gen=1) ->
+    # Gen 3 shipping changes.json comparing Gen 1 -> Gen 3 activates cleanly!
+    w2_remote = tmp_path / "w2_remote"
+    w2_dest = tmp_path / "w2_dest"
+    pub1 = publish_generation(w2_remote / "g1", donor="w2-donor", generation=1, control_seq=1, compress_db=False)
+    st1 = store.activate_generation(
+        w2_dest, pub1["raw_current"], pub1["raw_manifest"], w2_remote / "g1" / "w2-donor" / pub1["manifest_prefix"],
+        pubkeys=TEST_PUBKEYS, expected_donor_id="w2-donor",
+    )
+    pub2 = publish_generation(w2_remote / "g2", donor="w2-donor", generation=2, control_seq=2, compress_db=False)
+    store.activate_generation(
+        w2_dest, pub2["raw_current"], pub2["raw_manifest"], w2_remote / "g2" / "w2-donor" / pub2["manifest_prefix"],
+        pubkeys=TEST_PUBKEYS, expected_donor_id="w2-donor",
+    )
+    scoped_wd2 = [{
+        "notice_id": "wd-g2",
+        "severity": "withdrawn",
+        "target_generation": 2,
+        "text": "Generation 2 recalled by notice only.",
+    }]
+    wd2_raw = publish_withdrawal(
+        w2_remote / "wd2",
+        donor="w2-donor",
+        control_seq=3,
+        minimum_generation=1,
+        withdrawn_generations=[],
+        notices=scoped_wd2,
+    )
+    assert store.accept_control(w2_dest, wd2_raw, pubkeys=TEST_PUBKEYS)["status"] == "WITHDRAWN"
+    probe3 = publish_generation(w2_remote / "p3", donor="w2-donor", generation=3, control_seq=4, compress_db=False)
+    prebuilt3 = (
+        probe3["db_raw"],
+        probe3["manifest"]["manifest_signed_tables"],
+        probe3["manifest"]["manifest_signed_views"],
+    )
+    changes_1_to_3 = build_changes_doc(
+        donor_id="w2-donor",
+        prev_gen=1,
+        prev_plan_sha=st1["active_plan_sha256"],
+        prev_db_sha=st1["active_db_sha256"],
+        curr_gen=3,
+        curr_plan_sha=probe3["plan_sha256"],
+        curr_db_sha=probe3["db_sha256"],
+    )
+    pub3 = publish_generation(
+        w2_remote / "g3",
+        donor="w2-donor",
+        generation=3,
+        control_seq=4,
+        minimum_generation=1,
+        withdrawn_generations=[],
+        notices=scoped_wd2,
+        prebuilt_db=prebuilt3,
+        changes_bytes=changes_1_to_3,
+        compress_db=False,
+    )
+    st3 = store.activate_generation(
+        w2_dest, pub3["raw_current"], pub3["raw_manifest"], w2_remote / "g3" / "w2-donor" / pub3["manifest_prefix"],
+        pubkeys=TEST_PUBKEYS, expected_donor_id="w2-donor",
+    )
+    assert st3["status"] == "ACTIVE" and st3["active_generation"] == 3
+
+    # WARN 3: Interrupted activation moves newly staged labs BACK into .genome-sync/staged-labs/ (never deletes them!)
+    _run_sync(client)
+    staged_dir = client.destination / ".genome-sync" / "staged-labs"
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    staged_blob = staged_dir / "deadbeef.1"
+    staged_blob.write_bytes(b"40GB-SIMULATED-READS")
+    work = tmp_path / "w3_work"
+    work.mkdir()
+    (work / "replacements.tsv").write_text(f"labs/lr_new/reads.bam\t{staged_blob}\n", encoding="utf-8")
+    with (
+        pytest.raises(KeyboardInterrupt),
+        transaction.replacing(client.destination, work),
+    ):
+        assert (client.destination / "labs/lr_new/reads.bam").read_bytes() == b"40GB-SIMULATED-READS"
+        assert not staged_blob.exists()
+        raise KeyboardInterrupt()
+    assert not (client.destination / "labs/lr_new/reads.bam").exists()
+    assert staged_blob.read_bytes() == b"40GB-SIMULATED-READS"
+
+    # SIGKILL recovery via sweep_temp_dirs also returns staged lab to .genome-sync/staged-labs/!
+    (client.destination / "labs/lr_kill").mkdir(parents=True, exist_ok=True)
+    (client.destination / "labs/lr_kill/reads.bam").write_bytes(b"SIGKILL-STAGED-READS")
+    (staged_dir / transaction.ROLLBACK_MARKER).write_bytes(
+        encode({
+            "schema": transaction.ROLLBACK_SCHEMA,
+            "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
+            "entries": [{"rel": "labs/lr_kill/reads.bam", "created": True, "staged": "sigkill.2"}],
+        })
+    )
+    assert transaction.sweep_temp_dirs(client.destination) is True
+    assert not (client.destination / "labs/lr_kill/reads.bam").exists()
+    assert (staged_dir / "sigkill.2").read_bytes() == b"SIGKILL-STAGED-READS"
 
 
 # ---------------------------------------------------------------------------

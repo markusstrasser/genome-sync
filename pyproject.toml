@@ -17,7 +17,6 @@ dependencies = [
     "duckdb==2.0.1",
     "cryptography==50.0.2",
     "backports-zstd==1.9.0; python_version < '3.14'",
-    "pysam==0.24.1 ; sys_platform == 'darwin' or sys_platform == 'linux'",
 ]
 
 [project.scripts]
@@ -25,7 +24,6 @@ genome-sync = "genome_sync.cli:main"
 
 [dependency-groups]
 dev = [
-  "numpy==2.5.5",
   "pexpect>=4.9",
   "pytest>=8.3",
   "pytest-xdist==3.8.0",

@@ -174,7 +174,7 @@ def load_floor(donor_id: str) -> dict[str, Any] | None:
         "corrupt external anti-rollback floor",
     )
     integer(doc.get("highest_control_seq"), 1)
-    hexdigest(doc.get("highest_control_sha256"))
+    hexdigest(doc.get("last_current_sha256"))
     integer(doc.get("minimum_generation"), 0)
     require(type(doc.get("withdrawn_generations")) is list, "corrupt floor withdrawn_generations")
     require(type(doc.get("seen_generations")) is dict, "corrupt floor seen_generations")
@@ -250,7 +250,7 @@ def save_floor(
             "schema_version": FLOOR_SCHEMA,
             "donor_id": donor_id,
             "highest_control_seq": current["control_seq"],
-            "highest_control_sha256": sha(raw_current),
+            "last_current_sha256": sha(raw_current),
             "minimum_generation": max(
                 current["minimum_generation"],
                 prior["minimum_generation"] if prior is not None else 0,
@@ -828,7 +828,11 @@ def _verify_staged_generation_files(
             and prev_db is not None
             and prev_gen < manifest["generation"]
         ):
-            prev_was_withdrawn = prev_gen in withdrawn_gens or prev_gen < min_gen
+            prev_was_withdrawn = (
+                prev_gen in withdrawn_gens
+                or prev_gen < min_gen
+                or (current is not None and wire.has_blocking_withdrawn_notice(current, prev_gen))
+            )
             doc_prev_gen = changes_doc["previous"]["generation"]
             if doc_prev_gen == prev_gen or (prev_gen + 1 == manifest["generation"] and not prev_was_withdrawn):
                 require(

@@ -268,22 +268,30 @@ def operator(args):
     parser.add_argument("--hours", type=int, choices=HOURS, default=DEFAULT_HOURS,
                         help="activation window in hours (default 72)")
     parser.add_argument("--pubkeys", default=None,
-                        help="pinned operator public keys JSON object (or @path/to/keys.json)")
+                        help="pinned operator public keys JSON object (or @path/to/operator-keys.json); "
+                             "defaults to configured operator keys and fails closed if none exist")
     opts = parser.parse_args(args)
     try:
         if not sys.stdout.isatty():
             raise Refused("Use a private terminal. Do not redirect invitations.")
-        pubkeys = None
-        if opts.pubkeys:
-            from . import wire
-            from .storage import Refused as StorageRefused
+        from . import store, wire
+        from .storage import Refused as StorageRefused
 
+        if opts.pubkeys:
             raw_keys = Path(opts.pubkeys[1:]).read_text(encoding="utf-8") if opts.pubkeys.startswith("@") else opts.pubkeys
             pubkeys = json.loads(raw_keys)
             try:
                 wire.validate_pubkeys(pubkeys)
             except StorageRefused as exc:
                 raise Refused(f"Invalid --pubkeys: {exc}") from None
+        else:
+            try:
+                pubkeys = store.resolve_pubkeys()
+            except StorageRefused:
+                raise Refused(
+                    "Pinned operator public keys are required; pass --pubkeys @operator-keys.json "
+                    "(or configure GENOME_SYNC_OPERATOR_KEYS / operator-keys.json)."
+                ) from None
         grant = Grant(
             secret("Confirmed delivery ID: "),
             secret("New data key ID: "),

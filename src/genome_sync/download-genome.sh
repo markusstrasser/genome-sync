@@ -95,9 +95,9 @@ SETUP AND UPDATES:
   same question with "both" as its default. The selected sections are downloaded
   whole. Noninteractive callers pass --only or --exclude.
   Downloads are differential.
-  Retention is the default: a previously managed file that is absent from the
-  new active snapshot keeps its bytes but is moved to `_retained/` and recorded
-  in the manifest's `retained_files` map instead of `files`. A complete,
+  Retention is the default: a previously managed lab file that is absent from
+  the new active snapshot keeps its bytes, moves to `_retained/`, and is
+  recorded in `.genome-sync/state.json` (`retained_labs`). A complete,
   validated sync makes the live tree mirror the active snapshot. Deleting
   retained files is a separate explicit choice — pass --prune when you want
   them removed. A later snapshot that re-adds a retained file restores it from `_retained/` without
@@ -514,9 +514,8 @@ progress_subject() {
   local relative="$1"
   local filename="${relative##*/}"
   case "$relative" in
-    generations/*|results/*) printf 'results · %s' "$filename" ;;
+    generations/*) printf 'results · %s' "$filename" ;;
     labs/*) printf 'lab · %s' "$filename" ;;
-    sources/*) printf 'source · %s' "$filename" ;;
     *) printf '%s' "$relative" ;;
   esac
 }
@@ -904,7 +903,7 @@ elif operation == "install":
     if stat.S_ISLNK(temp_stat.st_mode) or not stat.S_ISREG(temp_stat.st_mode):
         fail("temporary download is not a regular file")
     with os.fdopen(os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW), "rb") as staged:
-        if relative.startswith(("generations/", "results/", "sources/")):
+        if relative.startswith("generations/"):
             os.fchmod(staged.fileno(), 0o400)
         sync(staged.fileno())
     parent_fd, name = open_parent(relative, create=True)
@@ -1078,13 +1077,12 @@ RAWJSON="$CONTROL_DIR/remote.json"
 VERIFIED="$CONTROL_DIR/verified.tsv"
 TODO="$CONTROL_DIR/todo.tsv"
 PRUNES="$CONTROL_DIR/prunes.txt"
-HASHES="$CONTROL_DIR/local-hashes.tsv"
 sync_bridge() {
   "${PY[@]}" -I -c 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module("genome_sync.sync_bridge",run_name="__main__")' "$CLIENT_SRC" "$@"
 }
 LOCAL_INDEX="$CONTROL_DIR/local-content-index.tsv"
 SESSION_LOG="$CONTROL_DIR/sync.log"
-touch "$VERIFIED" "$TODO" "$PRUNES" "$HASHES" "$LOCAL_INDEX" "$CONTROL_DIR/managed.txt" || exit 1
+touch "$VERIFIED" "$TODO" "$PRUNES" "$LOCAL_INDEX" "$CONTROL_DIR/managed.txt" || exit 1
 # A lost line in a work list would end in a manifest that describes other files.
 append() {
   local list="$1"; shift
@@ -1254,9 +1252,6 @@ sync_bridge plan "$RAWJSON" "$DONOR" "$ONLY" "$EXCLUDE" "$BUCKET" "$CONTROL_DIR"
 
 save_operator_pubkeys() {
   if [ -z "$ENROLLED_PUBKEYS" ]; then
-    if [ "$ENROLL" = "replace" ]; then
-      rm -f -- "${CONFIG_ROOT}/operator-keys.json" || true
-    fi
     return 0
   fi
   "${PY[@]}" -I -c '
@@ -1331,7 +1326,7 @@ if [ "$COMMAND" != "setup" ]; then
   unset KEY_ID APP_KEY B2_APPLICATION_KEY_ID B2_APPLICATION_KEY
 fi
 
-new=0; changed=0; unchanged=0; reused=0; total_xfer=0; local_reuse_bytes=0
+new=0; changed=0; unchanged=0; reused=0; total_xfer=0; local_reuse_bytes=0; reuse_copy_bytes=0
 # Disk need: bytes that end up installed, plus the stored zstd temps that can sit
 # beside their decoded output (at most JOBS of them in flight at once).
 verified_local=0; install_bytes=0; encoded_downloads=0; max_encoded_stored=0
@@ -1360,6 +1355,10 @@ while IFS=$'\t' read -r remote_sha1 size expected_sha256 key relative encoding l
     fi
     if [ -n "$reuse_source" ]; then
       reused=$((reused + 1)); local_reuse_bytes=$((local_reuse_bytes + local_size))
+      # Staged labs are renamed in place into labs/ (0 extra bytes); copies from _retained/ still need space.
+      if [[ "$reuse_source" != .genome-sync/staged-labs/* ]] || [[ "$relative" != labs/* ]]; then
+        reuse_copy_bytes=$((reuse_copy_bytes + local_size))
+      fi
       append "$TODO" 'reused-local\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$remote_sha1" "$size" "$expected_sha256" "$key" "$relative" "$encoding" "$logical_size" "$logical_sha256" "$reuse_source"
     else
       total_xfer=$((total_xfer + size)); install_bytes=$((install_bytes + local_size))
@@ -1378,14 +1377,6 @@ $observed
 EOF
     if [ "$observed_size" = "$local_size" ] && [ "$observed_sha256" = "$local_sha256" ]; then
       unchanged=$((unchanged + 1)); verified_local=$((verified_local + local_size))
-      if [ "$encoding" = "zstd" ]; then
-        # The local file is the decoded form: no B2 object ever held these exact
-        # bytes, so there is no remote SHA-1 to record for them.
-        append "$HASHES" '%s\t%s\t%s\t%s\t%s\n' "$relative" "$local_size" "unverified" "$observed_sha256" "activated_plan_logical_sha256_verified"
-      else
-        proof="activated_plan_sha256_verified"
-        append "$HASHES" '%s\t%s\t%s\t%s\t%s\n' "$relative" "$size" "$remote_sha1" "$observed_sha256" "$proof"
-      fi
     else
       if ! grep -Fxqs -- "$relative" "$CONTROL_DIR/managed.txt"; then
         progress_newline
@@ -1446,7 +1437,7 @@ if [ "$PRUNE" -eq 0 ]; then
   retired_bytes=$(awk -F '\t' 'FILENAME == ARGV[1] {retire[$1]=1; next} $4 !~ /^_retained\// && ($4 in retire) {s += $1} END {printf "%.0f", s}' "$PRUNES" "$LOCAL_INDEX")
   extra_bytes=$((extra_bytes + retired_bytes))
 fi
-NEED_KB=$(awk "BEGIN{printf \"%.0f\", (${install_bytes}+${local_reuse_bytes}+${transport_peak_bytes}+${extra_bytes})/1024*1.1}")
+NEED_KB=$(awk "BEGIN{printf \"%.0f\", (${install_bytes}+${reuse_copy_bytes}+${transport_peak_bytes}+${extra_bytes})/1024*1.1}")
 FREE_KB=$(df -Pk "$SPACE_ROOT" | awk 'NR==2{print $4}')
 lab_bytes=$(awk -F '\t' '$1!="reused-local" && $6 ~ /^labs\// {s+=$3} END {printf "%.0f",s}' "$TODO")
 if [ "$ONLY" != lab ] && [ "$EXCLUDE" != results ]; then
@@ -1550,7 +1541,7 @@ fi
 
 # One download worker: capture a single object into its own private temp under
 # $TEMP_ROOT and publish an atomic status file in $PREFETCH_DIR. Runs inside a
-# worker subshell. A worker NEVER calls fs_guard install, never writes $HASHES,
+# worker subshell. A worker NEVER calls fs_guard install,
 # and never touches the destination tree — it writes only inside $TEMP_ROOT (the
 # object bytes) and $PREFETCH_DIR under CONTROL_DIR (status/log bookkeeping).
 prefetch_fetch_one() {
@@ -1831,13 +1822,6 @@ EOF
       *) fs_guard install "$relative" "$install_temporary" || exit 1 ;;
     esac
     [ -n "$transport_temporary" ] && { rm -f -- "$transport_temporary" || exit 1; }
-    if [ "$encoding" = "zstd" ]; then
-      # Recorded as what is on disk: the decoded size and digest, with no remote
-      # SHA-1 (the manifest step attaches the stored transport identity).
-      append "$HASHES" '%s\t%s\t%s\t%s\t%s\n' "$relative" "$observed_size" "unverified" "$observed_sha256" "$proof"
-    else
-      append "$HASHES" '%s\t%s\t%s\t%s\t%s\n' "$relative" "$size" "$remote_sha1" "$observed_sha256" "$proof"
-    fi
     completed_work=$((completed_work + item_work))
     render_progress "$completed_work" "$total_work" "$item_index" "$item_count" "$(progress_subject "$relative")"
     log_event "file finish index=${item_index}/${item_count} bytes=${size} path=${relative} proof=${proof}"

@@ -151,7 +151,20 @@ def _recover_temp_rollback(root: Path, temp_dir: Path) -> bool:
                 target = root / rel
                 if item.get("created") is True:
                     if exists(target):
-                        remove(target, prune_to=root)
+                        staged_name = item.get("staged")
+                        if (
+                            isinstance(staged_name, str)
+                            and staged_name
+                            and "/" not in staged_name
+                            and staged_name not in (".", "..")
+                        ):
+                            with directory(target.parent) as fd, directory(temp_dir) as staged_fd:
+                                os.replace(target.name, staged_name, src_dir_fd=fd, dst_dir_fd=staged_fd)
+                                sync(staged_fd)
+                                sync(fd)
+                            store._prune_empty_parents(target, root)
+                        else:
+                            remove(target, prune_to=root)
                     continue
                 backup_name = item["backup"]
                 require(
@@ -264,30 +277,23 @@ def reuse_files(root: Path, work: Path) -> None:
     """Copy a batch of reusable local files before starting the B2 worker queue."""
     queue = work / "todo.tsv"
     remaining = []
-    with (work / "local-hashes.tsv").open("a", encoding="utf-8") as verified:
-        for line in queue.read_text(encoding="utf-8").splitlines():
-            action, remote, _, _, _, rel, codec, size, digest, source = line.split("\t")
-            if action != "reused-local" or not rel.startswith("generations/"):
-                remaining.append(line)
-                continue
-            require(not exists(root / rel), "staging destination already exists")
-            if codec == "zstd":
-                remote = "unverified"
-            try:
-                copy(
-                    root / source,
-                    root / rel,
-                    digest,
-                    sha1=None if remote == "unverified" else remote,
-                )
-            except (FileNotFoundError, Corrupt) as error:
-                raise Corrupt("Local copy changed. Run genome-sync again for a new estimate.") from error
-            proof = (
-                "activated_plan_logical_sha256_verified"
-                if codec == "zstd"
-                else "activated_plan_sha256_verified"
+    for line in queue.read_text(encoding="utf-8").splitlines():
+        action, remote, _, _, _, rel, codec, _, digest, source = line.split("\t")
+        if action != "reused-local" or not rel.startswith("generations/"):
+            remaining.append(line)
+            continue
+        require(not exists(root / rel), "staging destination already exists")
+        if codec == "zstd":
+            remote = "unverified"
+        try:
+            copy(
+                root / source,
+                root / rel,
+                digest,
+                sha1=None if remote == "unverified" else remote,
             )
-            print(rel, size, remote, digest, proof, sep="\t", file=verified)
+        except (FileNotFoundError, Corrupt) as error:
+            raise Corrupt("Local copy changed. Run genome-sync again for a new estimate.") from error
     queue.write_text("".join(line + "\n" for line in remaining), encoding="utf-8")
 
 
@@ -309,6 +315,7 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
     prior_state = store.load_local_state(root)
     prior_owned_labs = dict(prior_state.get("owned_labs", {})) if prior_state else {}
     prior_state_sha = _state_digest(root)
+    staged_labs_dir = (root / store.STATE_DIR / "staged-labs").resolve()
     planned = []
     backup_groups: dict[Path, list[dict[str, Any]]] = {}
     for rel, temporary_text in rows:
@@ -318,8 +325,16 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
         is_new = not exists(target)
         old = temporary.with_name(temporary.name + ".old")
         require(not exists(old), "backup path already exists")
-        planned.append((rel, target, temporary, old, is_new))
-        entry = {"rel": rel, "created": True} if is_new else {"rel": rel, "backup": old.name}
+        staged_back = (
+            temporary if (is_new and temporary.parent.resolve() == staged_labs_dir) else None
+        )
+        planned.append((rel, target, temporary, old, is_new, staged_back))
+        if is_new:
+            entry: dict[str, Any] = {"rel": rel, "created": True}
+            if staged_back is not None:
+                entry["staged"] = staged_back.name
+        else:
+            entry = {"rel": rel, "backup": old.name}
         backup_groups.setdefault(old.parent, []).append(entry)
 
     for backup_dir, entries in backup_groups.items():
@@ -332,18 +347,18 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
             }),
         )
 
-    kept: list[tuple[str, Path | None, Path]] = []
+    kept: list[tuple[str, Path | None, Path, Path | None]] = []
     with _trap_termination():
         try:
-            for rel, target, temporary, old, is_new in planned:
+            for rel, target, temporary, old, is_new, staged_back in planned:
                 with directory(target.parent, create=is_new) as fd, directory(old.parent) as backup_fd:
                     if is_new:
-                        kept.append((rel, None, target))
+                        kept.append((rel, None, target, staged_back))
                         os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                         sync(fd)
                         sync(backup_fd)
                     else:
-                        kept.append((rel, old, target))
+                        kept.append((rel, old, target, None))
                         os.replace(target.name, old.name, src_dir_fd=fd, dst_dir_fd=backup_fd)
                         sync(backup_fd)
                         os.replace(temporary.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
@@ -351,7 +366,7 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
                         sync(backup_fd)
             if retain_replaced:
                 prior_retained = dict(prior_state.get("retained_labs", {})) if prior_state else {}
-                for rel, old, _ in kept:
+                for rel, old, _, _ in kept:
                     if old is not None and exists(old):
                         with regular(old) as src:
                             observed_sha = hashlib.file_digest(src, "sha256").hexdigest()
@@ -376,17 +391,24 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
                 except Exception:  # noqa: BLE001
                     unchanged = True
                 if unchanged:
-                    for _rel, old, target in reversed(kept):
+                    for _rel, old, target, staged_back in reversed(kept):
                         if old is None:
                             if exists(target):
-                                remove(target, prune_to=root)
+                                if staged_back is not None:
+                                    with directory(target.parent) as fd, directory(staged_back.parent) as staged_fd:
+                                        os.replace(target.name, staged_back.name, src_dir_fd=fd, dst_dir_fd=staged_fd)
+                                        sync(staged_fd)
+                                        sync(fd)
+                                    store._prune_empty_parents(target, root)
+                                else:
+                                    remove(target, prune_to=root)
                         elif exists(old):
                             with directory(target.parent) as fd, directory(old.parent) as backup_fd:
                                 os.replace(old.name, target.name, src_dir_fd=backup_fd, dst_dir_fd=fd)
                                 sync(fd)
                                 sync(backup_fd)
                 else:
-                    for _rel, old, _ in kept:
+                    for _rel, old, _, _ in kept:
                         if old is not None and exists(old):
                             remove(old)
                 for backup_dir in backup_groups:
@@ -397,7 +419,7 @@ def replacing(root: Path, work: Path, *, retain_replaced: bool = False):
             raise
         else:
             with _defer_signals():
-                for _rel, old, _ in kept:
+                for _rel, old, _, _ in kept:
                     if old is not None and exists(old):
                         remove(old)
                 for backup_dir in backup_groups:
