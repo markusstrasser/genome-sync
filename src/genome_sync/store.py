@@ -1271,9 +1271,18 @@ def reclaim_generations(
         else:
             pending_survey_hashes = []
         for prefix in sorted(candidates - {keep_prefix}):
-            # Keep any generation whose survey.md could not be read until root/survey.md is settled,
-            # so a transient read failure never deletes the last proof of survey ownership.
+            # Delete all withdrawn genomic results immediately; if survey.md could not be read and
+            # root/survey.md is still present, keep only survey.md itself as ownership proof until settled.
             if prefix in unread_survey_prefixes and left(SURVEY):
+                gen_dir = root / GENERATIONS_DIR / prefix
+                if gen_dir.is_dir() and not gen_dir.is_symlink():
+                    with suppress(OSError):
+                        os.chmod(gen_dir, 0o700)
+                    for entry in sorted(gen_dir.iterdir()):
+                        if entry.name == SURVEY:
+                            continue
+                        rel = f"{GENERATIONS_DIR}/{prefix}/{entry.name}"
+                        delete(rel, remove_tree if entry.is_dir() and not entry.is_symlink() else remove)
                 continue
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)

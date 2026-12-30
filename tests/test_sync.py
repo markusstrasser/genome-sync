@@ -941,6 +941,8 @@ def test_unreadable_generation_survey_with_lost_state_keeps_generation_until_set
         failed = run_cli(saved, "sync", "--yes")
         assert failed.returncode == 1 and "survey.md" in failed.stderr
         assert folder.is_dir() and (root / "survey.md").is_file()
+        assert [p.name for p in folder.iterdir()] == ["survey.md"]
+        assert not (folder / "genome.duckdb").exists()
         assert not (root / REPORT).exists()
         assert store.load_local_state(root)["status"] == "WITHDRAWN"
     finally:
