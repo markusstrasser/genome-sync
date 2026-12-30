@@ -17,8 +17,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import NoReturn
 
-from . import config, store
-from .storage import Refused, require
+from . import config, storage, store
+from .storage import Refused, advice, require
 
 # Donors track `released`, never `main`. `main` is a candidate branch: a commit only
 # reaches a donor once `just donor-client-release` (in the genomics repo) has run both
@@ -62,6 +62,9 @@ def _refresh_from_source() -> bool:
     if os.environ.get(DISABLE_VARIABLE):
         return False
     if _is_development_checkout():
+        return False
+    if storage.WINDOWS:  # Windows cannot replace a program while it runs.
+        print(f"To update genome-sync on Windows, run: uv tool install --force {SOURCE}", file=sys.stderr)
         return False
     uv_executable = shutil.which("uv")
     if uv_executable is None:
@@ -502,8 +505,8 @@ def _stop(message: str, code: int) -> NoReturn:
 
 def main(argv: list[str] | None = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if sys.platform in {"win32", "cygwin", "msys"}:
-        sys.exit("Use the Linux package inside Ubuntu on WSL2. Native Windows is unsupported.")
+    if sys.platform in {"cygwin", "msys"}:
+        sys.exit("Use Python for Windows, or Ubuntu on WSL2. Cygwin and MSYS Python are unsupported.")
     if _is_wsl() and "wsl2" not in os.uname().release.lower():
         sys.exit("Use Ubuntu on WSL2. WSL1 is unsupported.")
     if arguments[:1] in (["-h"], ["--help"], ["help"]):
@@ -520,7 +523,7 @@ def main(argv: list[str] | None = None) -> None:
         command(arguments)
     except PermissionError as exc:
         hint = " On macOS, allow your terminal in System Settings > Privacy & Security > Files and Folders."
-        _stop(f"{exc}.{hint if sys.platform == 'darwin' else ''}", 1)
+        _stop(f"{exc}.{hint if sys.platform == 'darwin' else advice(exc)}", 1)
     except (Refused, OSError) as exc:
         _stop(str(exc), 1)
     except (KeyboardInterrupt, EOFError):

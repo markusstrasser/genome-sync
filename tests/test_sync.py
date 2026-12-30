@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,10 +17,17 @@ from types import SimpleNamespace
 
 import pytest
 from b2sdk.v3 import B2Api, B2HttpApiConfig, InMemoryAccountInfo, RawSimulator
-from conftest import SETUP_KEYS, TEST_PUBKEYS, publish_generation, run_cli
+from conftest import (
+    SETUP_KEYS,
+    TEST_PUBKEYS,
+    FakeRemote,
+    publish_generation,
+    publish_withdrawal,
+    run_cli,
+)
 
-from genome_sync import cli, config, store, sync, transaction
-from genome_sync.storage import BUCKET, REPORT, Refused
+from genome_sync import cli, config, storage, store, sync, transaction
+from genome_sync.storage import BUCKET, DB, GENERATIONS_DIR, GUIDE, REPORT, Refused
 
 
 @pytest.fixture
@@ -228,7 +238,224 @@ def test_more_workers_than_files(saved):
     assert "Changes: 0 new, 0 replaced, 9 unchanged" in again.stdout
 
 
+# --- withdrawal
+
+
+def withdraw(client, *, control_seq: int = 2) -> bytes:
+    """Publish a withdrawal of generation 1."""
+    remote = Path(client.environment["FAKE_B2_ROOT"])
+    [folder] = (remote / "tester").glob("g1-*")
+    digest = hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()
+    return publish_withdrawal(
+        remote,
+        control_seq=control_seq,
+        minimum_generation=2,
+        withdrawn_generations=[{
+            "generation": 1,
+            "manifest_sha256": digest,
+            "reason": "recalled",
+            "withdrawn_at": "2026-12-29T13:00:00Z",
+        }],
+    )
+
+
+@pytest.mark.parametrize("stuck", [DB, REPORT])
+def test_a_withdrawn_file_that_cannot_be_deleted_is_an_error_until_it_is_gone(saved, monkeypatch, stuck):
+    """EACCES once looked like a busy lock, so gc and sync reported success over withdrawn files."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    folder = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    withdraw(saved)
+    unlink = os.unlink
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name == stuck:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", refuse)
+        for command in (("sync", "--yes"), ("sync", "--yes", "--only", "lab"), ("local", "gc", str(root))):
+            run = run_cli(saved, *command)
+            assert run.returncode == 1 and "could not be deleted" in run.stderr, (command, run.stdout, run.stderr)
+            assert (folder.name if stuck == DB else REPORT) in run.stderr and "removed_generations" not in run.stdout
+            # The withdrawal itself is on record, so nothing can be read through the client.
+            assert store.load_local_state(root)["status"] == "WITHDRAWN"
+            assert "WITHDRAWN" in (root / GUIDE).read_text(encoding="utf-8")
+            assert run_cli(saved, "query", str(root), stdin="SELECT 1").returncode == 3
+        # One stuck file does not protect the others.
+        assert (folder / DB).exists() == (stuck == DB) and (root / REPORT).exists() == (stuck == REPORT)
+        assert not (folder / "report_items.json").exists()
+
+    done = run_cli(saved, "local", "gc", str(root))
+    assert done.returncode == 0, done.stderr
+    assert not folder.exists() and not (root / REPORT).exists()
+
+
+def test_a_leftover_of_a_replaced_release_is_retried_by_the_next_sync(saved, monkeypatch):
+    """The state is ACTIVE again by then, and a lab-only sync never activates results."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    old = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    publish_generation(Path(saved.environment["FAKE_B2_ROOT"]), generation=2)
+    rmtree = shutil.rmtree
+
+    def refuse(path, *args, **kwargs):
+        if Path(path) == old:
+            kwargs["onexc"](os.rmdir, str(path), PermissionError(errno.EACCES, "Permission denied", str(path)))
+        else:
+            rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", refuse)
+        assert run_cli(saved, "sync", "--yes").returncode == 1
+        state = store.load_local_state(root)
+        assert state["active_generation"] == 2 and old.name in state["owned_generations"] and old.exists()
+        assert run_cli(saved, "sync", "--yes", "--only", "lab").returncode == 1
+    assert run_cli(saved, "sync", "--yes", "--only", "lab").returncode == 0
+    assert not old.exists() and store.load_local_state(root)["owned_generations"] == [state["active_prefix"]]
+
+
+def test_gc_waits_for_another_cleanup_instead_of_skipping(saved):
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    orphan = root / GENERATIONS_DIR / "g9-0123456789ab"
+    orphan.mkdir()
+    removed: list[str] = []
+    thread = threading.Thread(target=lambda: removed.extend(store.reclaim_generations(root)))
+    with store.gc_lock(root):
+        thread.start()
+        thread.join(0.3)
+        assert thread.is_alive() and orphan.exists()
+    thread.join(10)
+    assert removed == [orphan.name] and not orphan.exists()
+
+
+# --- the check just before activation
+
+
+def at_recheck(monkeypatch, action) -> None:
+    """Run `action` when the client reads CURRENT.json for the second time in one sync."""
+    read = FakeRemote.read
+
+    def spy(self, name):
+        if name == "CURRENT.json":
+            self.current_reads = getattr(self, "current_reads", 0) + 1
+            if self.current_reads == 2:
+                action()
+        return read(self, name)
+
+    monkeypatch.setattr(FakeRemote, "read", spy)
+
+
+def offline() -> None:
+    raise Refused("B2 failed while reading CURRENT.json")
+
+
+@pytest.mark.parametrize("only", ["all", "results", "lab"])
+@pytest.mark.parametrize("event", ["withdrawal", "offline"])
+def test_nothing_is_activated_without_a_fresh_check(saved, monkeypatch, only, event):
+    """Everything is downloaded by then. A withdrawal or a failed check must still win."""
+    root = saved.destination
+    with monkeypatch.context() as patch:
+        at_recheck(patch, offline if event == "offline" else lambda: withdraw(saved))
+        run = run_cli(saved, "sync", "--yes", "--only", only)
+    assert run.returncode == 1 and "Traceback" not in run.stderr
+    assert ("could not confirm" if event == "offline" else "changed during the download") in run.stderr
+    assert not (root / REPORT).exists() and not (root / "labs").exists()
+    assert not (root / GENERATIONS_DIR).exists() or not list((root / GENERATIONS_DIR).iterdir())
+    state = store.load_local_state(root)
+    assert state["status"] == ("WAITING" if event == "offline" else "WITHDRAWN")
+    assert state["active_generation"] is None and not state["owned_labs"]
+
+
+@pytest.mark.parametrize("event", ["new release", "offline"])
+def test_a_failed_check_keeps_the_installed_release(saved, monkeypatch, event):
+    """A sync without changes has no staged results. It must not delete the installed ones instead."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    with monkeypatch.context() as patch:
+        at_recheck(patch, offline if event == "offline" else lambda: publish_generation(remote, generation=2))
+        assert run_cli(saved, "sync", "--yes").returncode == 1
+    assert run_cli(saved, "local", "verify", str(root)).returncode == 0
+    assert store.load_local_state(root)["active_generation"] == 1
+
+
 # --- interruptions
+
+
+class Killed(BaseException):
+    """Ends the process at once, as a power failure does."""
+
+
+def test_a_crash_during_activation_never_pairs_a_report_with_another_release(saved, tmp_path, monkeypatch):
+    """Both reports have the same size, so a size check cannot tell them apart."""
+    root, state_home = saved.destination, Path(saved.environment["XDG_STATE_HOME"])
+    reports = {1: "Report A: BRCA1 refused\n", 2: "Report B: BRCA1 present\n"}
+    assert len(reports[1]) == len(reports[2])
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1, report_text=reports[1])
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    new = publish_generation(remote, generation=2, report_text=reports[2], compress_db=False)
+    store.accept_control(root, new["raw_current"], pubkeys=TEST_PUBKEYS)
+    before = tmp_path / "before"
+    shutil.copytree(root, before / "root")
+    shutil.copytree(state_home, before / "state")
+    delivery = remote / "tester" / new["manifest_prefix"]
+
+    def activate(crash_at: int) -> int:
+        """Activate generation 2 and crash before step `crash_at`. Return the number of steps."""
+        steps = 0
+
+        def crashing(function):
+            def step(*args, **kwargs):
+                nonlocal steps
+                steps += 1
+                if steps == crash_at:
+                    raise Killed
+                return function(*args, **kwargs)
+            return step
+
+        stage = root / GENERATIONS_DIR / f".staging-{new['manifest_prefix']}"
+        shutil.copytree(delivery, stage)
+        with monkeypatch.context() as patch:
+            for name in ("put", "remove", "_publish_root", "reclaim_generations"):
+                patch.setattr(store, name, crashing(getattr(store, name)))
+            store.activate_generation(root, new["raw_current"], new["raw_manifest"], stage, pubkeys=TEST_PUBKEYS)
+        return steps
+
+    def check() -> int:
+        generation = store.load_local_state(root)["active_generation"]
+        if (root / REPORT).exists():
+            assert (root / REPORT).read_text() == reports[generation]
+        # Opening the folder completes the interrupted step.
+        assert run_cli(saved, "query", str(root), stdin="SELECT 1 AS ok").returncode == 0
+        assert (root / REPORT).read_text() == reports[generation]
+        assert f"g{generation}-" in (root / GUIDE).read_text(encoding="utf-8")
+        assert run_cli(saved, "local", "verify", str(root)).returncode == 0
+        return generation
+
+    steps = activate(0)
+    assert check() == 2 and steps >= 8
+    seen = []
+    for crash_at in range(1, steps + 1):
+        for saved_copy, live in ((before / "root", root), (before / "state", state_home)):
+            storage.remove_tree(live)
+            shutil.copytree(saved_copy, live)
+        with pytest.raises(Killed):
+            activate(crash_at)
+        seen.append(check())
+    assert seen == sorted(seen) and set(seen) == {1, 2}, seen  # crashes on both sides of the commit
+
+
+def test_a_report_of_another_release_with_the_same_size_is_refused(saved):
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    report = root / REPORT
+    report.write_bytes(report.read_bytes()[::-1])
+    run = run_cli(saved, "query", str(root), stdin="SELECT 1")
+    assert run.returncode == 3 and "SHA-256 mismatch" in run.stderr
 
 
 def test_an_interrupt_while_downloads_are_queued_is_seen(monkeypatch):

@@ -14,7 +14,7 @@ Check the system and architecture with `uname -sm` in the intended terminal. The
 | Ubuntu 24.04 on x86-64 or ARM64 | `-linux-x86_64.tar.gz` or `-linux-aarch64.tar.gz` | A shell and standard system utilities |
 | Windows with Ubuntu 24.04 on WSL2 | Matching Linux archive | Run all Linux steps inside Ubuntu. Verify version 2 with `wsl.exe -l -v` in PowerShell. Use the Linux home directory. |
 
-These are pilot targets. Continue only if the sender has published a matching immutable release. Native Windows, Git Bash, WSL1 and Intel Mac installers are unsupported. If WSL2 is missing, explain the [Microsoft setup](https://learn.microsoft.com/en-us/windows/wsl/install) and get the owner’s agreement before changing Windows. Installation may require a restart.
+These are pilot targets. Continue only if the sender has published a matching immutable release. There are no installers for native Windows, Git Bash, WSL1 or Intel Macs. The [source installation](README.md#install--first-run) runs on native Windows, but it has no release to verify. Use it only if the sender asked for it. If WSL2 is missing, explain the [Microsoft setup](https://learn.microsoft.com/en-us/windows/wsl/install) and get the owner’s agreement before changing Windows. Installation may require a restart.
 
 ## Verify before installing
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import fcntl
 import functools
 import hashlib
 import io
@@ -27,7 +26,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from genome_sync import cli, sync, wire
 from genome_sync.changes import CHANGES_SCHEMA_VERSION
-from genome_sync.storage import DB, REPORT, Refused, encode, sha
+from genome_sync.storage import DB, REPORT, Refused, encode, lock, sha
 
 # A shell's background job ignores Ctrl-C, and so would every client that a test starts.
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -204,8 +203,7 @@ def seed_root(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathF
 def once(seed_root: Path, name: str, build) -> Path:
     seed_root.mkdir(parents=True, exist_ok=True)
     root, done = seed_root / name, seed_root / f"{name}.done"
-    with (seed_root / f"{name}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with lock(seed_root / f"{name}.lock"):
         if not done.exists():
             staging = seed_root / f".{name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
             staging.mkdir()

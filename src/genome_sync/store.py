@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import re
 import shutil
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from .storage import (
     SYNC_LOCK,
     Refused,
     SnapshotStaleWithdrawn,
+    advice,
     canonical,
     check,
     decode,
@@ -44,6 +46,7 @@ from .storage import (
     put,
     read,
     remove,
+    remove_tree,
     rename,
     require,
     sha,
@@ -61,6 +64,10 @@ _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
 PINNED_OPERATOR_KEYS: dict[str, str] = {}
 OPERATOR_KEYS_ENV = "GENOME_SYNC_OPERATOR_KEYS"
 OPERATOR_KEYS_FILE = "operator-keys.json"
+
+
+class CleanupFailed(Refused):
+    """Withdrawn or replaced files are still on disk. The state is committed and the next run tries again."""
 
 
 def _load_enrolled_pubkeys() -> dict[str, str] | None:
@@ -175,7 +182,7 @@ def save_floor(
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Monotonically advance and fsync the external anti-rollback floor under a per-donor lock."""
-    with lock(floor_path(donor_id).with_suffix(".lock"), fcntl.LOCK_EX):
+    with lock(floor_path(donor_id).with_suffix(".lock")):
         prior = load_floor(donor_id)
         if prior is not None:
             wire.check_current_transition(current, raw_current, floor=prior)
@@ -230,19 +237,23 @@ def save_floor(
 
 def control_lock(root: Path):
     """Separate control-acceptance lock (never held across SQL reads or long downloads)."""
-    return lock(state_dir(root) / CONTROL_LOCK, fcntl.LOCK_EX)
+    return lock(state_dir(root) / CONTROL_LOCK)
 
 
 def gc_lock(root: Path):
-    """File-reclamation lock decoupled from control acceptance. Raises BlockingIOError if busy."""
-    return lock(state_dir(root) / GC_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    """File-reclamation lock, taken before the control lock.
+
+    Waits for another reclamation. Skipping instead could leave a withdrawal that was accepted
+    after the other process read the state, and still report success.
+    """
+    return lock(state_dir(root) / GC_LOCK)
 
 
 def sync_lock(root: Path):
     """One sync per folder, from sweep through activation."""
     return lock(
         state_dir(root) / SYNC_LOCK,
-        fcntl.LOCK_EX | fcntl.LOCK_NB,
+        blocking=False,
         busy="another genome-sync is already running on this folder",
     )
 
@@ -347,17 +358,6 @@ def _chmod_readonly_tree(folder: Path) -> None:
         for name in filenames:
             os.chmod(Path(dirpath) / name, 0o444)
         os.chmod(dirpath, 0o555)
-
-
-def remove_tree(folder: Path) -> None:
-    """Delete a folder, even a read-only generation. Never deletes what a link points to."""
-    if folder.is_symlink():
-        folder.unlink()
-        return
-    for dirpath, _, _ in os.walk(folder):
-        os.chmod(dirpath, 0o700)
-    if folder.exists():
-        shutil.rmtree(folder)
 
 
 def _trim_bullet(text: str, limit: int = 160) -> str:
@@ -508,6 +508,33 @@ def _ensure_evidence_md(root: Path, staged_gen_dir: Path | None = None) -> None:
         put(root / EVIDENCE_GUIDE, DEFAULT_EVIDENCE_MD.encode("utf-8"), mode=0o644)
 
 
+def _guide(current: dict[str, Any], state: dict[str, Any]) -> str:
+    return render_start_here(
+        state["status"],
+        donor_id=state["donor_id"],
+        generation=state["active_generation"],
+        manifest_prefix=state["active_prefix"],
+        assays=state["assays"],
+        notices=current["notices"],
+        withdrawn_generations=current["withdrawn_generations"],
+        lab_paths=sorted(state["owned_labs"]),
+    )
+
+
+def _publish_root(root: Path, manifest: dict[str, Any], gen_dir: Path, guide: str) -> None:
+    """Copy the committed generation's guide and report to the donor folder. Safe to repeat.
+
+    The report goes last. Activation deletes the old one before it commits `state.json`, so a
+    missing report always means that this step has not finished, and an old report never stands
+    beside a new state.
+    """
+    _ensure_evidence_md(root, gen_dir)
+    put(root / GUIDE, guide.encode("utf-8"), mode=0o644)
+    [entry] = (entry for entry in manifest["files"] if entry["logical_path"] == REPORT)
+    if not matches(root / REPORT, entry["sha256"], entry["bytes"]):
+        put(root / REPORT, read(gen_dir / REPORT, entry["sha256"]), mode=0o644)
+
+
 def _effective_status(
     current: dict[str, Any],
     prior_state: dict[str, Any] | None,
@@ -636,23 +663,16 @@ def accept_control(
         }
         if prior_state and prior_state.get("pending_lab_cleanup") is not None:
             new_state["pending_lab_cleanup"] = prior_state["pending_lab_cleanup"]
-        guide_text = render_start_here(
-            status,
-            donor_id=donor_id,
-            generation=new_state["active_generation"],
-            manifest_prefix=new_state["active_prefix"],
-            assays=new_state["assays"],
-            notices=current["notices"],
-            withdrawn_generations=current["withdrawn_generations"],
-            lab_paths=sorted(new_state["owned_labs"]),
-        )
+        guide_text = _guide(current, new_state)
 
         # 2. Advance external anti-rollback floor FIRST so a crash can never lose floor progress.
         save_floor(donor_id, current, raw_current)
 
-        # 3. Unlink donor_report.txt BEFORE committing WAITING/WITHDRAWN!
+        # 3. Unlink donor_report.txt BEFORE committing WAITING/WITHDRAWN! A failure must not stop the
+        # commit. `reclaim_generations` below tries again and reports it.
         if status != "ACTIVE":
-            _unlink_report(root)
+            with suppress(OSError):
+                _unlink_report(root)
 
         # 4. Persist verbatim CURRENT.json, local state.json, EVIDENCE.md, and START_HERE.md.
         put(current_path(root), raw_current, mode=0o600)
@@ -662,7 +682,7 @@ def accept_control(
 
     # At-rest withdrawal deletion (Decision #2): immediately delete withdrawn generations/g<N>-<sha>/
     # outside control_lock under gc_lock so direct DuckDB cannot read withdrawn rows.
-    if status == "WITHDRAWN":
+    if status == "WITHDRAWN" or (status != "ACTIVE" and exists(root / REPORT)):
         reclaim_generations(root)
         return load_local_state(root) or new_state
     return new_state
@@ -674,8 +694,8 @@ def _verify_staged_generation_files(
     *,
     prior_state: dict[str, Any] | None,
     current: dict[str, Any] | None = None,
-) -> tuple[str, bytes]:
-    """Verify every file listed in manifest['files'] inside staged_dir; return (db_sha256, report_bytes)."""
+) -> str:
+    """Verify every file listed in manifest['files'] inside staged_dir; return the database SHA-256."""
     expected_logical = {entry["logical_path"]: entry for entry in manifest["files"]}
     members = [path for path in staged_dir.rglob("*") if path.is_symlink() or not path.is_dir()]
     require(all(path.is_file() and not path.is_symlink() for path in members), "unsafe file in staged generation")
@@ -692,7 +712,6 @@ def _verify_staged_generation_files(
     )
 
     db_sha = expected_logical[DB]["sha256"]
-    report_bytes = read(staged_dir / REPORT, expected_logical[REPORT]["sha256"])
 
     # Verify changes.json if present (and bind interval when upgrading from an unwithdrawn prior gen).
     if manifest["changes_sha256"] is not None:
@@ -751,7 +770,7 @@ def _verify_staged_generation_files(
                     "changes.json interval mismatch against prior generation",
                 )
 
-    return db_sha, report_bytes
+    return db_sha
 
 
 def is_generation_intact(
@@ -973,7 +992,7 @@ def activate_generation(
         if prior_state is not None:
             require(prior_state["donor_id"] == donor_id, "local state donor_id mismatch")
 
-        db_sha, report_bytes = _verify_staged_generation_files(
+        db_sha = _verify_staged_generation_files(
             staged_gen_dir, manifest, prior_state=prior_state, current=current
         )
 
@@ -1035,26 +1054,6 @@ def activate_generation(
             owned_gens.append(prefix)
 
         assays = [a["assay_id"] for a in manifest["assays"]]
-        # Pre-render START_HERE.md and write donor_report.txt / EVIDENCE.md / START_HERE.md
-        # BEFORE committing state.json (`ACTIVE`) so interruption never leaves torn ACTIVE state.
-        guide_text = render_start_here(
-            "ACTIVE",
-            donor_id=donor_id,
-            generation=active_gen,
-            manifest_prefix=prefix,
-            assays=assays,
-            notices=current["notices"],
-            withdrawn_generations=current["withdrawn_generations"],
-            lab_paths=sorted(owned_labs),
-        )
-
-        # Commit external floor -> donor_report.txt / EVIDENCE.md / START_HERE.md -> CURRENT.json -> state.json.
-        save_floor(donor_id, current, raw_current, manifest=manifest)
-        put(root / REPORT, report_bytes, mode=0o644)
-        _ensure_evidence_md(root, target_dir)
-        put(root / GUIDE, guide_text.encode("utf-8"), mode=0o644)
-        put(current_path(root), raw_current, mode=0o600)
-
         new_state: dict[str, Any] = {
             "schema_version": STATE_SCHEMA,
             "donor_id": donor_id,
@@ -1077,12 +1076,17 @@ def activate_generation(
             "unresolved_control": None,
             "checked_at": now,
         }
-        put(state_path(root), encode(new_state, wire=True), mode=0o600)
+        guide_text = _guide(current, new_state)  # A budget error must come before the commit.
 
-    # Reclaim superseded/withdrawn generations FIRST so lab cleanup errors can never block deletion!
+        # Commit external floor -> CURRENT.json -> state.json, then refresh the donor's root files.
+        save_floor(donor_id, current, raw_current, manifest=manifest)
+        if prior_state is None or prior_state["active_manifest_sha256"] != active_sha:
+            _unlink_report(root)
+        put(current_path(root), raw_current, mode=0o600)
+        put(state_path(root), encode(new_state, wire=True), mode=0o600)
+        _publish_root(root, manifest, target_dir, guide_text)
+
     reclaim_generations(root, prune_retained=labs_synced and prune_labs)
-    # Apply post-commit lab retirements/prunes independently AFTER generation reclamation.
-    _apply_pending_lab_cleanup(root)
     return load_local_state(root) or new_state
 
 
@@ -1090,43 +1094,63 @@ def reclaim_generations(root: Path, *, prune_retained: bool = False) -> list[str
     """Retain only the single active generation under fixed lock order `gc.lock -> control.lock`.
 
     Lists real `generations/g<N>-<sha12>` directories (closing crash leaks between os.replace and
-    state.json commit) and strictly validates every prefix before removal.
+    state.json commit) and strictly validates every prefix before removal. Tries every file, then
+    lab cleanup, and raises CleanupFailed if anything is left.
     """
     root = root.resolve()
     removed: list[str] = []
-    try:
-        with gc_lock(root), control_lock(root):
-            state = load_local_state(root)
-            if state is None:
-                return []
-            keep_prefix = state.get("active_prefix") if state.get("status") == "ACTIVE" else None
-            owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
-            gens_root = root / GENERATIONS_DIR
-            candidates: set[str] = set(owned)
-            if gens_root.is_dir():
-                candidates.update(name for name in os.listdir(gens_root) if _GEN_PREFIX_RE.fullmatch(name))
-            for prefix in sorted(candidates):
-                if prefix != keep_prefix and exists(gens_root / prefix):
-                    remove_tree(gens_root / prefix)
-                    removed.append(prefix)
+    failures: list[tuple[str, OSError]] = []
 
-            updated_owned = [
-                p for p in owned if p == keep_prefix or exists(gens_root / p)
-            ]
-            retained = dict(state.get("retained_labs", {}))
-            if prune_retained:
-                for retained_rel in sorted(retained):
-                    path = root / retained_rel
-                    if exists(path):
-                        remove(path, prune_to=root)
-                    retained.pop(retained_rel, None)
-            if updated_owned != state.get("owned_generations") or retained != state.get("retained_labs"):
-                state["owned_generations"] = updated_owned
-                state["retained_labs"] = retained
-                put(state_path(root), encode(state, wire=True), mode=0o600)
-    except BlockingIOError:
-        pass  # Another process is reclaiming the same folder.
-    _apply_pending_lab_cleanup(root)
+    def delete(rel: str, action: Callable[[Path], None]) -> bool:
+        if not exists(root / rel):
+            return False
+        try:
+            action(root / rel)
+        except OSError as exc:
+            failures.append((rel, exc))
+            return False
+        return True
+
+    with gc_lock(root), control_lock(root):
+        state = load_local_state(root)
+        if state is None:
+            return []
+        active = state["status"] == "ACTIVE"
+        keep_prefix = state.get("active_prefix") if active else None
+        owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
+        gens_root = root / GENERATIONS_DIR
+        candidates: set[str] = set(owned)
+        if gens_root.is_dir():
+            candidates.update(name for name in os.listdir(gens_root) if _GEN_PREFIX_RE.fullmatch(name))
+        if not active:
+            delete(REPORT, remove)
+        for prefix in sorted(candidates - {keep_prefix}):
+            if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
+                removed.append(prefix)
+
+        updated_owned = [p for p in owned if p == keep_prefix or exists(gens_root / p)]
+        retained = dict(state.get("retained_labs", {}))
+        if prune_retained:
+            for rel in sorted(retained):
+                delete(rel, lambda path: remove(path, prune_to=root))
+            retained = {rel: record for rel, record in retained.items() if exists(root / rel)}
+        if updated_owned != state.get("owned_generations") or retained != state.get("retained_labs"):
+            state["owned_generations"] = updated_owned
+            state["retained_labs"] = retained
+            put(state_path(root), encode(state, wire=True), mode=0o600)
+    try:
+        _apply_pending_lab_cleanup(root)
+    except OSError as exc:
+        if not failures:
+            raise
+        failures.append(("original reads", exc))
+    if failures:
+        names = ", ".join(rel for rel, _ in failures)
+        hint = next(filter(None, (advice(exc) for _, exc in failures)), "")
+        raise CleanupFailed(
+            f"withdrawn or replaced files could not be deleted from {root}: {names} ({failures[0][1]}). "
+            f"Do not use them.{hint} The next genome-sync or genome-sync local gc tries again"
+        )
     return removed
 
 
@@ -1211,6 +1235,10 @@ def _check_control_and_manifest(
         wire.check_manifest_withdrawal_floor(manifest, floor)
 
     files_by_logical = {entry["logical_path"]: entry for entry in manifest["files"]}
+    if not exists(root / REPORT):  # An activation was interrupted after it deleted the old report.
+        with control_lock(root):
+            if load_local_state(root) == state:
+                _publish_root(root, manifest, gen_dir, _guide(current, state))
     return current, state, manifest, gen_dir, files_by_logical, update_available
 
 
@@ -1231,6 +1259,8 @@ def check_currency(
             path.is_file() and path.stat().st_size == files_by_logical[name]["bytes"],
             f"{name} missing or size mismatch",
         )
+    # Small enough to hash every time. A report of another release can have the same size.
+    read(root / REPORT, files_by_logical[REPORT]["sha256"])
     return {
         "donor_id": current["donor_id"],
         "status": state["status"],

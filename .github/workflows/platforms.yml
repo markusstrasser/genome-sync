@@ -26,6 +26,32 @@ jobs:
           enable-cache: false
       - run: bash scripts/test_platform.sh
 
+  # Runs the tests that imitate Windows elsewhere against the real system, then the installed command.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      GENOME_SYNC_NO_SELF_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.18"
+          enable-cache: false
+      - run: uv sync --locked --managed-python --python 3.13.15
+      - run: uv run --no-sync python -m pytest -o addopts= -q --tb=short tests/test_platforms.py
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          uv build --wheel
+          uv tool install --managed-python --python 3.13.15 (Get-Item dist/*.whl).FullName
+          $command = Join-Path (uv tool dir --bin) "genome-sync.exe"
+          & $command --help
+          & $command doctor
+
   wsl2:
     runs-on: windows-2025
     timeout-minutes: 25

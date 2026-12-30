@@ -34,7 +34,7 @@ MAX_TEMP_DIRECTORY_SIZE = "2GB"
 _ALLOWED_STATEMENT_TYPES = frozenset({
     duckdb.StatementType.SELECT,
 })
-_PATH_RE = re.compile(r"(?:/[^\s'\"`,;()]+)+")
+_PATH_RE = re.compile(r"(?:\b[A-Za-z]:)?(?:[\\/][^\s'\"`,;()]+)+")
 _QUOTED_LIT_RE = re.compile(r"'(?:[^']|'')*'")
 
 _BASE_CONFIG: dict[str, str] = {

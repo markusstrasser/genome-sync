@@ -6,6 +6,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import storage
 from .storage import Refused, decode, encode, put, require
 
 SCHEMA = "genome-sync-config/v5"
@@ -38,8 +39,10 @@ def load() -> Config | None:
         raw = file.read_bytes()
     except FileNotFoundError:
         return None
-    if file.stat().st_mode & 0o077:
-        file.chmod(0o600)  # Restored backups and dotfiles checkouts lose the private mode.
+    # Restored backups and dotfiles checkouts lose the private mode. Windows has no such mode: it
+    # always reports 0o666, and the user profile folder keeps other accounts out.
+    if not storage.WINDOWS and file.stat().st_mode & 0o077:
+        file.chmod(0o600)
     try:
         doc = decode(raw)
         schema = doc.pop("schema_version")

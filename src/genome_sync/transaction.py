@@ -22,6 +22,7 @@ from .storage import (
     put,
     read,
     remove,
+    remove_tree,
     rename,
     require,
     sha,
@@ -31,7 +32,10 @@ ROLLBACK_MARKER = "rollback.json"
 ROLLBACK_SCHEMA = "genome-sync-rollback/v2"
 DOWNLOAD_PREFIX = "download-"
 
-_TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+# A closed terminal sends SIGHUP on POSIX and SIGBREAK on Windows.
+_TERMINATION_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+)
 
 
 @contextmanager
@@ -52,7 +56,7 @@ def _signals(handler, *signals):
 
 
 def trap_termination():
-    """Turn SIGTERM and SIGHUP into SystemExit, so that cleanup and rollback run."""
+    """Turn a termination signal into SystemExit, so that cleanup and rollback run."""
 
     def stop(signum, _frame):
         raise SystemExit(128 + signum)
@@ -98,8 +102,8 @@ def _settle(root: Path, *, committed: bool) -> None:
     remove(marker)
 
 
-def sweep(root: Path) -> bool:
-    """Finish an interrupted lab replacement, then delete partial downloads. Needs the sync lock."""
+def recover(root: Path) -> bool:
+    """Finish an interrupted lab replacement. It compares `state.json`, so run it before any change to that."""
     recovered = False
     staged = staged_labs(root)
     marker = staged / ROLLBACK_MARKER
@@ -109,15 +113,21 @@ def sweep(root: Path) -> bool:
         _settle(root, committed=_state_digest(root) != record.get("prior_state_sha256"))
         recovered = True
     require(not list(staged.glob("*.old")), f"unresolved lab backups in {staged}; move them away and sync again")
+    return recovered
 
+
+def sweep(root: Path, *, keep: Path | None = None) -> bool:
+    """Recover, then delete partial downloads except `keep`. Needs the sync lock."""
+    recovered = recover(root)
     leftovers = [
         *(root / STATE_DIR).glob(f"{DOWNLOAD_PREFIX}*"),
         *(root / GENERATIONS_DIR).glob(".staging-*"),
         *(root / GENERATIONS_DIR).glob(".install-*"),
         *(root / GENERATIONS_DIR).glob(".damaged-*"),
     ]
+    leftovers = [path for path in leftovers if path != keep]
     for leftover in leftovers:
-        store.remove_tree(leftover)
+        remove_tree(leftover)
     return recovered or bool(leftovers)
 
 

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import store, summary, transaction, wire
+from . import storage, store, summary, transaction, wire
 from .storage import (
     BUCKET,
     CURRENT_FILE,
@@ -29,6 +29,7 @@ from .storage import (
     exists,
     matches,
     mkdir,
+    remove_tree,
     rename,
     require,
     sync,
@@ -250,7 +251,7 @@ def _fetch(remote: Remote, item: Item, target: Path, work: Path, progress: Calla
             )
         stored.unlink()
     else:
-        with stored.open("rb") as source:
+        with stored.open("r+b") as source:  # Windows syncs only a writable file.
             sync(source.fileno())
         rename(stored, target)
 
@@ -288,11 +289,11 @@ def _download(remote: Remote, plan: Plan, work: Path, jobs: int) -> None:
                 item = items[future]
                 future.result()
                 done += 1
-                clear = "\r\033[K" if live else ""
+                clear = f"\r{'':40}\r" if live else ""
                 print(f"{clear}  [{done}/{len(items)}] {item.rel} ({human(item.stored_bytes)})", flush=True)
             if live and pending:
                 got = sum(list(received.values()))
-                print(f"\r\033[K  {human(got)} of {human(total)}", end="", flush=True)
+                print(f"\r{f'  {human(got)} of {human(total)}':40}", end="", flush=True)
     except BaseException:
         pool.shutdown(wait=False, cancel_futures=True)
         if live:
@@ -353,13 +354,20 @@ def _describe(options: Options, plan: Plan, manifest: dict[str, Any], state: dic
 
 
 def _recheck(remote: Remote, options: Options, raw_current: bytes, stage: Path) -> None:
-    """Refuse to activate if a withdrawal or a newer release arrived during the download."""
-    latest = remote.read(CURRENT_FILE)
-    if latest != raw_current:
-        # Record the withdrawal first, so that no cleanup error can hide it.
-        store.accept_control(options.root, latest, expected_donor_id=options.donor)
-        store.remove_tree(stage)
-        raise Refused("the release changed during the download; run genome-sync again")
+    """Activate only what B2 still names as current. Otherwise delete the staged results and refuse."""
+    try:
+        try:
+            latest = remote.read(CURRENT_FILE)
+        except Refused as exc:
+            raise Refused(f"could not confirm that this release is still current, so it was not activated: {exc}") from exc
+        if latest != raw_current:
+            # Record the withdrawal first, so that no cleanup error can hide it.
+            store.accept_control(options.root, latest, expected_donor_id=options.donor)
+            raise Refused("the release changed during the download; run genome-sync again")
+    except BaseException:
+        if stage.name.startswith(".staging-"):  # Otherwise it is the installed generation.
+            remove_tree(stage)
+        raise
 
 
 def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
@@ -373,6 +381,9 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     else:
         # Even `--only lab` records a visible withdrawal at once.
         store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
+        # Only then clean up, so that a file that cannot be deleted never delays a withdrawal.
+        transaction.sweep(root, keep=work)
+        store.reclaim_generations(root)
 
     state = store.load_local_state(root) or {}
     generation = current["active_generation"]
@@ -391,6 +402,11 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
         expected_manifest_sha256=manifest_sha,
     )
     wire.check_manifest_withdrawal_floor(manifest, store.load_floor(donor))
+    names = [*(entry["logical_path"] for entry in manifest["files"]), *store.lab_records(manifest)]
+    require(
+        not (storage.WINDOWS and any(":" in name for name in names)),  # a drive or a hidden stream
+        "Windows cannot store a file name of this release. Use Ubuntu on WSL2",
+    )
     installed = (
         state.get("status") == "ACTIVE"
         and state.get("active_manifest_sha256") == manifest_sha
@@ -445,7 +461,7 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
         else:
             store.record_labs(root, manifest, prune_labs=options.prune, extra_retained=retained)
     if options.labs:
-        store.remove_tree(transaction.staged_labs(root))
+        remove_tree(transaction.staged_labs(root))
 
     print(f"\n  Sync complete: {root}")
     if options.results:
@@ -475,7 +491,7 @@ def run(options: Options, key_id: str, application_key: str) -> tuple[str, str]:
     remote = Remote(options.donor, key_id, application_key, jobs=options.jobs)
     mkdir(root)
     with store.sync_lock(root):
-        transaction.sweep(root)
+        transaction.recover(root)
         with tempfile.TemporaryDirectory(
             prefix=transaction.DOWNLOAD_PREFIX, dir=store.state_dir(root), ignore_cleanup_errors=True
         ) as work:

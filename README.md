@@ -9,9 +9,11 @@ uv tool install git+https://github.com/markusstrasser/genome-sync@released
 genome-sync
 ```
 
+This works on macOS, Linux and Windows. Native Windows needs [uv](https://docs.astral.sh/uv/) and Git. There the command does not update itself while it runs. It prints the update command instead.
+
 Paste your time-limited activation code (`GS1....END`) into the hidden prompt, choose a folder and confirm the download. Run `genome-sync` again to resume or update.
 
-Your access is a B2 key that can only read your own delivery. It is saved with the folder in `~/.config/genome-sync/config.json` (or under `XDG_CONFIG_HOME`), readable only by your account (mode `0600`). The key is stored as plain text, so keep that file out of shared or published dotfiles and backups. A symlinked `~/.config` or `config.json` works.
+Your access is a B2 key that can only read your own delivery. It is saved with the folder in `~/.config/genome-sync/config.json` (or under `XDG_CONFIG_HOME`), readable only by your account (mode `0600`). The key is stored as plain text, so keep that file out of shared or published dotfiles and backups. A symlinked `~/.config` or `config.json` works. Windows has no `0600` mode. There the file is as private as your user profile folder.
 
 ## Commands
 
@@ -23,7 +25,7 @@ Your access is a B2 key that can only read your own delivery. It is saved with t
   - Exit `0`: verified JSON `{"freshness": {...}, "rows": [...]}`.
   - Exit `2`: SQL syntax/binder/catalog/permission error (`Folder verification is intact; fix your SQL and retry.`).
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
-- `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection.
+- `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection. `gc` and `sync` exit `1` and name the files if a withdrawn or replaced file cannot be deleted. The withdrawal is already recorded then, and the next run tries again. On Windows, close any program that has `genome.duckdb` open.
 - `genome-sync doctor` — offline check of the configuration, folder, DuckDB and B2 library.
 - `genome-sync invite --pubkeys @operator-keys.json [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation carrying pinned operator public keys.
 
@@ -34,7 +36,7 @@ For a one-off or recovery run, set `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_K
 ```text
 <donor-folder>/
   START_HERE.md                  # Prescriptive guide (<2 KB; WITHDRAWN > WAITING > ACTIVE)
-  donor_report.txt               # Verified report (unlinked before committing WAITING/WITHDRAWN)
+  donor_report.txt               # Verified report (unlinked before committing WAITING/WITHDRAWN or another release; restored from generations/ if missing)
   EVIDENCE.md                    # Schema & evidence-tier reference
   generations/g<N>-<sha12>/      # Immutable (0555/0444) active generation (genome.duckdb, manifest.json, report_items.json)
   labs/<assay_id>/               # Verified original lab reads (CRAM/BAM + index)

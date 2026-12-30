@@ -35,7 +35,7 @@ uv run --offline --no-sync python3 scripts/build_package.py
 
 The builder makes a production-only environment and bundles Python, native dependencies and the pinned B2 library. It expands the package and checks the launcher, reader, imports, `doctor` and invitation command under a system-only PATH. Never distribute the unsigned rehearsal.
 
-Before release run `bash scripts/test_platform.sh` on each target. It prepares locked dependencies and then runs the offline package and synthetic sync checks. Use `UV_OFFLINE=1` with a populated cache. [CI](../.github/workflows/platforms.yml) checks both Linux architectures, Apple silicon and a real WSL2 kernel on Windows x86-64. Windows support is provisional until that job passes. The workflow never publishes packages.
+Before release run `bash scripts/test_platform.sh` on each target. It prepares locked dependencies and then runs the offline package and synthetic sync checks. Use `UV_OFFLINE=1` with a populated cache. [CI](../.github/workflows/platforms.yml) checks both Linux architectures, Apple silicon, native Windows x86-64 and a real WSL2 kernel. Support for native Windows and WSL2 is provisional until those jobs pass. The workflow never publishes packages.
 
 For an approved release, bump the version and lock together. On Linux pass `--release` to the builder in a clean checkout. Verify a fresh install and [`genome-sync doctor`](../AGENT_SETUP.md#hand-the-terminal-back) under the intended Linux account. Test separately inside WSL2 before offering it to a Windows recipient.
 
