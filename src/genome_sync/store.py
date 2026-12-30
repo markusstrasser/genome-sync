@@ -33,6 +33,7 @@ from .storage import (
     SnapshotStaleWithdrawn,
     canonical,
     check,
+    decode,
     directory,
     encode,
     exists,
@@ -56,6 +57,64 @@ FLOOR_SCHEMA = "genome-sync-floor/v1"
 START_HERE_MAX_BYTES = 2048
 VALID_STATUSES = frozenset({"ACTIVE", "WAITING", "WITHDRAWN"})
 _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
+
+# Client-only trust root configuration (kept out of pure shared `wire.py`).
+# Production release builds inject real pins; source checkouts ship empty (fail closed).
+PINNED_OPERATOR_KEYS: dict[str, str] = {}
+OPERATOR_KEYS_ENV = "GENOME_SYNC_OPERATOR_KEYS"
+OPERATOR_KEYS_FILE = "operator-keys.json"
+
+
+def _enrolled_pubkeys_path() -> Path | None:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    if base:
+        cfg_root = Path(base)
+    elif home := os.environ.get("HOME"):
+        cfg_root = Path(home) / ".config"
+    else:
+        return None
+    if not cfg_root.is_absolute():
+        return None
+    return cfg_root / "genome-sync" / OPERATOR_KEYS_FILE
+
+
+def _load_enrolled_pubkeys() -> dict[str, str] | None:
+    path = _enrolled_pubkeys_path()
+    if path is None:
+        return None
+    try:
+        with regular(path) as stream:
+            st = os.fstat(stream.fileno())
+            require(st.st_mode & 0o077 == 0, "operator-keys.json must be private (chmod 600)")
+            raw = stream.read(wire.CONTROL_LIMIT + 1)
+    except FileNotFoundError:
+        return None
+    require(0 < len(raw) <= wire.CONTROL_LIMIT, "invalid operator-keys.json size")
+    parsed = decode(raw)
+    wire.validate_pubkeys(parsed)
+    return dict(parsed)
+
+
+def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
+    """Return pinned operator pubkeys (explicit > env override > release wheel pins > enrolled file)."""
+    if pubkeys is not None:
+        wire.validate_pubkeys(pubkeys)
+        return dict(pubkeys)
+    override = os.environ.get(OPERATOR_KEYS_ENV)
+    if override:
+        parsed = decode(override)
+        wire.validate_pubkeys(parsed)
+        return dict(parsed)
+    if PINNED_OPERATOR_KEYS:
+        wire.validate_pubkeys(PINNED_OPERATOR_KEYS)
+        return dict(PINNED_OPERATOR_KEYS)
+    enrolled = _load_enrolled_pubkeys()
+    if enrolled is not None:
+        return enrolled
+    raise Refused(
+        "no pinned operator keys configured; pass pubkeys, set GENOME_SYNC_OPERATOR_KEYS, "
+        "or enroll with a pinned invitation"
+    )
 
 DEFAULT_EVIDENCE_MD = (
     "# Evidence & Schema Reference\n\n"
@@ -314,8 +373,9 @@ def load_local_current(
     if not exists(path):
         return None, None
     raw = read(path)
+    resolved = resolve_pubkeys(pubkeys)
     try:
-        _, payload, _ = wire.verify_current(raw, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+        _, payload, _ = wire.verify_current(raw, pubkeys=resolved, expected_donor_id=expected_donor_id)
     except Refused as exc:
         if allow_untrusted_prior and "unknown signing key_id" in str(exc):
             donor_hint = expected_donor_id
@@ -530,15 +590,15 @@ def _effective_status(
     current: dict[str, Any],
     prior_state: dict[str, Any] | None,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Compute (status, unresolved_control) respecting WITHDRAWN > WAITING > ACTIVE.
+    """Compute (status, unresolved_control) respecting WITHDRAWN > WAITING > ACTIVE (D3/D4).
 
-    WITHDRAWN remains sticky across idempotent re-acceptance until a valid replacement activates.
+    Routine upgrades (minimum_generation unchanged, local gen not withdrawn or blocked by a
+    notice targeting it) keep the installed generation ACTIVE until the new generation activates.
     """
     active_gen = current["active_generation"]
     active_sha = current["active_manifest_sha256"]
     min_gen = current["minimum_generation"]
     withdrawn_gens = {entry["generation"] for entry in current["withdrawn_generations"]}
-    has_withdrawn_notice = any(n["severity"] == "withdrawn" for n in current["notices"])
 
     local_gen = prior_state.get("active_generation") if prior_state else None
     local_sha = prior_state.get("active_manifest_sha256") if prior_state else None
@@ -546,16 +606,19 @@ def _effective_status(
     prior_was_withdrawn = bool(prior_state and prior_state.get("status") == "WITHDRAWN")
 
     checked_gen = local_gen if local_gen is not None else last_gen
-    local_invalidated = checked_gen is not None and (
-        checked_gen in withdrawn_gens or checked_gen < min_gen
+    local_blocked_notice = wire.has_blocking_withdrawn_notice(current, checked_gen)
+    local_invalidated = (
+        checked_gen is not None
+        and (checked_gen in withdrawn_gens or checked_gen < min_gen or local_blocked_notice)
     )
 
     if active_gen is None:
-        if local_invalidated or withdrawn_gens or has_withdrawn_notice or prior_was_withdrawn:
+        if local_invalidated or withdrawn_gens or wire.has_blocking_withdrawn_notice(current, None) or prior_was_withdrawn:
             return "WITHDRAWN", None
         return "WAITING", None
 
-    if local_gen == active_gen and local_sha == active_sha and not local_invalidated and not has_withdrawn_notice:
+    active_blocked_notice = wire.has_blocking_withdrawn_notice(current, active_gen)
+    if local_gen == active_gen and local_sha == active_sha and not local_invalidated and not active_blocked_notice:
         return "ACTIVE", None
 
     pending = {
@@ -564,11 +627,12 @@ def _effective_status(
         "target_manifest_prefix": current["manifest_prefix"],
         "control_seq": current["control_seq"],
     }
-    if local_invalidated or has_withdrawn_notice or prior_was_withdrawn:
+    if local_invalidated or active_blocked_notice or prior_was_withdrawn:
         return "WITHDRAWN", pending
     if local_gen is None:
         return "WAITING", pending
-    return "WAITING", pending
+    # Routine upgrade (D3): installed local_gen is still valid; keep ACTIVE until replacement activates!
+    return "ACTIVE", pending
 
 
 def accept_control(
@@ -585,8 +649,9 @@ def accept_control(
     """
     root = root.resolve()
     mkdir(root)
+    resolved = resolve_pubkeys(pubkeys)
     _, current, _ = wire.verify_current(
-        raw_current, pubkeys=pubkeys, expected_donor_id=expected_donor_id
+        raw_current, pubkeys=resolved, expected_donor_id=expected_donor_id
     )
     donor_id = current["donor_id"]
     now = checked_at or _now_utc()
@@ -594,7 +659,7 @@ def accept_control(
 
     with control_lock(root):
         prior_raw, prior_current = load_local_current(
-            root, pubkeys=pubkeys, expected_donor_id=donor_id, allow_untrusted_prior=True
+            root, pubkeys=resolved, expected_donor_id=donor_id, allow_untrusted_prior=True
         )
         floor = load_floor(donor_id)
         wire.check_current_transition(
@@ -657,6 +722,8 @@ def accept_control(
             "unresolved_control": unresolved,
             "checked_at": now,
         }
+        if prior_state and prior_state.get("pending_lab_cleanup") is not None:
+            new_state["pending_lab_cleanup"] = prior_state["pending_lab_cleanup"]
         guide_text = render_start_here(
             status,
             donor_id=donor_id,
@@ -962,29 +1029,30 @@ def activate_generation(
     checked_at: str | None = None,
 ) -> dict[str, Any]:
     """Verify signed manifest + DB + files, install immutable generation, and reclaim old gen."""
-    from .query import _connect_readonly
+    from .query import _connect_readonly, _connect_scratch
 
     root = root.resolve()
     mkdir(root)
+    resolved = resolve_pubkeys(pubkeys)
     _, current, _ = wire.verify_current(
-        raw_current, pubkeys=pubkeys, expected_donor_id=expected_donor_id
+        raw_current, pubkeys=resolved, expected_donor_id=expected_donor_id
     )
     donor_id = current["donor_id"]
     require(
         current["active_generation"] is not None,
         "CURRENT.json has no active generation to activate",
     )
-    require(
-        not any(n["severity"] == "withdrawn" for n in current["notices"]),
-        "CURRENT.json carries an active severity=withdrawn notice; cannot activate",
-    )
     active_gen = current["active_generation"]
+    require(
+        not wire.has_blocking_withdrawn_notice(current, active_gen),
+        "CURRENT.json carries a withdrawal notice blocking this generation; cannot activate",
+    )
     active_sha = current["active_manifest_sha256"]
     prefix = current["manifest_prefix"]
 
     _, manifest, _ = wire.verify_manifest(
         raw_manifest,
-        pubkeys=pubkeys,
+        pubkeys=resolved,
         expected_donor_id=donor_id,
         expected_generation=active_gen,
         expected_manifest_sha256=active_sha,
@@ -994,7 +1062,7 @@ def activate_generation(
 
     with control_lock(root):
         prior_raw, prior_current = load_local_current(
-            root, pubkeys=pubkeys, expected_donor_id=donor_id, allow_untrusted_prior=True
+            root, pubkeys=resolved, expected_donor_id=donor_id, allow_untrusted_prior=True
         )
         floor = load_floor(donor_id)
         wire.check_current_transition(
@@ -1013,9 +1081,9 @@ def activate_generation(
             staged_gen_dir, manifest, prior_state=prior_state, current=current
         )
 
-        # Verify signed tables, signed views, _guard CTEs, and flat main schema BEFORE activation!
-        with _connect_readonly(staged_gen_dir / DB) as db:
-            wire.verify_signed_database(manifest, db)
+        # Verify signed tables, signed views (D12 scratch fallback), _guard CTEs, and flat main schema BEFORE activation!
+        with _connect_readonly(staged_gen_dir / DB) as db, _connect_scratch() as scratch:
+            wire.verify_signed_database(manifest, db, scratch_db=scratch)
 
         gens_root = root / GENERATIONS_DIR
         mkdir(gens_root)
@@ -1176,19 +1244,16 @@ def reclaim_generations(root: Path, *, prune_retained: bool = False) -> list[str
     return removed
 
 
-def verify_local(
+def _check_control_and_manifest(
     root: Path,
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
-    verify_db: bool = True,
-) -> dict[str, Any]:
-    """Fail-closed offline verification of CURRENT.json, external floor, state, files, and DB."""
-    from .query import _connect_readonly
-
-    root = root.resolve()
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Path, dict[str, dict[str, Any]], bool]:
+    """Lightweight O(1) currency, external anti-rollback floor, state, and manifest signature verification (D11)."""
+    resolved = resolve_pubkeys(pubkeys)
     raw_current, current = load_local_current(
-        root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
+        root, pubkeys=resolved, expected_donor_id=expected_donor_id
     )
     require(raw_current is not None and current is not None, "folder is not initialized (.genome-sync/CURRENT.json missing)")
     assert raw_current is not None and current is not None
@@ -1211,32 +1276,126 @@ def verify_local(
     if state["status"] == "WITHDRAWN":
         require(not exists(root / REPORT), "withdrawn folder still contains donor_report.txt")
         raise SnapshotStaleWithdrawn("results are withdrawn; run genome-sync sync --only results")
-    if state["status"] != "ACTIVE" or state.get("unresolved_control") is not None:
+    if state["status"] != "ACTIVE":
         raise Refused("results update pending (WAITING); run genome-sync sync --only results")
 
+    local_gen = state["active_generation"]
+    local_sha = state["active_manifest_sha256"]
+    local_prefix = state["active_prefix"]
     require(
-        current["active_generation"] is not None
-        and state["active_generation"] == current["active_generation"]
-        and state["active_manifest_sha256"] == current["active_manifest_sha256"]
-        and state["active_prefix"] == current["manifest_prefix"],
-        "active generation mismatch against CURRENT.json",
+        local_gen is not None and local_sha is not None and local_prefix is not None,
+        "incomplete active generation metadata in state.json",
     )
+    withdrawn_gens = {e["generation"] for e in current["withdrawn_generations"]}
+    if (
+        local_gen in withdrawn_gens
+        or local_gen < current["minimum_generation"]
+        or wire.has_blocking_withdrawn_notice(current, local_gen)
+    ):
+        raise SnapshotStaleWithdrawn("installed generation is withdrawn; run genome-sync sync --only results")
 
-    gen_dir = generation_dir(root, state["active_prefix"])
+    update_available = False
+    if (
+        current["active_generation"] == local_gen
+        and current["active_manifest_sha256"] == local_sha
+        and current["manifest_prefix"] == local_prefix
+    ):
+        require(state.get("unresolved_control") is None, "results update pending; run genome-sync sync --only results")
+    else:
+        # Routine upgrade (D3): installed local_gen remains valid while newer remote generation is pending.
+        require(
+            current["active_generation"] is not None
+            and local_gen < current["active_generation"]
+            and state.get("unresolved_control") is not None,
+            "active generation mismatch against CURRENT.json",
+        )
+        update_available = True
+
+    gen_dir = generation_dir(root, local_prefix)
     require(gen_dir.is_dir() and not gen_dir.is_symlink(), "active generation directory missing")
-    raw_manifest = read(gen_dir / "manifest.json", state["active_manifest_sha256"])
+    raw_manifest = read(gen_dir / "manifest.json", local_sha)
     _, manifest, _ = wire.verify_manifest(
         raw_manifest,
-        pubkeys=pubkeys,
+        pubkeys=resolved,
         expected_donor_id=donor_id,
-        expected_generation=state["active_generation"],
-        expected_manifest_sha256=state["active_manifest_sha256"],
+        expected_generation=local_gen,
+        expected_manifest_sha256=local_sha,
     )
     if floor is not None:
         wire.check_manifest_withdrawal_floor(manifest, floor)
 
-    # Verify every file in active generation and root donor_report.txt.
     files_by_logical = {entry["logical_path"]: entry for entry in manifest["files"]}
+    return current, state, manifest, gen_dir, files_by_logical, update_available
+
+
+def check_currency(
+    root: Path,
+    *,
+    pubkeys: dict[str, str] | None = None,
+    expected_donor_id: str | None = None,
+) -> dict[str, Any]:
+    """Fast O(1) currency/floor/manifest verification for default `query` (ZERO whole-file DB hashing, D11)."""
+    root = root.resolve()
+    current, state, manifest, gen_dir, files_by_logical, update_available = _check_control_and_manifest(
+        root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
+    )
+    db_path = gen_dir / DB
+    try:
+        db_st = db_path.lstat()
+    except FileNotFoundError as exc:
+        raise Refused("active genome.duckdb missing") from exc
+    require(
+        stat.S_ISREG(db_st.st_mode)
+        and not stat.S_ISLNK(db_st.st_mode)
+        and db_st.st_size == files_by_logical[DB]["bytes"],
+        "active genome.duckdb missing or size mismatch",
+    )
+    rep_path = root / REPORT
+    try:
+        rep_st = rep_path.lstat()
+    except FileNotFoundError as exc:
+        raise Refused("donor_report.txt missing") from exc
+    require(
+        stat.S_ISREG(rep_st.st_mode)
+        and not stat.S_ISLNK(rep_st.st_mode)
+        and rep_st.st_size == files_by_logical[REPORT]["bytes"],
+        "donor_report.txt missing or size mismatch",
+    )
+    return {
+        "donor_id": current["donor_id"],
+        "status": state["status"],
+        "control_seq": current["control_seq"],
+        "generation": state["active_generation"],
+        "manifest_sha256": state["active_manifest_sha256"],
+        "active_prefix": state["active_prefix"],
+        "plan_sha256": manifest["plan_sha256"],
+        "db_sha256": files_by_logical[DB]["sha256"],
+        "assays": [a["assay_id"] for a in manifest["assays"]],
+        "notices": current["notices"],
+        "checked_at": state["checked_at"],
+        "db_path": str(db_path),
+        "update_available": update_available,
+        "manifest": manifest,
+    }
+
+
+def verify_local(
+    root: Path,
+    *,
+    pubkeys: dict[str, str] | None = None,
+    expected_donor_id: str | None = None,
+    verify_db: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed full offline verification of CURRENT.json, external floor, file SHA-256s, and DB."""
+    from .query import _connect_readonly, _connect_scratch
+
+    root = root.resolve()
+    current, state, manifest, gen_dir, files_by_logical, update_available = _check_control_and_manifest(
+        root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
+    )
+    donor_id = current["donor_id"]
+
+    # Verify every file in active generation and root donor_report.txt.
     for rel, entry in sorted(files_by_logical.items()):
         check(gen_dir / rel, entry["sha256"], entry["bytes"])
     check(root / REPORT, files_by_logical[REPORT]["sha256"], files_by_logical[REPORT]["bytes"])
@@ -1254,8 +1413,8 @@ def verify_local(
     signed_tables: frozenset[str] = frozenset()
     signed_views: frozenset[str] = frozenset()
     if verify_db:
-        with _connect_readonly(gen_dir / DB) as db:
-            signed_tables, signed_views = wire.verify_signed_database(manifest, db)
+        with _connect_readonly(gen_dir / DB) as db, _connect_scratch() as scratch:
+            signed_tables, signed_views = wire.verify_signed_database(manifest, db, scratch_db=scratch)
 
     return {
         "donor_id": donor_id,
@@ -1272,4 +1431,5 @@ def verify_local(
         "notices": current["notices"],
         "checked_at": state["checked_at"],
         "db_path": str(gen_dir / DB),
+        "update_available": update_available,
     }

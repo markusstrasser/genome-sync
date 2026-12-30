@@ -171,6 +171,7 @@ def plan(args: list[str]) -> None:
     want_labs = only in ("", "lab") and exclude != "lab"
     listing = _parse_listing(raw_json_path, donor)
 
+    pubkeys = store.resolve_pubkeys()
     raw_current = _capture_remote_json(
         listing,
         key=f"{donor}/{CURRENT_FILE}",
@@ -180,11 +181,11 @@ def plan(args: list[str]) -> None:
         client_src=client_src,
         label="CURRENT.json",
     )
-    _, current, _ = wire.verify_current(raw_current, expected_donor_id=donor)
+    _, current, _ = wire.verify_current(raw_current, pubkeys=pubkeys, expected_donor_id=donor)
 
     # Validate transition against local CURRENT.json and external anti-rollback floor.
     prior_raw, prior_current = store.load_local_current(
-        root, expected_donor_id=donor, allow_untrusted_prior=True
+        root, pubkeys=pubkeys, expected_donor_id=donor, allow_untrusted_prior=True
     )
     floor = store.load_floor(donor)
     wire.check_current_transition(
@@ -198,12 +199,12 @@ def plan(args: list[str]) -> None:
     if not dry_run:
         # Always accept verified CURRENT.json (including during --only lab) so visible
         # withdrawals immediately advance the external floor and unlink donor_report.txt.
-        store.accept_control(root, raw_current, expected_donor_id=donor)
+        store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
 
     (control_dir / "CURRENT.json").write_bytes(raw_current)
     _emit_local_index(root, control_dir / "local-content-index.tsv", control_dir / "managed.txt")
 
-    has_withdrawn_notice = any(n["severity"] == "withdrawn" for n in current["notices"])
+    has_withdrawn_notice = wire.has_blocking_withdrawn_notice(current, current["active_generation"])
     if current["active_generation"] is None or has_withdrawn_notice:
         prior_state = store.load_local_state(root)
         status, _ = store._effective_status(current, prior_state)
@@ -224,6 +225,7 @@ def plan(args: list[str]) -> None:
     )
     _, manifest, _ = wire.verify_manifest(
         raw_manifest,
+        pubkeys=pubkeys,
         expected_donor_id=donor,
         expected_generation=active_gen,
         expected_manifest_sha256=active_sha,
@@ -369,6 +371,7 @@ def activate(args: list[str]) -> None:
         elif meta["want_labs"]:
             _, manifest, _ = wire.verify_manifest(
                 raw_manifest,
+                pubkeys=store.resolve_pubkeys(),
                 expected_donor_id=donor,
                 expected_generation=meta["generation"],
                 expected_manifest_sha256=meta["manifest_sha256"],

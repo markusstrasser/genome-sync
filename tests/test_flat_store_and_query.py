@@ -278,8 +278,12 @@ def test_s05_generation_rebinding_and_withdrawal_resurrection_refused(
         key_id=TEST_ACTIVE_KEY_ID,
         private_key=TEST_ACTIVE_SEED,
     )
-    with pytest.raises(Refused, match="anti-rollback floor"):
+    with pytest.raises(Refused, match="minimum_generation rollback|anti-rollback floor"):
         store.accept_control(client.destination, resurrect, pubkeys=TEST_PUBKEYS)
+    # Even on a brand-new folder with zero local CURRENT.json, the external floor STILL refuses!
+    fresh_dest = client.destination.parent / "fresh_resurrect"
+    with pytest.raises(Refused, match="anti-rollback floor"):
+        store.accept_control(fresh_dest, resurrect, pubkeys=TEST_PUBKEYS)
 
 
 # ---------------------------------------------------------------------------
@@ -486,17 +490,50 @@ def test_s07_replacement_gen_single_gen_retention_and_changes_interval(
 
 
 # ---------------------------------------------------------------------------
-# Scenario 8: On-disk DB tampering caught at query open (exit 3)
+# Scenario 8: D11 zero-hash fast query vs --strict-open & local verify tamper detection
 # ---------------------------------------------------------------------------
 
-def test_s08_on_disk_db_tampering_caught_at_query_open(fake_genome_sync: FakeGenomeSync) -> None:
+def test_s08_on_disk_db_tampering_caught_at_strict_open_and_verify_with_zero_default_hash(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """D11: default `query` performs 0 whole-file DB hashes; `--strict-open` and `local verify` catch DB tamper."""
     client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
     _run_sync(client)
+
+    # Positive control (D11): default query.run_query runs ZERO whole-file `store.check` and ZERO `verify_signed_database`!
+    check_calls: list[Path] = []
+    db_verify_calls: list[str] = []
+    orig_check = store.check
+    orig_verify_db = wire.verify_signed_database
+
+    def spy_check(path: Path, *args, **kwargs):
+        check_calls.append(Path(path))
+        return orig_check(path, *args, **kwargs)
+
+    def spy_verify_db(*args, **kwargs):
+        db_verify_calls.append("called")
+        return orig_verify_db(*args, **kwargs)
+
+    monkeypatch.setattr(store, "check", spy_check)
+    monkeypatch.setattr(wire, "verify_signed_database", spy_verify_db)
+
+    fast = query.run_query(client.destination, "SELECT 1 AS ok", pubkeys=TEST_PUBKEYS)
+    assert fast.rows == [{"ok": 1}]
+    assert check_calls == [], f"default query hashed files unexpectedly: {check_calls}"
+    assert db_verify_calls == [], "default query ran verify_signed_database unexpectedly"
+
+    # strict_open=True runs full file SHA-256 + verify_signed_database
+    strict = query.run_query(client.destination, "SELECT 1 AS ok", pubkeys=TEST_PUBKEYS, strict_open=True)
+    assert strict.rows == [{"ok": 1}]
+    assert len(check_calls) > 0 and len(db_verify_calls) == 1
+    monkeypatch.setattr(store, "check", orig_check)
+    monkeypatch.setattr(wire, "verify_signed_database", orig_verify_db)
+
+    # Tamper a row in _internal_claims on disk -> `--strict-open` and `local verify` MUST refuse!
     state = store.load_local_state(client.destination)
     gen_dir = store.generation_dir(client.destination, state["active_prefix"])
     db_file = gen_dir / DB
-
-    # Temporarily chmod writable and tamper a row in _internal_claims
     os.chmod(gen_dir, 0o700)
     os.chmod(db_file, 0o600)
     with duckdb.connect(str(db_file), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as con:
@@ -505,9 +542,28 @@ def test_s08_on_disk_db_tampering_caught_at_query_open(fake_genome_sync: FakeGen
     os.chmod(db_file, 0o444)
     os.chmod(gen_dir, 0o555)
 
-    res = _run_query_cli(client, "SELECT * FROM clinical_findings")
-    assert res.returncode == 3
-    assert "QUERY WITHHELD" in res.stderr
+    res_strict = _run_query_cli(client, "SELECT * FROM clinical_findings", "--strict-open")
+    assert res_strict.returncode == 3
+    assert "QUERY WITHHELD" in res_strict.stderr
+
+    ver = subprocess.run(
+        [str(client.command), "local", "verify", str(client.destination)],
+        env=client.environment,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert ver.returncode != 0
+
+    # Size-changing corruption is caught even by default O(1) lstat check!
+    os.chmod(gen_dir, 0o700)
+    os.chmod(db_file, 0o600)
+    db_file.write_bytes(b"TRUNCATED")
+    os.chmod(db_file, 0o444)
+    os.chmod(gen_dir, 0o555)
+    res_trunc = _run_query_cli(client, "SELECT 1")
+    assert res_trunc.returncode == 3
+    assert "QUERY WITHHELD" in res_trunc.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -1388,10 +1444,10 @@ def test_b5_withdrawal_epoch_rollback_and_ledger_mismatch_refused_in_store(
     assert store.load_floor("b5-donor")["highest_withdrawal_epoch"] == 8
 
 
-def test_b6_active_notices_rendered_and_withdrawn_notice_severity_enforced(
+def test_b6_active_notices_rendered_and_d4_scoped_withdrawn_notice_behavior(
     fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
 ) -> None:
-    """B6: ACTIVE renders info/warning notices in START_HERE.md; severity=='withdrawn' forces WITHDRAWN."""
+    """B6 & D4: ACTIVE renders info/warning notices; unscoped withdrawn notice on active gen refused; scoped Gen 1 notice does NOT block Gen 2."""
     client = fake_genome_sync
     monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
     _run_sync(client)
@@ -1421,7 +1477,7 @@ def test_b6_active_notices_rendered_and_withdrawn_notice_severity_enforced(
     assert len(guide_bytes) <= store.START_HERE_MAX_BYTES
     assert b"Review PGx addendum" in guide_bytes
 
-    # severity == 'withdrawn' notice while active_generation is still 1 forces WITHDRAWN and unlinks report!
+    # Contradictory CURRENT.json (active_generation=1 + unscoped severity=='withdrawn' notice) is REFUSED fail-closed!
     wd_notice_cur = wire.sign_envelope(
         {
             "schema_version": wire.CURRENT_SCHEMA,
@@ -1439,12 +1495,11 @@ def test_b6_active_notices_rendered_and_withdrawn_notice_severity_enforced(
         key_id=TEST_ACTIVE_KEY_ID,
         private_key=TEST_ACTIVE_SEED,
     )
-    st_wd = store.accept_control(client.destination, wd_notice_cur, pubkeys=TEST_PUBKEYS)
-    assert st_wd["status"] == "WITHDRAWN"
-    assert not (client.destination / REPORT).exists()
+    with pytest.raises(Refused, match="blocks active_generation 1"):
+        store.accept_control(client.destination, wd_notice_cur, pubkeys=TEST_PUBKEYS)
 
-    # activate_generation also refuses activating when a withdrawn notice is present!
-    pub2 = publish_generation(
+    # activate_generation also refuses activating when a withdrawn notice blocks active_generation!
+    pub_bad = publish_generation(
         tmp_path / "b6_remote",
         donor="b6-donor",
         generation=1,
@@ -1452,15 +1507,124 @@ def test_b6_active_notices_rendered_and_withdrawn_notice_severity_enforced(
         notices=[{"notice_id": "n-wd2", "severity": "withdrawn", "text": "withdrawn notice"}],
         compress_db=False,
     )
-    with pytest.raises(Refused, match="withdrawn notice"):
+    with pytest.raises(Refused, match="blocks active_generation 1"):
         store.activate_generation(
             tmp_path / "b6_dest",
-            pub2["raw_current"],
-            pub2["raw_manifest"],
-            tmp_path / "b6_remote" / "b6-donor" / pub2["manifest_prefix"],
+            pub_bad["raw_current"],
+            pub_bad["raw_manifest"],
+            tmp_path / "b6_remote" / "b6-donor" / pub_bad["manifest_prefix"],
             pubkeys=TEST_PUBKEYS,
             expected_donor_id="b6-donor",
         )
+
+    # D4 positive control: Gen 1 withdrawn, then replacement Gen 2 carrying scoped target_generation=1
+    # withdrawn notice activates cleanly!
+    wd_entries = [{
+        "generation": 1,
+        "manifest_sha256": state1["active_manifest_sha256"],
+        "reason": "gen 1 recalled",
+        "withdrawn_at": "2026-12-29T13:15:00Z",
+    }]
+    scoped_notice = [{
+        "notice_id": "wd-gen1",
+        "severity": "withdrawn",
+        "target_generation": 1,
+        "text": "Generation 1 recalled; superseded by generation 2.",
+    }]
+    wd_raw = publish_withdrawal(
+        tmp_path / "d4_wd",
+        donor=client.donor,
+        control_seq=3,
+        minimum_generation=2,
+        withdrawn_generations=wd_entries,
+        notices=scoped_notice,
+    )
+    st_wd = store.accept_control(client.destination, wd_raw, pubkeys=TEST_PUBKEYS)
+    assert st_wd["status"] == "WITHDRAWN"
+    assert not (client.destination / REPORT).exists()
+
+    pub_gen2 = publish_generation(
+        tmp_path / "d4_gen2",
+        donor=client.donor,
+        generation=2,
+        control_seq=4,
+        minimum_generation=2,
+        withdrawn_generations=wd_entries,
+        notices=scoped_notice,
+        compress_db=False,
+    )
+    st_gen2 = store.activate_generation(
+        client.destination,
+        pub_gen2["raw_current"],
+        pub_gen2["raw_manifest"],
+        tmp_path / "d4_gen2" / client.donor / pub_gen2["manifest_prefix"],
+        pubkeys=TEST_PUBKEYS,
+        expected_donor_id=client.donor,
+    )
+    assert st_gen2["status"] == "ACTIVE" and st_gen2["active_generation"] == 2
+    assert (client.destination / REPORT).is_file()
+    res_q = _run_query_cli(client, "SELECT claim_id FROM clinical_findings")
+    assert res_q.returncode == 0 and json.loads(res_q.stdout)["rows"] == [{"claim_id": "acmg/sf/BRCA1"}]
+
+
+def test_d3_routine_upgrade_preserves_active_gen1_until_gen2_activates(
+    fake_genome_sync: FakeGenomeSync, monkeypatch
+) -> None:
+    """D3: routine Gen 1 -> Gen 2 upgrade (minimum_generation unchanged) keeps Gen 1 ACTIVE until Gen 2 activates."""
+    client = fake_genome_sync
+    monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
+    remote_root = Path(client.environment["FAKE_B2_ROOT"])
+    _run_sync(client)
+    st1 = store.load_local_state(client.destination)
+    gen1_prefix = st1["active_prefix"]
+    gen1_dir = store.generation_dir(client.destination, gen1_prefix)
+    gen1_report = (client.destination / REPORT).read_bytes()
+
+    # Publish routine upgrade Gen 2 (minimum_generation stays 1, withdrawn_generations=[])
+    pub2 = publish_generation(
+        remote_root,
+        donor=client.donor,
+        generation=2,
+        control_seq=2,
+        report_text="Donor Report Gen 2\n",
+    )
+    assert pub2["current"]["minimum_generation"] == 1
+
+    # Interrupt Gen 2 sync during genome.duckdb.zst download -> Gen 1 MUST remain ACTIVE & intact!
+    _run_sync(
+        client,
+        "--only",
+        "results",
+        env_extra={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "genome.duckdb.zst"},
+        expect_ok=False,
+    )
+    st_mid = store.load_local_state(client.destination)
+    assert st_mid["status"] == "ACTIVE"
+    assert st_mid["active_generation"] == 1
+    assert st_mid["active_prefix"] == gen1_prefix
+    assert st_mid["unresolved_control"]["target_generation"] == 2
+    assert (client.destination / REPORT).read_bytes() == gen1_report
+    assert (gen1_dir / DB).is_file()
+    guide = (client.destination / GUIDE).read_text(encoding="utf-8")
+    assert "DO NOT CITE" not in guide and "WITHDRAWN" not in guide
+
+    # Default query STILL serves Gen 1 cleanly with freshness.update_available == True!
+    res = _run_query_cli(client, "SELECT claim_id FROM clinical_findings")
+    assert res.returncode == 0, res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["rows"] == [{"claim_id": "acmg/sf/BRCA1"}]
+    assert payload["freshness"]["generation"] == 1
+    assert payload["freshness"]["update_available"] is True
+
+    # Completing sync cleanly activates Gen 2 and clears update_available
+    _run_sync(client, "--only", "results")
+    st2 = store.load_local_state(client.destination)
+    assert st2["status"] == "ACTIVE" and st2["active_generation"] == 2
+    assert st2["unresolved_control"] is None
+    assert not gen1_dir.exists()
+    res2 = _run_query_cli(client, "SELECT claim_id FROM clinical_findings")
+    assert res2.returncode == 0
+    assert json.loads(res2.stdout)["freshness"]["update_available"] is False
 
 
 def test_b9_replacement_after_withdrawn_gen_with_earlier_changes_base_succeeds(
@@ -1766,18 +1930,28 @@ def test_r2_resumable_staged_labs_reclaim_order_and_e2e_withdrawn_notice(
     gen1_dir = store.generation_dir(client.destination, state1["active_prefix"])
     assert gen1_dir.is_dir()
 
-    # E2E sync of severity=='withdrawn' notice while active_generation is still 1 transitions cleanly to WITHDRAWN!
+    # E2E sync of signed withdrawal with scoped withdrawn notice transitions cleanly to WITHDRAWN!
     wd_notice = wire.sign_envelope(
         {
             "schema_version": wire.CURRENT_SCHEMA,
             "donor_id": client.donor,
             "control_seq": 2,
-            "active_generation": 1,
-            "active_manifest_sha256": state1["active_manifest_sha256"],
-            "manifest_prefix": state1["active_prefix"],
-            "minimum_generation": 1,
-            "withdrawn_generations": [],
-            "notices": [{"notice_id": "n-e2e-wd", "severity": "withdrawn", "text": "Withdrawn notice E2E"}],
+            "active_generation": None,
+            "active_manifest_sha256": None,
+            "manifest_prefix": None,
+            "minimum_generation": 2,
+            "withdrawn_generations": [{
+                "generation": 1,
+                "manifest_sha256": state1["active_manifest_sha256"],
+                "reason": "e2e recall",
+                "withdrawn_at": "2026-12-29T14:30:00Z",
+            }],
+            "notices": [{
+                "notice_id": "n-e2e-wd",
+                "severity": "withdrawn",
+                "target_generation": 1,
+                "text": "Withdrawn notice E2E",
+            }],
             "published_at": "2026-12-29T14:30:00Z",
         },
         domain=wire.CURRENT_DOMAIN,

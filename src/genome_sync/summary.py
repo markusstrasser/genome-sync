@@ -24,8 +24,9 @@ INTERACTIVE_CURSOR = ".last-interactive.json"
 
 def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None) -> None:
     root = root.resolve()
+    resolved_keys = store.resolve_pubkeys(pubkeys)
     try:
-        info = store.verify_local(root, pubkeys=pubkeys, expected_donor_id=donor_id, verify_db=False)
+        info = store.check_currency(root, pubkeys=resolved_keys, expected_donor_id=donor_id)
     except SnapshotStaleWithdrawn:
         print(f"  Results are withdrawn. Check {root / GUIDE} for details.")
         return
@@ -72,7 +73,7 @@ def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None)
         raw_manifest = read(gen_dir / "manifest.json", info["manifest_sha256"])
         _, manifest, _ = wire.verify_manifest(
             raw_manifest,
-            pubkeys=pubkeys,
+            pubkeys=resolved_keys,
             expected_donor_id=donor_id,
             expected_generation=info["generation"],
             expected_manifest_sha256=info["manifest_sha256"],

@@ -1263,13 +1263,13 @@ save_operator_pubkeys() {
 import sys
 sys.path.insert(0, sys.argv[1])
 from pathlib import Path
-from genome_sync import wire
+from genome_sync import store, wire
 from genome_sync.storage import decode, encode, mkdir, put
 cfg = Path(sys.argv[2])
 parsed = decode(sys.argv[3])
 wire.validate_pubkeys(parsed)
 mkdir(cfg)
-put(cfg / wire.OPERATOR_KEYS_FILE, encode(parsed, wire=True), mode=0o600)
+put(cfg / store.OPERATOR_KEYS_FILE, encode(parsed, wire=True), mode=0o600)
 ' "$CLIENT_SRC" "$CONFIG_ROOT" "$ENROLLED_PUBKEYS"
 }
 

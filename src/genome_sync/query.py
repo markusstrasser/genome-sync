@@ -120,6 +120,14 @@ def _connect_readonly(path: Path, *, allowed_directories: Sequence[Path | str] =
             yield db
 
 
+@contextmanager
+def _connect_scratch():
+    """Open an empty guarded `:memory:` DuckDB for D12 cross-version view DDL verification."""
+    with duckdb.connect(":memory:", config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as db:
+        db.execute("SET enable_external_access = false")
+        yield db
+
+
 def _validate_single_select(db, sql: str) -> None:
     if not isinstance(sql, str) or not sql.strip():
         raise SQLQueryError("InvalidInputException", "empty SQL query")
@@ -197,12 +205,14 @@ def run_query(
     pubkeys: dict[str, str] | None = None,
     allowed_directories: Sequence[Path | str] = (),
     remote_current_provider: Callable[[], bytes] | None = None,
-    verify_db: bool = True,
+    strict_open: bool = False,
+    verify_db: bool | None = None,
     max_age_hours: float | None = None,
 ) -> QueryResult:
-    """Execute one read-only SELECT with pre- and post-SQL currency/withdrawal checks and zero read-side state mutation."""
+    """Execute one read-only SELECT with lightweight pre/post currency checks (or full hash+EXPLAIN under strict_open)."""
     root = Path(destination).resolve()
     offline = remote_current_provider is None
+    strict = bool(strict_open or (verify_db is True))
     if max_age_hours is not None and not (
         isinstance(max_age_hours, (int, float))
         and not isinstance(max_age_hours, bool)
@@ -211,7 +221,7 @@ def run_query(
     ):
         raise QueryWithheld("invalid max_age_hours")
 
-    def _check_currency(*, run_db_verify: bool) -> dict[str, Any]:
+    def _check_currency(*, full_file_verify: bool) -> dict[str, Any]:
         if remote_current_provider is not None:
             raw_remote = remote_current_provider()
             local_raw, _ = store.load_local_current(root, pubkeys=pubkeys, allow_untrusted_prior=True)
@@ -219,7 +229,11 @@ def run_query(
             # accept immediately whenever control_seq/withdrawals advance.
             if raw_remote != local_raw:
                 store.accept_control(root, raw_remote, pubkeys=pubkeys)
-        info = store.verify_local(root, pubkeys=pubkeys, verify_db=run_db_verify)
+        info = (
+            store.verify_local(root, pubkeys=pubkeys, verify_db=False)
+            if full_file_verify
+            else store.check_currency(root, pubkeys=pubkeys)
+        )
         if offline and max_age_hours is not None:
             checked_dt = instant(info["checked_at"]).astimezone(UTC)
             age_hours = (datetime.now(UTC) - checked_dt).total_seconds() / 3600.0
@@ -235,9 +249,9 @@ def run_query(
                 )
         return info
 
-    # 1. Pre-SQL currency, anti-rollback floor, and active generation verification.
+    # 1. Pre-SQL currency, anti-rollback floor, and active generation check (O(1) by default; full hash under strict_open).
     try:
-        before = _check_currency(run_db_verify=False)
+        before = _check_currency(full_file_verify=strict)
         db_path = Path(before["db_path"])
         before_stamp = _snapshot_stamp(db_path)
     except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
@@ -246,20 +260,22 @@ def run_query(
     rows: list[dict[str, Any]] = []
     pending_sql_error: SQLQueryError | None = None
 
-    # 2. Open pinned RO DuckDB, verify signed tables/views, and buffer rows in memory.
+    # 2. Open pinned RO DuckDB (plus signed tables/views/EXPLAIN under strict_open) and buffer rows in memory.
     try:
         with _connect_readonly(db_path, allowed_directories=allowed_directories) as db:
-            if verify_db:
+            if strict:
+                resolved = store.resolve_pubkeys(pubkeys)
                 gen_dir = store.generation_dir(root, before["active_prefix"])
                 raw_manifest = read(gen_dir / "manifest.json", before["manifest_sha256"])
                 _, manifest, _ = wire.verify_manifest(
                     raw_manifest,
-                    pubkeys=pubkeys,
+                    pubkeys=resolved,
                     expected_donor_id=before["donor_id"],
                     expected_generation=before["generation"],
                     expected_manifest_sha256=before["manifest_sha256"],
                 )
-                wire.verify_signed_database(manifest, db)
+                with _connect_scratch() as scratch:
+                    wire.verify_signed_database(manifest, db, scratch_db=scratch)
 
             try:
                 _validate_single_select(db, sql)
@@ -289,9 +305,9 @@ def run_query(
     except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
         raise QueryWithheld(str(exc)) from None
 
-    # 3. Post-SQL currency & withdrawal check (ALWAYS runs, even after failed SQL!).
+    # 3. Post-SQL currency & withdrawal check (ALWAYS runs, even after failed SQL! O(1) — zero DB hashing!).
     try:
-        after = _check_currency(run_db_verify=False)
+        after = _check_currency(full_file_verify=False)
         after_stamp = _snapshot_stamp(Path(after["db_path"]))
         require(
             after["donor_id"] == before["donor_id"]
@@ -318,6 +334,7 @@ def run_query(
         "offline": offline,
         "assays": after["assays"],
         "notices": after["notices"],
+        "update_available": bool(after.get("update_available", False)),
     }
     if offline:
         freshness["warning"] = (

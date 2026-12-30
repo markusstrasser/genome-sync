@@ -175,6 +175,11 @@ def _query(arguments: list[str]) -> NoReturn:
         metavar="HOURS",
         help="refuse offline query if local sync checked_at is older than HOURS",
     )
+    parser.add_argument(
+        "--strict-open",
+        action="store_true",
+        help="run full whole-file SHA-256, signed-table digest, and EXPLAIN verification before querying",
+    )
     args = parser.parse_args(arguments)
 
     try:
@@ -184,6 +189,7 @@ def _query(arguments: list[str]) -> NoReturn:
             sql,
             allowed_directories=args.allowed_dirs,
             max_age_hours=args.max_age_hours,
+            strict_open=args.strict_open,
         )
         if result.freshness.get("offline"):
             print(

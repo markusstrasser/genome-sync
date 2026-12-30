@@ -25,7 +25,7 @@ from conftest import (
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from genome_sync import wire
+from genome_sync import store, wire
 from genome_sync.changes import decode_changes, matches_interval
 from genome_sync.storage import Refused, decode, encode, sha
 
@@ -234,12 +234,13 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
     with pytest.raises(Refused, match="severity"):
         wire.verify_current(raw2, pubkeys=pubkeys)
 
-    # Path traversal in manifest files
-    man = copy.deepcopy(gv["manifest_gen1"]["payload"])
-    man["files"][0]["logical_path"] = "../escape.txt"
-    raw_man = wire.sign_envelope(man, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
-    with pytest.raises(Refused, match="noncanonical path"):
-        wire.verify_manifest(raw_man, pubkeys=pubkeys)
+    # Path traversal, whitespace, nested .DS_Store / .genome-* in manifest files (Astra §4.1)
+    for bad_lpath in ("../escape.txt", "extra ", " extra", "dir/ file.txt", "notes/.DS_Store", "a/.genome-sync/x"):
+        man = copy.deepcopy(gv["manifest_gen1"]["payload"])
+        man["files"][0]["logical_path"] = bad_lpath
+        raw_man = wire.sign_envelope(man, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
+        with pytest.raises(Refused, match="unsafe file path"):
+            wire.verify_manifest(raw_man, pubkeys=pubkeys)
 
     # Invalid compression enum
     man2 = copy.deepcopy(gv["manifest_gen1"]["payload"])
@@ -255,15 +256,69 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
     with pytest.raises(Refused, match="platform"):
         wire.verify_manifest(raw_man3, pubkeys=pubkeys)
 
-    # Case-insensitive files[] collision (macOS APFS hazard) -> REFUSED
+    # Duplicate calls_sha256 across two assays -> REFUSED
+    man_dup_calls = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    man_dup_calls["assays"][1]["calls_sha256"] = man_dup_calls["assays"][0]["calls_sha256"]
+    with pytest.raises(Refused, match="duplicate calls_sha256"):
+        wire.validate_manifest(man_dup_calls)
+
+    # Case-insensitive & Unicode NFD/NFC files[] collision (macOS APFS hazard, Astra §4.1) -> REFUSED
     man4 = copy.deepcopy(gv["manifest_gen1"]["payload"])
     dup_file = copy.deepcopy(man4["files"][0])
     dup_file["logical_path"] = dup_file["logical_path"].upper()
     dup_file["remote_path"] = dup_file["remote_path"].upper()
     man4["files"].append(dup_file)
+    man4["files"].sort(key=lambda e: e["logical_path"])
     raw_man4 = wire.sign_envelope(man4, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
-    with pytest.raises(Refused, match="duplicate file"):
+    with pytest.raises(Refused, match="duplicate or colliding logical_path"):
         wire.verify_manifest(raw_man4, pubkeys=pubkeys)
+
+    man_nfd = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    for p in ("caf\u00e9/x.txt", "cafe\u0301/x.txt"):
+        man_nfd["files"].append({
+            "logical_path": p,
+            "remote_path": p,
+            "compression": "none",
+            "compressed_sha256": "5" * 64,
+            "compressed_bytes": 10,
+            "sha256": "5" * 64,
+            "bytes": 10,
+        })
+    man_nfd["files"].sort(key=lambda e: e["logical_path"])
+    with pytest.raises(Refused, match="duplicate or colliding logical_path"):
+        wire.validate_manifest(man_nfd)
+
+    man_nfd_prefix = copy.deepcopy(gv["manifest_gen1"]["payload"])
+    for p in ("caf\u00e9", "cafe\u0301/child.txt"):
+        man_nfd_prefix["files"].append({
+            "logical_path": p,
+            "remote_path": p,
+            "compression": "none",
+            "compressed_sha256": "6" * 64,
+            "compressed_bytes": 10,
+            "sha256": "6" * 64,
+            "bytes": 10,
+        })
+    man_nfd_prefix["files"].sort(key=lambda e: e["logical_path"])
+    with pytest.raises(Refused, match="collid"):
+        wire.validate_manifest(man_nfd_prefix)
+
+    # APFS case/NFD directory-prefix aliasing (`Sub/a.txt` vs `sub/b.txt`, `café/x` vs `cafe\u0301/y`) -> REFUSED
+    for pair in (("Sub/a.txt", "sub/b.txt"), ("caf\u00e9/x.txt", "cafe\u0301/y.txt")):
+        man_alias_dir = copy.deepcopy(gv["manifest_gen1"]["payload"])
+        for p in pair:
+            man_alias_dir["files"].append({
+                "logical_path": p,
+                "remote_path": p,
+                "compression": "none",
+                "compressed_sha256": "7" * 64,
+                "compressed_bytes": 10,
+                "sha256": "7" * 64,
+                "bytes": 10,
+            })
+        man_alias_dir["files"].sort(key=lambda e: e["logical_path"])
+        with pytest.raises(Refused, match="aliasing directory prefix"):
+            wire.validate_manifest(man_alias_dir)
 
     # Lab file & index path collision -> REFUSED
     man5 = copy.deepcopy(gv["manifest_gen1"]["payload"])
@@ -272,7 +327,7 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
     man5["labs"][0]["index_sha256"] = man5["labs"][0]["sha256"]
     man5["labs"][0]["index_bytes"] = man5["labs"][0]["bytes"]
     raw_man5 = wire.sign_envelope(man5, domain=wire.MANIFEST_DOMAIN, key_id=TEST_ACTIVE_KEY_ID, private_key=seed)
-    with pytest.raises(Refused, match="colliding lab index"):
+    with pytest.raises(Refused, match="duplicate lab sha256|duplicate or colliding"):
         wire.verify_manifest(raw_man5, pubkeys=pubkeys)
 
     # Unsorted assays, unsorted files, wrong remote_path, bytes=0, duplicate lab sha256 -> REFUSED
@@ -283,18 +338,18 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
 
     man_unsorted_files = copy.deepcopy(gv["manifest_gen1"]["payload"])
     man_unsorted_files["files"].reverse()
-    with pytest.raises(Refused, match="unsorted files"):
+    with pytest.raises(Refused, match="unsorted or incomplete files"):
         wire.validate_manifest(man_unsorted_files)
 
     man_bad_rpath = copy.deepcopy(gv["manifest_gen1"]["payload"])
     man_bad_rpath["files"][0]["remote_path"] = "renamed_report.txt"
-    with pytest.raises(Refused, match="uncompressed file"):
+    with pytest.raises(Refused, match="file compression pin mismatch"):
         wire.validate_manifest(man_bad_rpath)
 
     man_zero_bytes = copy.deepcopy(gv["manifest_gen1"]["payload"])
     man_zero_bytes["files"][0]["bytes"] = 0
     man_zero_bytes["files"][0]["compressed_bytes"] = 0
-    with pytest.raises(Refused, match="invalid integer"):
+    with pytest.raises(Refused, match="invalid compressed_bytes|invalid bytes"):
         wire.validate_manifest(man_zero_bytes)
 
     man_dup_lab_sha = copy.deepcopy(gv["manifest_gen1"]["payload"])
@@ -395,7 +450,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         dst.write_bytes(db_src.read_bytes())
         return dst
 
-    # Positive control: clean DB passes; unguarded direct open refuses even on 0-row views!
+    # Positive control: clean DB with all 7 CORE_SIGNED_VIEWS passes; unguarded direct open refuses!
     with duckdb.connect(
         str(db_src),
         read_only=True,
@@ -403,7 +458,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
     ) as db:
         st, sv = wire.verify_signed_database(manifest, db)
         assert st == wire.REQUIRED_SIGNED_TABLES
-        assert sv == frozenset({"claims", "clinical_findings"})
+        assert sv == wire.CORE_SIGNED_VIEWS
 
     # 0-row guarded view refusal when disabled_optimizers unset
     empty_db = tmp_path / "empty.duckdb"
@@ -487,15 +542,26 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         with pytest.raises(Refused, match="DDL mismatch"):
             wire.verify_signed_database(manifest, db)
 
-    # Unlisted core signed view (present in DB, missing from manifest_signed_views) -> REFUSED
-    d = _copy_db("unlisted_core_view")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    # Partial manifest missing core signed views -> REFUSED when require_all_core_views=True!
+    partial_db = tmp_path / "partial_core.duckdb"
+    p_tables, p_views = build_valid_duckdb(partial_db, include_all_core_views=False)
+    partial_manifest = copy.deepcopy(manifest)
+    partial_manifest["manifest_signed_tables"] = p_tables
+    partial_manifest["manifest_signed_views"] = p_views
+    with duckdb.connect(
+        str(partial_db),
+        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
+    ) as db:
+        with pytest.raises(Refused, match="missing required core views"):
+            wire.verify_signed_database(partial_manifest, db)
+        # With require_all_core_views=False it passes, until an unlisted core view is planted in DB!
+        wire.verify_signed_database(partial_manifest, db, require_all_core_views=False)
         db.execute(
             f"CREATE VIEW personal_prs AS {GUARD_CTE}"
             "SELECT p.pgs_id, p.z_score FROM main._internal_prs AS p CROSS JOIN _guard"
         )
         with pytest.raises(Refused, match="unlisted core signed view"):
-            wire.verify_signed_database(manifest, db)
+            wire.verify_signed_database(partial_manifest, db, require_all_core_views=False)
 
     # Positive control: hyphenated catalog name (`g1-abcdef123456.duckdb` quoted by DuckDB 2.0.1!) PASSES
     hyphen_db = tmp_path / "g1-abcdef123456.duckdb"
@@ -506,7 +572,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         config={"disabled_optimizers": "statistics_propagation,common_subplan"},
     ) as db:
         st_h, sv_h = wire.verify_signed_database(manifest, db)
-        assert st_h == wire.REQUIRED_SIGNED_TABLES and sv_h == frozenset({"claims", "clinical_findings"})
+        assert st_h == wire.REQUIRED_SIGNED_TABLES and sv_h == wire.CORE_SIGNED_VIEWS
 
     # 0-row unlisted base table with DEFAULT ('signed_claim'::VARCHAR) or concat expression -> REFUSED
     d = _copy_db("unlisted_signed_cast_default")
@@ -522,13 +588,76 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
             wire.verify_signed_database(manifest, db)
 
     # Mixed-case unlisted core signed view (`Personal_PRS`) -> REFUSED (case-insensitive check)
-    d = _copy_db("unlisted_mixed_core_view")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    partial_mixed = tmp_path / "unlisted_mixed_core_view.duckdb"
+    pm_tables, pm_views = build_valid_duckdb(partial_mixed, include_all_core_views=False)
+    pm_manifest = copy.deepcopy(manifest)
+    pm_manifest["manifest_signed_tables"] = pm_tables
+    pm_manifest["manifest_signed_views"] = pm_views
+    with duckdb.connect(str(partial_mixed), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
         db.execute(
             f'CREATE VIEW "Personal_PRS" AS {GUARD_CTE}'
             "SELECT p.pgs_id, p.z_score FROM main._internal_prs AS p CROSS JOIN _guard"
         )
         with pytest.raises(Refused, match="unlisted core signed view"):
+            wire.verify_signed_database(pm_manifest, db, require_all_core_views=False)
+
+    # D12 scratch-DB fallback: author-formatted guard_view_sql differs from DuckDB pretty-printer ->
+    # passes WITH scratch_db, refuses WITHOUT scratch_db, and still refuses real semantic tamper WITH scratch_db!
+    d12_manifest = copy.deepcopy(manifest)
+    for v in d12_manifest["manifest_signed_views"]:
+        if v["view"] == "claims":
+            # Semantically identical SQL with extra parens/formatting that DuckDB normalizes when printing
+            authored = wire.guard_view_sql(
+                "claims",
+                "SELECT c.claim_id, "
+                "CASE WHEN ((w.claim_id IS NOT NULL) OR c.is_withdrawn) THEN 'refused' ELSE c.status END AS status, "
+                "(c.is_withdrawn OR coalesce(w.is_withdrawn, false)) AS is_withdrawn, "
+                "c.score, c.evidence_tier "
+                "FROM main._internal_claims AS c "
+                "LEFT JOIN main._internal_withdrawals AS w USING (claim_id) "
+                "CROSS JOIN _guard",
+            )
+            norm = wire.normalize_view_sql(authored)
+            v["normalized_sql"] = norm
+            v["normalized_sql_sha256"] = sha(norm.encode("utf-8"))
+    with (
+        duckdb.connect(str(db_src), read_only=True, config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db,
+        duckdb.connect(":memory:", config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as scratch,
+    ):
+        with pytest.raises(Refused, match="DDL mismatch"):
+            wire.verify_signed_database(d12_manifest, db, scratch_db=None)
+        st_d12, sv_d12 = wire.verify_signed_database(d12_manifest, db, scratch_db=scratch)
+        assert st_d12 == wire.REQUIRED_SIGNED_TABLES and sv_d12 == wire.CORE_SIGNED_VIEWS
+
+    # Semantic tamper on clinical_findings STILL fails even with scratch_db!
+    d_tamper = _copy_db("d12_semantic_tamper")
+    with (
+        duckdb.connect(str(d_tamper), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db,
+        duckdb.connect(":memory:", config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as scratch,
+    ):
+        db.execute(
+            f"CREATE OR REPLACE VIEW clinical_findings AS {GUARD_CTE}"
+            "SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier "
+            "FROM main.claims AS c CROSS JOIN _guard"
+        )
+        with pytest.raises(Refused, match="DDL mismatch"):
+            wire.verify_signed_database(manifest, db, scratch_db=scratch)
+
+    # _assay_roster pin parity (Astra §3.2 D): matching table passes, mismatched calls_sha256 REFUSED!
+    d_roster = _copy_db("assay_roster_parity")
+    with duckdb.connect(str(d_roster), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute(
+            "CREATE TABLE _assay_roster "
+            "(assay_id VARCHAR, platform VARCHAR, calls_sha256 VARCHAR, evidence_tier VARCHAR)"
+        )
+        a0 = manifest["assays"][0]
+        db.execute(
+            "INSERT INTO _assay_roster VALUES (?, ?, ?, 'provenance')",
+            [a0["assay_id"], a0["platform"], a0["calls_sha256"]],
+        )
+        wire.verify_signed_database(manifest, db)
+        db.execute("UPDATE _assay_roster SET calls_sha256 = ?", ["f" * 64])
+        with pytest.raises(Refused, match="_assay_roster"):
             wire.verify_signed_database(manifest, db)
 
     # Rogue LEFT / RIGHT / FULL JOIN with _guard on preserved side -> REFUSED
@@ -562,8 +691,18 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
             "SELECT c.claim_id FROM main._internal_claims AS c CROSS JOIN _guard "
             "UNION ALL SELECT 'forged' FROM _guard"
         )
+        db.execute(
+            f"CREATE VIEW rogue_except_guard AS {GUARD_CTE}"
+            "SELECT 'forged' AS claim_id FROM _guard "
+            "EXCEPT SELECT c.claim_id FROM main._internal_claims AS c CROSS JOIN _guard"
+        )
+        db.execute(
+            f"CREATE VIEW rogue_intersect_guard AS {GUARD_CTE}"
+            "SELECT 'forged' AS claim_id FROM _guard "
+            "INTERSECT SELECT c.claim_id FROM main._internal_claims AS c CROSS JOIN _guard"
+        )
         cat = db.execute("SELECT current_database()").fetchone()[0]
-        for bad in ("rogue_unsigned", "rogue_union_guard"):
+        for bad in ("rogue_unsigned", "rogue_union_guard", "rogue_except_guard", "rogue_intersect_guard"):
             with pytest.raises(Refused):
                 wire._verify_signed_view_plan(db, cat, "main", bad, wire.REQUIRED_SIGNED_TABLES)
 
@@ -572,7 +711,8 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
 # 5. report_items/v2, changes.json, and pure-stdlib storage isolation
 # ---------------------------------------------------------------------------
 
-def test_verify_report_items_rejects_legacy_and_mismatches() -> None:
+def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> None:
+    """D2: closed 4-key report-items/v2, non-empty paragraphs/items, zero legacy, no 'report' key."""
     layout = "a" * 64
     good = encode(
         {
@@ -585,6 +725,34 @@ def test_verify_report_items_rejects_legacy_and_mismatches() -> None:
     )
     wire.verify_report_items(good, expected_assays=["sr_1", "lr_1"], expected_layout_sha256=layout)
 
+    # Retired top-level 'report' key rejected
+    with_report = encode(
+        {
+            "schema_version": "report-items/v2",
+            "assays": ["sr_1"],
+            "layout_sha256": layout,
+            "paragraphs": [{"section": "s1", "items": [{"kind": "finding"}]}],
+            "report": {"sections": []},
+        },
+        wire=True,
+    )
+    with pytest.raises(Refused, match="expected fields"):
+        wire.verify_report_items(with_report, expected_assays=["sr_1"], expected_layout_sha256=layout)
+
+    # Empty paragraphs or empty items rejected
+    for bad_paragraphs in ([], [{"section": "s1", "items": []}]):
+        raw_bad = encode(
+            {
+                "schema_version": "report-items/v2",
+                "assays": ["sr_1"],
+                "layout_sha256": layout,
+                "paragraphs": bad_paragraphs,
+            },
+            wire=True,
+        )
+        with pytest.raises(Refused, match="paragraphs"):
+            wire.verify_report_items(raw_bad, expected_assays=["sr_1"], expected_layout_sha256=layout)
+
     legacy = encode(
         {
             "schema_version": "report-items/v2",
@@ -596,6 +764,54 @@ def test_verify_report_items_rejects_legacy_and_mismatches() -> None:
     )
     with pytest.raises(Refused, match="legacy"):
         wire.verify_report_items(legacy, expected_assays=["sr_1"], expected_layout_sha256=layout)
+
+
+def test_d4_generation_scoped_notices_and_validate_current() -> None:
+    """D4: target_generation scopes withdrawal notices so Gen k withdrawal never blocks replacement Gen k+1."""
+    assert not wire.notice_blocks_generation({"severity": "info", "target_generation": 1}, 1)
+    assert not wire.notice_blocks_generation({"severity": "warning", "target_generation": None}, 1)
+    assert wire.notice_blocks_generation({"severity": "withdrawn"}, 1)
+    assert wire.notice_blocks_generation({"severity": "withdrawn", "target_generation": None}, 2)
+    assert wire.notice_blocks_generation({"severity": "withdrawn", "target_generation": 1}, 1)
+    assert not wire.notice_blocks_generation({"severity": "withdrawn", "target_generation": 1}, 2)
+
+    gv = _golden()
+    # Unscoped withdrawn notice with active_generation=1 -> REFUSED by validate_current
+    bad_unscoped = copy.deepcopy(gv["current_gen1"]["payload"])
+    bad_unscoped["notices"] = [{"notice_id": "wd-all", "severity": "withdrawn", "text": "hold"}]
+    with pytest.raises(Refused, match="blocks active_generation 1"):
+        wire.validate_current(bad_unscoped)
+
+    # Scoped withdrawn notice targeting gen 1 with active_generation=1 -> REFUSED
+    bad_same = copy.deepcopy(gv["current_gen1"]["payload"])
+    bad_same["notices"] = [{"notice_id": "wd-1", "severity": "withdrawn", "target_generation": 1, "text": "hold gen 1"}]
+    with pytest.raises(Refused, match="blocks active_generation 1"):
+        wire.validate_current(bad_same)
+
+    # Scoped withdrawn notice targeting gen 1 with replacement active_generation=2 -> ACCEPTED!
+    good_gen2 = copy.deepcopy(gv["current_gen1"]["payload"])
+    new_sha = "9" * 64
+    good_gen2["control_seq"] = 3
+    good_gen2["active_generation"] = 2
+    good_gen2["active_manifest_sha256"] = new_sha
+    good_gen2["manifest_prefix"] = f"g2-{new_sha[:12]}"
+    good_gen2["minimum_generation"] = 2
+    good_gen2["withdrawn_generations"] = [{
+        "generation": 1,
+        "manifest_sha256": gv["current_gen1"]["payload"]["active_manifest_sha256"],
+        "reason": "recalled",
+        "withdrawn_at": "2026-12-29T13:00:00Z",
+    }]
+    good_gen2["notices"] = [{
+        "notice_id": "wd-1",
+        "severity": "withdrawn",
+        "target_generation": 1,
+        "text": "Generation 1 was recalled; generation 2 is active.",
+    }]
+    validated = wire.validate_current(good_gen2)
+    assert validated["active_generation"] == 2
+    assert not wire.has_blocking_withdrawn_notice(validated, 2)
+    assert wire.has_blocking_withdrawn_notice(validated, 1)
 
 
 def test_changes_v1_interval_matching() -> None:
@@ -629,10 +845,10 @@ def test_changes_v1_interval_matching() -> None:
     )
 
 
-def test_storage_module_has_zero_heavy_imports() -> None:
-    """`storage.py` stays pure stdlib so missing-runtime paths never crash on import."""
+def test_storage_and_wire_modules_have_zero_heavy_imports() -> None:
+    """`storage.py` and `wire.py` stay pure stdlib at import time (lazy cryptography, zero duckdb)."""
     code = (
-        "import sys; import genome_sync.storage; "
+        "import sys; import genome_sync.storage; import genome_sync.wire; "
         "assert 'duckdb' not in sys.modules and 'cryptography' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
@@ -644,11 +860,11 @@ def test_storage_module_has_zero_heavy_imports() -> None:
 
 def test_b1_no_weak_builtin_keys_and_trivial_pubkey_rejected(tmp_path: Path, monkeypatch) -> None:
     """B1: PINNED_OPERATOR_KEYS ships empty (fails closed); trivial zero/one seeds rejected."""
-    assert wire.PINNED_OPERATOR_KEYS == {}
-    monkeypatch.delenv(wire.OPERATOR_KEYS_ENV, raising=False)
+    assert store.PINNED_OPERATOR_KEYS == {}
+    monkeypatch.delenv(store.OPERATOR_KEYS_ENV, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-cfg"))
     with pytest.raises(Refused, match="no pinned operator keys configured"):
-        wire.resolve_pubkeys()
+        store.resolve_pubkeys()
 
     # Exact public keys derived from 0x00*32 and 0x00*31+0x01 (old placeholder keys) MUST fail.
     for weak_hex in (
@@ -661,19 +877,19 @@ def test_b1_no_weak_builtin_keys_and_trivial_pubkey_rejected(tmp_path: Path, mon
     # Private 0o600 operator-keys.json in XDG_CONFIG_HOME resolves cleanly; 0o644 is refused!
     cfg_dir = tmp_path / "cfg" / "genome-sync"
     cfg_dir.mkdir(parents=True)
-    key_file = cfg_dir / wire.OPERATOR_KEYS_FILE
+    key_file = cfg_dir / store.OPERATOR_KEYS_FILE
     key_file.write_bytes(encode(TEST_PUBKEYS, wire=True))
     os.chmod(key_file, 0o644)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     with pytest.raises(Refused, match="chmod 600"):
-        wire.resolve_pubkeys()
+        store.resolve_pubkeys()
     os.chmod(key_file, 0o600)
-    assert wire.resolve_pubkeys() == TEST_PUBKEYS
+    assert store.resolve_pubkeys() == TEST_PUBKEYS
 
     # R2 BLOCK 2: release wheel PINNED_OPERATOR_KEYS overrides stale enrolled operator-keys.json!
     newer_pins = {"op-ed25519-2027-new": TEST_PUBKEYS[TEST_ACTIVE_KEY_ID]}
-    monkeypatch.setattr(wire, "PINNED_OPERATOR_KEYS", newer_pins)
-    assert wire.resolve_pubkeys() == newer_pins
+    monkeypatch.setattr(store, "PINNED_OPERATOR_KEYS", newer_pins)
+    assert store.resolve_pubkeys() == newer_pins
 
 
 def test_b5_manifest_withdrawal_epoch_and_ledger_floor() -> None:

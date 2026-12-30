@@ -16,6 +16,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from .wire import Refused
+
 BUCKET = "computational-genomics"
 STATE_DIR = ".genome-sync"
 CURRENT_FILE = "CURRENT.json"
@@ -43,10 +45,6 @@ RESERVED_ASSAY_IDS = frozenset({
 TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
 TEMP_MARKER = ".genome-sync-temp"
 TEMP_MARKER_BYTES = b"genome-sync-temp/v1\n"
-
-
-class Refused(RuntimeError):
-    pass
 
 
 class SnapshotStaleWithdrawn(Refused):

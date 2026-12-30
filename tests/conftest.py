@@ -402,6 +402,7 @@ def build_valid_duckdb(
     claim_rows: list[tuple[str, str, bool, float, str]] | None = None,
     withdrawal_rows: list[tuple[str, bool, str, str]] | None = None,
     extra_sql: str = "",
+    include_all_core_views: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Create a real flat-`main` `genome.duckdb` with guarded signed views and return signed digests."""
     if dest_path.exists():
@@ -451,6 +452,36 @@ def build_valid_duckdb(
             "FROM main.claims AS c CROSS JOIN _guard "
             "WHERE c.status = 'value' AND NOT c.is_withdrawn"
         )
+        view_names = ["claims", "clinical_findings"]
+        if include_all_core_views:
+            con.execute(
+                f"CREATE VIEW personal_prs AS {GUARD_CTE}"
+                "SELECT p.pgs_id, p.z_score, p.evidence_tier "
+                "FROM main._internal_prs AS p CROSS JOIN _guard"
+            )
+            con.execute(
+                f"CREATE VIEW assessed_scope AS {GUARD_CTE}"
+                "SELECT c.claim_id, c.status, c.evidence_tier "
+                "FROM main.claims AS c CROSS JOIN _guard"
+            )
+            con.execute(
+                f"CREATE VIEW uncertain_items AS {GUARD_CTE}"
+                "SELECT c.claim_id, c.status, c.evidence_tier "
+                "FROM main.claims AS c CROSS JOIN _guard "
+                "WHERE c.status != 'value' AND NOT c.is_withdrawn"
+            )
+            con.execute(
+                f"CREATE VIEW blind_loci AS {GUARD_CTE}"
+                "SELECT m.k AS locus, m.v AS detail, m.evidence_tier "
+                "FROM main._internal_metadata AS m CROSS JOIN _guard "
+                "WHERE m.k = 'blind_locus'"
+            )
+            con.execute(
+                f"CREATE VIEW withdrawn_claims AS {GUARD_CTE}"
+                "SELECT w.claim_id, w.is_withdrawn, w.reason, w.evidence_tier "
+                "FROM main._internal_withdrawals AS w CROSS JOIN _guard"
+            )
+            view_names = sorted(wire.CORE_SIGNED_VIEWS)
         if extra_sql:
             con.execute(extra_sql)
         con.execute("CHECKPOINT")
@@ -468,11 +499,12 @@ def build_valid_duckdb(
                 "canonical_rows_sha256": rsha,
             })
 
+        in_clause = ", ".join(f"'{v}'" for v in view_names)
         signed_views: list[dict[str, Any]] = []
         for vname, vsql in sorted(
             con.execute(
                 "SELECT view_name, sql FROM duckdb_views() "
-                "WHERE schema_name = 'main' AND NOT internal AND view_name IN ('claims', 'clinical_findings')"
+                f"WHERE schema_name = 'main' AND NOT internal AND view_name IN ({in_clause})"
             ).fetchall()
         ):
             norm = wire.normalize_view_sql(vsql)
@@ -570,7 +602,8 @@ def publish_generation(
     if control_seq is None:
         control_seq = generation
     if minimum_generation is None:
-        minimum_generation = generation
+        # D3: minimum_generation rises ONLY on withdrawal, never on routine upgrades.
+        minimum_generation = max((e["generation"] + 1 for e in (withdrawn_generations or ())), default=1)
     if assays is None:
         assays = [
             {"assay_id": "sr_1", "platform": "illumina_sr", "calls_sha256": "3" * 64},
