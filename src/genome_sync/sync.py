@@ -493,7 +493,7 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     if options.results:
         store.activate_generation(root, raw_current, raw_manifest, stage, pubkeys=pubkeys, expected_donor_id=donor)
     if options.labs:
-        store.install_labs(root, manifest, plan.moves, prune=options.prune)
+        store.install_labs(root, manifest, plan.moves, prune=options.prune, pubkeys=pubkeys)
         remove_tree(staged_labs(root))
 
     print(f"\n  Sync complete: {root}")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -527,7 +529,7 @@ def test_reads_survive_a_crash_at_any_step_of_their_replacement(client, remote, 
 
     publish(2, new)
     steps = install_until(0)
-    assert steps == 8  # two commits, three files that leave and three that arrive
+    assert steps == 9  # two commits, three files that leave, three that arrive and the guide
     for crash_at in range(1, steps + 1):
         for generation, files in ((2, new), (3, last)):
             for live in (root, state_home):
@@ -546,10 +548,94 @@ def test_reads_survive_a_crash_at_any_step_of_their_replacement(client, remote, 
                 assert not kept and not (root / RETAINED_DIR).exists(), case
             else:
                 assert kept >= set(old.values()), case
+            # Each kept file is one that a release delivered, whatever step the crash came before.
+            assert not any(record["damaged"] for record in _state(client)["retained_labs"].values()), case
+            guide = (root / GUIDE).read_text(encoding="utf-8")
+            assert CRAM in guide and "gone.bam" not in guide, case
             assert not sync.staged_labs(root).exists()
 
 
+def test_the_guide_names_only_reads_that_are_there(client, remote):
+    """A full sync writes the guide before it installs the reads, so the installation has to write it again."""
+    root = client.destination
+    _run_sync(client)
+    assert CRAM in (root / GUIDE).read_text(encoding="utf-8")
+    renamed = "labs/sr_1/renamed.cram"
+    for generation, options, labs in (
+        (2, (), {renamed: ("sr_1", b"NEW-READS", b"NEW-INDEX")}),
+        (3, ("--only", "lab"), {CRAM: ("sr_1", b"READS-3", b"INDEX-3")}),
+        (4, ("--prune",), {}),
+    ):
+        publish_generation(remote, generation=generation, labs=labs)
+        _run_sync(client, *options)
+        guide = (root / GUIDE).read_text(encoding="utf-8")
+        for rel in (CRAM, renamed):
+            assert (rel in guide) is (rel in labs) is (root / rel).exists(), (generation, rel)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks and POSIX modes")
+@pytest.mark.parametrize("crash", [False, True])
+@pytest.mark.parametrize("retired", [False, True])
+def test_reads_behind_a_relative_link_stay_readable_when_they_are_kept(client, remote, tmp_path, monkeypatch, retired, crash):
+    """The donor moved a large file to another disk. A moved relative link would point nowhere."""
+    root, disk = client.destination, tmp_path / "disk" / "reads.cram"
+    _run_sync(client)
+    disk.parent.mkdir()
+    shutil.move(root / CRAM, disk)
+    disk.chmod(0o640)
+    (root / CRAM).symlink_to(os.path.relpath(disk, (root / CRAM).parent))
+    publish_generation(remote, generation=2, labs={} if retired else {CRAM: ("sr_1", b"NEW-READS", b"NEW-INDEX")})
+    if crash:
+        def killed(*_args, **_kwargs):
+            raise Killed
+
+        with monkeypatch.context() as patch, pytest.raises(Killed):
+            patch.setattr(store, "remove", killed)
+            _run_sync(client, "--only", "lab")
+        assert (root / CRAM).is_symlink() and (root / RETAINED_DIR / CRAM).is_symlink()
+    _run_sync(client, "--only", "lab")
+
+    kept = root / RETAINED_DIR / CRAM
+    assert kept.read_bytes() == client.payloads[CRAM] == disk.read_bytes()
+    assert disk.stat().st_mode & 0o777 == 0o640  # The donor's own file is left as it is.
+    record = _state(client)["retained_labs"][f"{RETAINED_DIR}/{CRAM}"]
+    assert not record["damaged"] and record["bytes"] == len(client.payloads[CRAM])
+    assert storage.exists(root / CRAM) is not retired
+    if not retired:
+        assert (root / CRAM).read_bytes() == b"NEW-READS" and not (root / CRAM).is_symlink()
+    assert run_cli(client, "local", "gc", "--prune", str(root)).returncode == 0
+    assert not storage.exists(kept) and disk.read_bytes() == client.payloads[CRAM]
+
+
 # --- the query
+
+
+def test_a_database_that_is_repaired_during_the_sql_withholds_the_rows(client, monkeypatch):
+    """The repair keeps the generation, the manifest and the size. Only the file itself is another one."""
+    root = client.destination
+    _run_sync(client, "--only", "results")
+    database = store.generation_dir(root, _state(client)["active_prefix"]) / DB
+    size = database.stat().st_size
+    database.parent.chmod(0o700)
+    database.chmod(0o600)
+    with duckdb.connect(str(database), config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as db:
+        db.execute("UPDATE _internal_claims SET score = 0.12")
+        db.execute("CHECKPOINT")
+    assert database.stat().st_size == size
+    fetch, seen = query._fetch_rows, []
+
+    def repair_meanwhile(*args):
+        seen.extend(fetch(*args))
+        _run_sync(client, "--only", "results")
+        return seen
+
+    sql = "SELECT score FROM claims"
+    with monkeypatch.context() as patch:
+        patch.setattr(query, "_fetch_rows", repair_meanwhile)
+        with pytest.raises(query.QueryWithheld, match="changed during query"):
+            query.run_query(root, sql, pubkeys=TEST_PUBKEYS)
+    assert seen == [{"score": 0.12}]
+    assert _rows(client, sql) == [{"score": 0.99}]
 
 
 def test_only_strict_open_and_verify_hash_the_database(client, monkeypatch):
@@ -642,3 +728,24 @@ def test_max_age_hours(client):
         store.put(store.state_path(client.destination), encode({**_state(client), "checked_at": checked_at}))
         stale = _query(client, "SELECT 1 AS ok", "--max-age-hours", "12")
         assert stale.returncode == 3 and message in stale.stderr
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1 AS ok", "SELECT broken_column"])
+def test_max_age_hours_also_holds_when_the_query_ends(client, monkeypatch, sql):
+    _run_sync(client, "--only", "results")
+    fetch = query._fetch_rows
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(hours=2)
+
+    def slow(*args):
+        try:
+            return fetch(*args)
+        finally:
+            monkeypatch.setattr(query, "datetime", Later)
+
+    monkeypatch.setattr(query, "_fetch_rows", slow)
+    with pytest.raises(query.QueryWithheld, match=r"offline snapshot is 2\.0h old"):
+        query.run_query(client.destination, sql, pubkeys=TEST_PUBKEYS, max_age_hours=1)

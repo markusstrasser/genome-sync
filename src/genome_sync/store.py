@@ -57,7 +57,10 @@ VALID_STATUSES = frozenset({"ACTIVE", "WAITING", "WITHDRAWN"})
 _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
 DOWNLOAD_PREFIX = "download-"
 # Results that a sync has staged, by their complete generated name. Only a running sync may own them.
-_STAGING_RE = re.compile(rf"\.staging-{_GEN_PREFIX_RE.pattern}")
+# Clients before 2026-12-30 also made `.install-<prefix>-<pid>` and, during a repair, `.damaged-<prefix>-<pid>`.
+_PARTIAL_RE = re.compile(
+    rf"\.staging-{_GEN_PREFIX_RE.pattern}|\.(?:install|damaged)-{_GEN_PREFIX_RE.pattern}-[1-9][0-9]*"
+)
 
 # Client-only trust root configuration (kept out of pure shared `wire.py`).
 # `scripts/build_package.py --pubkeys` puts the pins beside this module; source checkouts have none (fail closed).
@@ -656,17 +659,47 @@ def lab_records(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return records
 
 
-def install_labs(root: Path, manifest: dict[str, Any], moves: list[tuple[str, Path]], *, prune: bool) -> None:
+def _retain(path: Path, slot: Path, observed_sha: str, size: int) -> None:
+    """Move reads to their slot in `_retained/`.
+
+    A relative link would point nowhere from there, so the slot links to the file itself. That file is the
+    donor's own, often on another disk, and stays as it is.
+    """
+    if not path.is_symlink():
+        rename(path, slot)
+        os.chmod(slot, 0o400)
+        return
+    if not matches(slot, observed_sha, size):  # An interrupted move has made the link already.
+        if exists(slot):
+            remove(slot)
+        mkdir(slot.parent)
+        slot.symlink_to(path.resolve(strict=True))
+        sync_dir(slot.parent)
+    remove(path)
+
+
+def install_labs(
+    root: Path,
+    manifest: dict[str, Any],
+    moves: list[tuple[str, Path]],
+    *,
+    prune: bool,
+    pubkeys: dict[str, str] | None = None,
+) -> None:
     """Move verified staged reads into place. Replaced and retired reads go to `_retained/`, or away with `prune`.
 
-    `state.json` claims every file before the first move. After an interruption the next sync therefore
-    finds only files that it knows, and the same steps finish the work.
+    The first commit records what goes to `_retained/`. The second one claims the new reads, when the old
+    ones are gone and before the first new one arrives. So `owned_labs` always has the digest of the file
+    in place. After an interruption the same steps finish the work.
     """
     desired = lab_records(manifest)
     with control_lock(root):
         state = load_local_state(root)
         require(state is not None, "missing .genome-sync/state.json")
         assert state is not None
+        _, current = load_local_current(root, pubkeys=pubkeys, expected_donor_id=state["donor_id"])
+        require(current is not None, "missing .genome-sync/CURRENT.json")
+        assert current is not None
         owned, retained = state["owned_labs"], dict(state["retained_labs"])
         leaving = sorted(rel for rel in {rel for rel, _ in moves} | (owned.keys() - desired.keys()) if exists(root / rel))
         slots: dict[str, str] = {}
@@ -682,18 +715,21 @@ def install_labs(root: Path, manifest: dict[str, Any], moves: list[tuple[str, Pa
                 "bytes": (root / rel).stat().st_size,
                 "damaged": observed != expected,
             }
-        _save_state(root, {**state, "owned_labs": {**desired, **owned}, "retained_labs": retained})
+        installed = {**state, "owned_labs": desired, "retained_labs": retained}
+        guide_text = render_start_here(current, installed)  # A budget error must come before the first move.
+        _save_state(root, {**state, "retained_labs": retained})
 
         for rel in leaving:
             if prune:
                 remove(root / rel, prune_to=root)
             else:
-                rename(root / rel, root / slots[rel])
-                os.chmod(root / slots[rel], 0o400)
+                record = retained[slots[rel]]
+                _retain(root / rel, root / slots[rel], record["observed_sha256"], record["bytes"])
                 prune_empty_parents(root / rel, root)
+        _save_state(root, installed)
         for rel, staged in moves:
             rename(staged, root / rel)
-        _save_state(root, {**state, "owned_labs": desired, "retained_labs": retained})
+        put(root / GUIDE, guide_text.encode("utf-8"), mode=0o644)
     reclaim_generations(root, prune_retained=prune)
 
 
@@ -875,6 +911,14 @@ def reclaim_generations(
             )
         return removed
 
+    def commit(state: dict[str, Any], updates: dict[str, Any]) -> None:
+        """Save the state if `updates` change it. An empty `pending_survey_sha256` is left out."""
+        updated = {**state, **updates}
+        if not updated.get("pending_survey_sha256"):
+            updated.pop("pending_survey_sha256", None)
+        if updated != state:
+            _save_state(root, updated)
+
     with control_lock(root):
         state = load_local_state(root)
         installed = names(GENERATIONS_DIR)
@@ -885,7 +929,7 @@ def reclaim_generations(
             for name in installed:
                 if name == f".staging-{resume}":
                     continue
-                if _STAGING_RE.fullmatch(name) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
+                if _PARTIAL_RE.fullmatch(name) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
                     removed.append(name)
             for name in names(STATE_DIR):
                 if name.startswith(DOWNLOAD_PREFIX) and (keep is None or name != keep.name):
@@ -929,6 +973,15 @@ def reclaim_generations(
                 pending_survey_hashes = []
         else:
             pending_survey_hashes = []
+        survey_left = not active and left(SURVEY)
+        survey_claim = {
+            "owns_survey": (bool(state.get("owns_survey")) or matched_delivered_survey) and (active or survey_left),
+            "pending_survey_sha256": pending_survey_hashes if survey_left else [],
+        }
+        # The generations can be the only proof that survey.md was delivered, so record it before they go.
+        # A full disk must not keep them. The commit at the end tries again and reports it.
+        with suppress(OSError):
+            commit(state, survey_claim)
         for prefix in sorted(candidates - {keep_prefix}):
             # Delete all withdrawn genomic results immediately; if survey.md could not be read and
             # root/survey.md is still present, keep only survey.md itself as ownership proof until settled.
@@ -952,22 +1005,7 @@ def reclaim_generations(
             for rel in sorted(retained):
                 delete(rel, lambda path: remove(path, prune_to=root))
             retained = {rel: record for rel, record in retained.items() if left(rel)}
-        owns_survey = (bool(state.get("owns_survey")) or matched_delivered_survey) and (active or left(SURVEY))
-        pending_value = pending_survey_hashes if (not active and left(SURVEY)) else []
-        updates = {
-            "owned_generations": updated_owned,
-            "retained_labs": retained,
-            "owns_survey": owns_survey,
-        }
-        if any(state.get(name) != value for name, value in updates.items()) or (
-            list(state.get("pending_survey_sha256") or ()) != pending_value
-        ):
-            state.update(updates)
-            if pending_value:
-                state["pending_survey_sha256"] = pending_value
-            else:
-                state.pop("pending_survey_sha256", None)
-            _save_state(root, state)
+        commit(state, {**survey_claim, "owned_generations": updated_owned, "retained_labs": retained})
     return finish()
 
 
@@ -1053,6 +1091,11 @@ def _check_control_and_manifest(
     if not exists(root / REPORT):  # An activation was interrupted after it deleted the old report.
         with control_lock(root):
             if load_local_state(root) == state:
+                # A withdrawal raises the floor first, and can have died before it changed anything else.
+                floor = load_floor(donor_id)
+                if floor is not None:
+                    wire.check_current_transition(current, raw_current, floor=floor)
+                    wire.check_manifest_withdrawal_floor(manifest, floor)
                 _publish_root(root, manifest, gen_dir, render_start_here(current, state))
     return {
         "donor_id": donor_id,

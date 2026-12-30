@@ -156,6 +156,12 @@ def _control_bytes(root: Path) -> list[bytes | None]:
     return [read(path) if exists(path) else None for path in paths]
 
 
+def _file_identity(path: Path) -> tuple[int, int, int, int]:
+    """Tells a repaired database from the damaged one that it replaced, even at the same size."""
+    found = path.stat()
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
+
+
 def _check_age(checked_at: str, max_age_hours: float) -> None:
     age_hours = (datetime.now(UTC) - instant(checked_at).astimezone(UTC)).total_seconds() / 3600
     require(
@@ -202,7 +208,8 @@ def run_query(
 ) -> QueryResult:
     """Run one read-only SELECT after one currency check, or after full verification with `strict_open`.
 
-    The check runs again after the SQL if the local control or state changed in the meantime.
+    The check runs again after the SQL if the local control or state changed in the meantime. The database
+    must still be the same file, and `max_age_hours` must hold at the end as well.
     """
     root = Path(destination).resolve()
     if max_age_hours is not None and not (math.isfinite(max_age_hours) and max_age_hours >= 0):
@@ -215,7 +222,9 @@ def run_query(
         before = after = (store.verify_local if strict_open else store.check_currency)(root, pubkeys=pubkeys)
         if max_age_hours is not None:
             _check_age(before["checked_at"], max_age_hours)
-        with _connect_readonly(Path(before["db_path"]), allowed_directories=allowed_directories) as db:
+        database = Path(before["db_path"])
+        opened = _file_identity(database)
+        with _connect_readonly(database, allowed_directories=allowed_directories) as db:
             try:
                 rows = _fetch_rows(db, sql, parameters)
             except SQLQueryError as exc:  # Reported only if the results are still current.
@@ -226,6 +235,9 @@ def run_query(
                 all(after[name] == before[name] for name in ("donor_id", "generation", "manifest_sha256")),
                 "generation changed during query",
             )
+        require(_file_identity(database) == opened, "database changed during query")
+        if max_age_hours is not None:
+            _check_age(after["checked_at"], max_age_hours)
     except (Refused, OSError, duckdb.Error) as exc:
         raise QueryWithheld(str(exc)) from None
     if sql_error is not None:

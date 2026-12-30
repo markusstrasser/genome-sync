@@ -395,7 +395,8 @@ def tree(folder: Path) -> list[tuple[str, bytes | None]]:
 
 
 UNRELATED = (".staging-family-photos", ".damaged-archive", ".install-notes", ".staging-g1-photos",
-             ".staging-g0-0123456789ab", ".staging-g1-0123456789ab-old", ".damaged-g1-0123456789ab")
+             ".staging-g0-0123456789ab", ".staging-g1-0123456789ab-old", ".damaged-g1-0123456789ab",
+             ".damaged-g1-0123456789ab-old", ".install-g1-0123456789ab-0")
 
 
 def test_gc_leaves_a_folder_without_genome_sync_state_untouched(saved, tmp_path):
@@ -414,15 +415,17 @@ def test_gc_leaves_a_folder_without_genome_sync_state_untouched(saved, tmp_path)
 def test_gc_deletes_only_complete_generated_names(saved):
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
-    prefix, abandoned = store.load_local_state(root)["active_prefix"], ".staging-g1-0123456789ab"
+    prefix = store.load_local_state(root)["active_prefix"]
+    # Earlier clients made the first two, and a copy in them can be withdrawn by now.
+    abandoned = [f"{kind}-g1-0123456789ab{end}" for kind, end in ((".damaged", "-4711"), (".install", "-4711"), (".staging", ""))]
     generations = root / GENERATIONS_DIR
-    for name in (*UNRELATED, abandoned):
+    for name in (*UNRELATED, *abandoned):
         (generations / name).mkdir()
         (generations / name / "file").write_bytes(b"data")
 
     done = run_cli(saved, "local", "gc", str(root))
     assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout) == {"removed_generations": [abandoned]}
+    assert json.loads(done.stdout) == {"removed_generations": abandoned}
     assert sorted(path.name for path in generations.iterdir()) == sorted((*UNRELATED, prefix))
     assert run_cli(saved, "sync", "--yes").returncode == 0  # The sweep of a sync spares them too.
     assert all((generations / name / "file").read_bytes() == b"data" for name in UNRELATED)
@@ -610,6 +613,36 @@ def test_a_crash_during_activation_never_pairs_a_report_with_another_release(sav
     assert seen == sorted(seen) and set(seen) == {1, 2}, seen  # crashes on both sides of the commit
 
 
+def test_a_query_never_brings_back_the_report_of_a_withdrawn_release(saved, monkeypatch):
+    """The query checks the old floor. Then a withdrawal deletes the report and dies before it writes CURRENT.json."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    raw = withdraw(saved)
+    (root / REPORT).unlink()  # An interrupted activation leaves this, and the next query completes it.
+    control_lock, put = store.control_lock, store.put
+
+    def withdraw_first(folder):
+        def killed(path, *args, **kwargs):
+            if path == store.current_path(root):
+                raise Killed
+            put(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "control_lock", control_lock)
+            patch.setattr(store, "put", killed)
+            with pytest.raises(Killed):
+                store.accept_control(root, raw, pubkeys=TEST_PUBKEYS)
+        return control_lock(folder)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "control_lock", withdraw_first)
+        held = run_cli(saved, "query", str(root), stdin="SELECT 1")
+    assert held.returncode == 3 and "anti-rollback floor" in held.stderr
+    assert not (root / REPORT).exists()
+    assert run_cli(saved, "query", str(root), stdin="SELECT 1").returncode == 3
+    assert not (root / REPORT).exists()
+
+
 def test_a_changed_report_fails_verify_and_a_query_never_reads_it(saved, monkeypatch):
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
@@ -793,6 +826,78 @@ def test_failed_survey_unlink_with_lost_state_preserves_ownership_for_retry_gc(s
     assert retry.returncode == 0, retry.stderr
     assert not (root / "survey.md").exists()
     assert store.load_local_state(root)["owns_survey"] is False
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX file permissions")
+@pytest.mark.parametrize("obstacle", ["unreadable", "undeletable"])
+def test_a_crash_after_the_generation_is_deleted_keeps_the_claim_on_its_survey(saved, monkeypatch, obstacle):
+    """Without state.json, only the deleted generation could show that survey.md was delivered with it."""
+    root, survey = saved.destination, saved.destination / "survey.md"
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1, extra_files={"survey.md": b"# Shipped survey\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    state = store.load_local_state(root)
+    folder = store.generation_dir(root, state["active_prefix"])
+    store.state_path(root).unlink()
+    raw = publish_withdrawal(remote, control_seq=2, minimum_generation=2,
+                             withdrawn_generations=[withdrawn(1, state["active_manifest_sha256"])])
+    unlink, remove_tree = os.unlink, store.remove_tree
+
+    def block_survey(path, *args, **kwargs):
+        if Path(path) == survey:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        unlink(path, *args, **kwargs)
+
+    def delete_and_die(path):
+        remove_tree(path)
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        if obstacle == "unreadable":
+            survey.chmod(0o000)
+        else:
+            patch.setattr(os, "unlink", block_survey)
+        with monkeypatch.context() as crash, pytest.raises(Killed):
+            crash.setattr(store, "remove_tree", delete_and_die)
+            store.accept_control(root, raw, pubkeys=TEST_PUBKEYS)
+        assert not folder.exists() and survey.exists()
+        failed = run_cli(saved, "local", "gc", str(root))
+        assert failed.returncode == 1 and "survey.md" in failed.stderr, failed.stdout
+    survey.chmod(0o600)
+    done = run_cli(saved, "local", "gc", str(root))
+    assert done.returncode == 0 and not survey.exists(), done.stderr
+
+
+def test_a_full_disk_never_keeps_a_withdrawn_generation_for_the_sake_of_its_survey(saved, monkeypatch):
+    """The claim on survey.md is written before the deletion. If that fails, the deletion goes on and frees space."""
+    root, survey = saved.destination, saved.destination / "survey.md"
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1, extra_files={"survey.md": b"# Shipped survey\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    state = store.load_local_state(root)
+    folder = store.generation_dir(root, state["active_prefix"])
+    store.state_path(root).unlink()
+    raw = publish_withdrawal(remote, control_seq=2, minimum_generation=2,
+                             withdrawn_generations=[withdrawn(1, state["active_manifest_sha256"])])
+    remove, save = store.remove, store._save_state
+
+    def keep_survey(path, **kwargs):
+        if path == survey:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        remove(path, **kwargs)
+
+    def full(folder_, state):
+        if state["owns_survey"] and folder.exists():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        save(folder_, state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "remove", keep_survey)
+        patch.setattr(store, "_save_state", full)
+        with pytest.raises(store.CleanupFailed, match="survey.md"):
+            store.accept_control(root, raw, pubkeys=TEST_PUBKEYS)
+    assert not folder.exists() and store.load_local_state(root)["owns_survey"] is True
+    assert run_cli(saved, "local", "gc", str(root)).returncode == 0 and not survey.exists()
 
 
 @pytest.mark.parametrize("shipped_survey", [True, False], ids=["shipped_survey", "donor_authored_survey"])
