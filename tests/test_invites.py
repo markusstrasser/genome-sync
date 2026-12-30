@@ -401,24 +401,16 @@ def test_a_failed_check_saves_nothing_and_the_code_works_again(cloud, donor_env,
     assert activate(donor_env, "GS1.truncated").returncode == 1
 
 
-def test_activation_replaces_a_config_without_saved_access(cloud, donor_env):
-    """Clients before v5 kept access in the OS credential store. The folder and the choice carry over."""
+def test_activation_replaces_an_unreadable_config(cloud, donor_env):
     client = donor_env
     client.config_file.parent.mkdir(parents=True)
-    old = {"schema_version": "genome-sync-config/v4", "donor": GRANT.donor,
-           "destination": str(client.destination), "only": "", "exclude": "lab"}
-    client.config_file.write_text(json.dumps(old))
-    blocked = run_cli(client, "sync")
-    assert blocked.returncode == 1 and "genome-sync activate" in blocked.stderr
     code, _ = cloud.issue(PINNED)
-    assert activate(client, code).returncode == 0
-    saved = config.load()
-    assert (saved.destination, saved.only, saved.key_id) == (str(client.destination), "results", GRANT.key_id)
-
-    client.config_file.write_text("{broken")
-    assert run_cli(client, "sync").returncode == 1
-    assert activate(client, code, "--dest", str(client.destination)).returncode == 0
-    assert config.load().key_id == GRANT.key_id
+    for text in ("{broken", '{"schema_version": "genome-sync-config/v4", "donor": "tester"}'):
+        client.config_file.write_text(text)
+        blocked = run_cli(client, "sync")
+        assert blocked.returncode == 1 and "genome-sync activate" in blocked.stderr
+        assert activate(client, code, "--dest", str(client.destination)).returncode == 0
+        assert config.load().key_id == GRANT.key_id
 
 
 @pytest.mark.parametrize("answer, expected", [("", ""), ("r", "results"), ("n", None)])

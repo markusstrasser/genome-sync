@@ -1,12 +1,10 @@
-"""Option 1 stateless `genome-sync query`: pinned DuckDB, pre/post currency check, distinct SQL vs hold errors."""
+"""Stateless `genome-sync query`: pinned DuckDB, a currency check before and after the SQL, and distinct SQL and hold errors."""
 
 from __future__ import annotations
 
 import math
-import os
-import stat
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -19,7 +17,6 @@ import duckdb
 from . import store, wire
 from .storage import (
     Refused,
-    SnapshotStaleWithdrawn,
     encode,
     exists,
     instant,
@@ -31,11 +28,7 @@ MAX_ROWS = 100_000
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 MAX_TEMP_DIRECTORY_SIZE = "2GB"
 
-_ALLOWED_STATEMENT_TYPES = frozenset({
-    duckdb.StatementType.SELECT,
-})
-
-_BASE_CONFIG: dict[str, str] = {
+_BASE_CONFIG: dict[str, str | float | list[str]] = {
     # DuckDB 2.0.1 optimizer bug guards (duckdb#29456 & duckdb#30706).
     "disabled_optimizers": "statistics_propagation,common_subplan",
     "threads": "2",
@@ -68,35 +61,16 @@ class QueryResult:
     freshness: dict[str, Any]
 
 
-def _resolve_allowed_dirs(allowed_directories: Sequence[Path | str]) -> list[str]:
-    resolved: list[str] = []
-    for item in allowed_directories:
-        raw = Path(item).expanduser()
-        if not raw.is_absolute():
-            raw = Path.cwd() / raw
-        require(".." not in raw.parts, "traversal in allowed directory forbidden")
-        # DuckDB confines reads by path prefix, so the granted path must be the real one.
-        require(raw.is_dir() and raw.resolve() == raw, "symlink allowed directory forbidden")
-        resolved.append(str(raw))
-    return resolved
-
-
 @contextmanager
 def _connect_readonly(path: Path, *, allowed_directories: Sequence[Path | str] = ()):
-    """Open one read-only DuckDB file with private 0700 spill dir, optimizer guards, and locked config."""
-    allowed = _resolve_allowed_dirs(allowed_directories)
-    with tempfile.TemporaryDirectory(prefix="genome-sync-spill-") as tmp:
-        spill = Path(tmp).resolve() / "spill"
-        spill.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(spill, 0o700)
-        config = {
-            **_BASE_CONFIG,
-            "temp_directory": str(spill),
-            "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE,
-        }
+    """Open one read-only DuckDB file with a private spill folder, optimizer guards and a locked configuration."""
+    allowed = [Path(folder).expanduser().resolve(strict=True) for folder in allowed_directories]
+    require(all(folder.is_dir() for folder in allowed), "--allow-dir needs a folder")
+    with tempfile.TemporaryDirectory(prefix="genome-sync-spill-") as spill:  # 0700
+        config = {**_BASE_CONFIG, "temp_directory": spill, "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE}
         with duckdb.connect(str(path), read_only=True, config=config) as db:
             if allowed:
-                db.execute("SET allowed_directories = ?", [allowed])
+                db.execute("SET allowed_directories = ?", [[str(folder) for folder in allowed]])
             db.execute("SET enable_external_access = false")
             db.execute("SET lock_configuration = true")
             wire.verify_optimizer_guard(db)
@@ -122,7 +96,7 @@ def _validate_single_select(db, sql: str) -> None:
         raise SQLQueryError(type(exc).__name__, str(exc)) from None
     if len(statements) != 1:
         raise SQLQueryError("InvalidInputException", "provide exactly one SQL statement")
-    if statements[0].type not in _ALLOWED_STATEMENT_TYPES:
+    if statements[0].type != duckdb.StatementType.SELECT:
         raise SQLQueryError("InvalidInputException", "only read-only SELECT statements are permitted")
 
 
@@ -173,10 +147,47 @@ def _jsonify_value(value: Any) -> Any:
     return str(value)
 
 
-def _snapshot_stamp(db_path: Path) -> tuple[int, int, int, int]:
-    st = db_path.lstat()
-    require(stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode), "unsafe database file")
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def _control_bytes(root: Path) -> list[bytes | None]:
+    """Everything that a withdrawal or an update rewrites: CURRENT.json, state.json and the external floor."""
+    state = store.load_local_state(root)
+    paths = [store.current_path(root), store.state_path(root)]
+    if state is not None:
+        paths.append(store.floor_path(state["donor_id"]))
+    return [read(path) if exists(path) else None for path in paths]
+
+
+def _check_age(checked_at: str, max_age_hours: float) -> None:
+    age_hours = (datetime.now(UTC) - instant(checked_at).astimezone(UTC)).total_seconds() / 3600
+    require(
+        age_hours >= -5 / 60,
+        "offline snapshot timestamp is in the future; check system clock and run genome-sync sync --only results",
+    )
+    require(
+        age_hours <= max_age_hours,
+        f"offline snapshot is {age_hours:.1f}h old (limit {max_age_hours:g}h); run genome-sync sync --only results",
+    )
+
+
+def _fetch_rows(db, sql: str, parameters: Sequence[Any] | None) -> list[dict[str, Any]]:
+    """Run one SELECT and buffer its rows, within the row and byte limits."""
+    _validate_single_select(db, sql)
+    rows: list[dict[str, Any]] = []
+    total_bytes = 0
+    try:
+        cursor = db.execute(sql, parameters) if parameters is not None else db.execute(sql)
+        columns = _unique_columns([col[0] for col in (cursor.description or ())])
+        while batch := cursor.fetchmany(1024):
+            for raw_row in batch:
+                if len(rows) >= MAX_ROWS:
+                    raise SQLQueryError("OutOfRangeException", f"result exceeded {MAX_ROWS} rows")
+                record = {col: _jsonify_value(val) for col, val in zip(columns, raw_row, strict=True)}
+                total_bytes += len(encode(record))
+                if total_bytes > MAX_RESULT_BYTES:
+                    raise SQLQueryError("OutOfRangeException", f"result exceeded {MAX_RESULT_BYTES} bytes")
+                rows.append(record)
+    except duckdb.Error as exc:
+        raise SQLQueryError(type(exc).__name__, str(exc)) from None
+    return rows
 
 
 def run_query(
@@ -186,164 +197,45 @@ def run_query(
     *,
     pubkeys: dict[str, str] | None = None,
     allowed_directories: Sequence[Path | str] = (),
-    remote_current_provider: Callable[[], bytes] | None = None,
     strict_open: bool = False,
-    verify_db: bool | None = None,
     max_age_hours: float | None = None,
 ) -> QueryResult:
-    """Execute one read-only SELECT after one currency check (plus full hash+EXPLAIN under strict_open).
+    """Run one read-only SELECT after one currency check, or after full verification with `strict_open`.
 
-    The check runs again after the SQL only if the local control or state changed in the meantime.
+    The check runs again after the SQL if the local control or state changed in the meantime.
     """
     root = Path(destination).resolve()
-    offline = remote_current_provider is None
-    strict = bool(strict_open or (verify_db is True))
-    if max_age_hours is not None and not (
-        isinstance(max_age_hours, (int, float))
-        and not isinstance(max_age_hours, bool)
-        and math.isfinite(max_age_hours)
-        and max_age_hours >= 0
-    ):
+    if max_age_hours is not None and not (math.isfinite(max_age_hours) and max_age_hours >= 0):
         raise QueryWithheld("invalid max_age_hours")
 
-    def _refresh_control() -> None:
-        if remote_current_provider is None:
-            return
-        raw_remote = remote_current_provider()
-        local_raw, _ = store.load_local_current(root, pubkeys=pubkeys, allow_untrusted_prior=True)
-        # Zero read-side disk writes when remote CURRENT.json is unchanged;
-        # accept immediately whenever control_seq/withdrawals advance.
-        if raw_remote != local_raw:
-            store.accept_control(root, raw_remote, pubkeys=pubkeys)
-
-    def _control_bytes(donor_id: str | None = None) -> list[bytes | None]:
-        paths = [store.current_path(root), store.state_path(root)]
-        if donor_id is not None:
-            paths.append(store.floor_path(donor_id))
-        return [read(path) if exists(path) else None for path in paths]
-
-    def _check_currency(*, full_file_verify: bool) -> dict[str, Any]:
-        info = (
-            store.verify_local(root, pubkeys=pubkeys, verify_db=False)
-            if full_file_verify
-            else store.check_currency(root, pubkeys=pubkeys)
-        )
-        if offline and max_age_hours is not None:
-            checked_dt = instant(info["checked_at"]).astimezone(UTC)
-            age_hours = (datetime.now(UTC) - checked_dt).total_seconds() / 3600.0
-            if age_hours < -(5.0 / 60.0):
-                raise SnapshotStaleWithdrawn(
-                    "offline snapshot timestamp is in the future; "
-                    "check system clock and run genome-sync sync --only results"
-                )
-            if age_hours > max_age_hours:
-                raise SnapshotStaleWithdrawn(
-                    f"offline snapshot is {age_hours:.1f}h old (limit {max_age_hours:g}h); "
-                    "run genome-sync sync --only results"
-                )
-        return info
-
-    # 1. Pre-SQL currency, anti-rollback floor, and active generation check (O(1) by default; full hash under strict_open).
-    try:
-        _refresh_control()
-        hint_state = store.load_local_state(root)
-        hint_donor = hint_state.get("donor_id") if isinstance(hint_state, dict) else None
-        before_control = _control_bytes(hint_donor)  # Read before the check, so that no change in between is missed.
-        before = _check_currency(full_file_verify=strict)
-        db_path = Path(before["db_path"])
-        before_stamp = _snapshot_stamp(db_path)
-    except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
-        raise QueryWithheld(str(exc)) from None
-
     rows: list[dict[str, Any]] = []
-    pending_sql_error: SQLQueryError | None = None
-
-    # 2. Open pinned RO DuckDB (plus signed tables/views/EXPLAIN under strict_open) and buffer rows in memory.
+    sql_error: SQLQueryError | None = None
     try:
-        with _connect_readonly(db_path, allowed_directories=allowed_directories) as db:
-            if strict:
-                resolved = store.resolve_pubkeys(pubkeys)
-                gen_dir = store.generation_dir(root, before["active_prefix"])
-                raw_manifest = read(gen_dir / "manifest.json", before["manifest_sha256"])
-                _, manifest, _ = wire.verify_manifest(
-                    raw_manifest,
-                    pubkeys=resolved,
-                    expected_donor_id=before["donor_id"],
-                    expected_generation=before["generation"],
-                    expected_manifest_sha256=before["manifest_sha256"],
-                )
-                with _connect_scratch() as scratch:
-                    wire.verify_signed_database(manifest, db, scratch_db=scratch)
-
+        before_control = _control_bytes(root)  # Read before the check, so that no change in between is missed.
+        before = after = (store.verify_local if strict_open else store.check_currency)(root, pubkeys=pubkeys)
+        if max_age_hours is not None:
+            _check_age(before["checked_at"], max_age_hours)
+        with _connect_readonly(Path(before["db_path"]), allowed_directories=allowed_directories) as db:
             try:
-                _validate_single_select(db, sql)
-                cursor = db.execute(sql, parameters) if parameters is not None else db.execute(sql)
-                columns = _unique_columns([col[0] for col in (cursor.description or ())])
-                total_bytes = 0
-                while True:
-                    batch = cursor.fetchmany(1024)
-                    if not batch:
-                        break
-                    for raw_row in batch:
-                        if len(rows) >= MAX_ROWS:
-                            raise SQLQueryError("OutOfRangeException", f"result exceeded {MAX_ROWS} rows")
-                        record = {
-                            col: _jsonify_value(val)
-                            for col, val in zip(columns, raw_row, strict=True)
-                        }
-                        total_bytes += len(encode(record, wire=True))
-                        if total_bytes > MAX_RESULT_BYTES:
-                            raise SQLQueryError("OutOfRangeException", f"result exceeded {MAX_RESULT_BYTES} bytes")
-                        rows.append(record)
-            except SQLQueryError as exc:
-                pending_sql_error = exc
-            except duckdb.Error as exc:
-                pending_sql_error = SQLQueryError(type(exc).__name__, str(exc))
-    except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
+                rows = _fetch_rows(db, sql, parameters)
+            except SQLQueryError as exc:  # Reported only if the results are still current.
+                sql_error = exc
+        if _control_bytes(root) != before_control:
+            after = store.check_currency(root, pubkeys=pubkeys)
+            require(
+                all(after[name] == before[name] for name in ("donor_id", "generation", "manifest_sha256")),
+                "generation changed during query",
+            )
+    except (Refused, OSError, duckdb.Error) as exc:
         raise QueryWithheld(str(exc)) from None
+    if sql_error is not None:
+        raise sql_error
 
-    # 3. A withdrawal or an update during the SQL changes CURRENT.json, state.json, or the shared floor.
-    # Always recheck when --max-age-hours is active or the donor floor was not captured beforehand.
-    try:
-        _refresh_control()
-        can_reuse = (
-            hint_donor is not None
-            and before["donor_id"] == hint_donor
-            and not (offline and max_age_hours is not None)
-            and _control_bytes(hint_donor) == before_control
-        )
-        after = before if can_reuse else _check_currency(full_file_verify=False)
-        after_stamp = _snapshot_stamp(Path(after["db_path"]))
-        require(
-            after["donor_id"] == before["donor_id"]
-            and after["generation"] == before["generation"]
-            and after["manifest_sha256"] == before["manifest_sha256"]
-            and after["control_seq"] >= before["control_seq"]
-            and after_stamp == before_stamp,
-            "generation or database changed during query",
-        )
-    except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
-        rows.clear()
-        raise QueryWithheld(str(exc)) from None
-
-    if pending_sql_error is not None:
-        raise pending_sql_error
-
-    freshness = {
-        "donor_id": after["donor_id"],
-        "generation": after["generation"],
-        "manifest_sha256": after["manifest_sha256"],
-        "active_prefix": after["active_prefix"],
-        "control_seq": after["control_seq"],
-        "checked_at": after["checked_at"],
-        "offline": offline,
-        "assays": after["assays"],
-        "notices": after["notices"],
-        "update_available": bool(after.get("update_available", False)),
+    names = ("donor_id", "generation", "manifest_sha256", "active_prefix", "control_seq", "checked_at",
+             "assays", "notices", "update_available")
+    freshness = {name: after[name] for name in names} | {
+        "offline": True,
+        "warning": f"offline query (last synced {after['checked_at']}); "
+        "run 'genome-sync sync --only results' to check remote withdrawals",
     }
-    if offline:
-        freshness["warning"] = (
-            f"offline query (last synced {after['checked_at']}); "
-            "run 'genome-sync sync --only results' to check remote withdrawals"
-        )
     return QueryResult(rows=rows, freshness=freshness)

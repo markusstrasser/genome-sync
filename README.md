@@ -21,7 +21,7 @@ Your access is a B2 key that can only read your own delivery. It is saved with t
 - `genome-sync activate [--dest FOLDER] [--code-stdin]` — redeem an invitation and save its access. A renewal keeps your folder and selection.
 - `genome-sync status` — show the saved setup and the local release.
 - `genome-sync destination <folder>` — use another existing folder. Moves no files.
-- `genome-sync query <folder> [--allow-dir DIR] [--max-age-hours HOURS] [--strict-open]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private `0700` spill storage (`2 GB`), and one currency and withdrawal check, repeated after the SQL if the local control changed (`--strict-open` adds full file SHA-256 + signed-table/view EXPLAIN verification):
+- `genome-sync query <folder> [--allow-dir DIR] [--max-age-hours HOURS] [--strict-open]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private spill storage (`2 GB`), and one currency and withdrawal check, repeated after the SQL if the local control changed (`--strict-open` adds full file SHA-256 + signed-table/view EXPLAIN verification):
   - Exit `0`: verified JSON `{"freshness": {...}, "rows": [...]}`.
   - Exit `2`: SQL syntax/binder/catalog/permission error with DuckDB's own hints (`Folder verification is intact; fix your SQL and retry.`).
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
@@ -42,7 +42,7 @@ For a one-off or recovery run, set `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_K
   generations/g<N>-<sha12>/      # Immutable (0555/0444) active generation (genome.duckdb, manifest.json, report_items.json)
   labs/<assay_id>/               # Verified original lab reads (CRAM/BAM + index)
   _retained/                     # Removed/damaged original lab files kept until explicit --prune
-  .genome-sync/                  # Verbatim CURRENT.json, state.json, staged lab downloads, control.lock, gc.lock
+  .genome-sync/                  # Verbatim CURRENT.json, state.json, staged lab downloads, sync.lock, control.lock
 ```
 
 An external anti-rollback floor is maintained outside the synced folder at `~/.local/state/genome-sync/floors/<sha256(donor_id)>.json` (respecting `XDG_STATE_HOME`) to detect folder rollbacks and Time Machine restores.

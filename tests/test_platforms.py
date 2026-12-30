@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import publish_generation, publish_withdrawal, run_cli
+from conftest import publish_generation, publish_withdrawal, run_cli, withdrawn
 
 from genome_sync import cli, config, storage, store, wire
 from genome_sync.storage import DB, REPORT, Refused
@@ -105,8 +105,8 @@ import signal, sys
 sys.modules["fcntl"] = None
 del signal.SIGHUP
 signal.SIGBREAK = signal.SIGUSR1
-from genome_sync import cli, invites, query, summary, sync, transaction
-print(*transaction._TERMINATION_SIGNALS)
+from genome_sync import cli, invites, query, summary, sync
+print(*sync._TERMINATION_SIGNALS)
 """
     run = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, check=False)
     assert run.returncode == 0, run.stderr
@@ -194,13 +194,8 @@ def test_windows_sync_upgrade_and_withdrawal_with_an_open_database(windows, fake
     assert again.returncode == 0 and not old.parent.exists(), again.stderr
 
     current = database()
-    withdrawn = {
-        "generation": 2,
-        "manifest_sha256": store.load_local_state(root)["active_manifest_sha256"],
-        "reason": "recalled",
-        "withdrawn_at": "2026-12-29T13:00:00Z",
-    }
-    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[withdrawn])
+    entry = withdrawn(2, store.load_local_state(root)["active_manifest_sha256"])
+    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[entry])
     with windows(current):
         recall = run_cli(client, "sync", "--yes")
         assert recall.returncode == 1 and "Close any open" in recall.stderr and current.parent.name in recall.stderr

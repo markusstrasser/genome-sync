@@ -145,41 +145,10 @@ def decode_changes(raw: bytes):
     """Decode and strictly verify canonical `changes.json` bytes."""
     require(type(raw) is bytes, "invalid changes bytes")
     doc = validate_changes(decode(raw))
-    require(raw == encode(doc, wire=True), "noncanonical changes.json bytes")
+    require(raw == encode(doc), "noncanonical changes.json bytes")
     return doc
 
 
-def matches_interval(
-    doc,
-    *,
-    previous_generation: int,
-    previous_db_sha256: str,
-    current_generation: int,
-    current_db_sha256: str,
-    previous_plan_sha256: str | None = None,
-    current_plan_sha256: str | None = None,
-    require_contiguous: bool = True,
-) -> bool:
-    """Typed check that `doc` covers the exact interval between two genome.duckdb generations."""
-    validate_changes(doc)
-    integer(previous_generation, 1)
-    integer(current_generation, 1)
-    hexdigest(previous_db_sha256)
-    hexdigest(current_db_sha256)
-    if previous_plan_sha256 is not None:
-        hexdigest(previous_plan_sha256)
-    if current_plan_sha256 is not None:
-        hexdigest(current_plan_sha256)
-    if require_contiguous and current_generation != previous_generation + 1:
-        return False
-    prev, curr = doc["previous"], doc["current"]
-    if (
-        prev["generation"] != previous_generation
-        or prev["genome_duckdb_sha256"] != previous_db_sha256
-        or curr["generation"] != current_generation
-        or curr["genome_duckdb_sha256"] != current_db_sha256
-    ):
-        return False
-    if previous_plan_sha256 is not None and prev["plan_sha256"] != previous_plan_sha256:
-        return False
-    return not (current_plan_sha256 is not None and curr["plan_sha256"] != current_plan_sha256)
+def snapshot(doc, side: str) -> tuple[int, str, str]:
+    """Generation, plan digest and database digest of the `previous` or `current` side of a valid document."""
+    return doc[side]["generation"], doc[side]["plan_sha256"], doc[side]["genome_duckdb_sha256"]

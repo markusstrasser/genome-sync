@@ -12,6 +12,7 @@ import sys
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -27,9 +28,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from genome_sync import store, wire
-from genome_sync.changes import decode_changes, matches_interval
+from genome_sync.changes import decode_changes, snapshot
 from genome_sync.storage import Refused, decode, encode, sha
 
+GUARDED: dict[str, Any] = {"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}
 GOLDEN_PATH = Path(__file__).with_name("golden_wire_v1.json")
 
 
@@ -165,19 +167,19 @@ def test_envelope_tamper_unknown_key_self_supplied_and_domain_rejected() -> None
     tampered = dict(env)
     tampered["sig_hex"] = ("0" if env["sig_hex"][0] != "0" else "1") + env["sig_hex"][1:]
     with pytest.raises(Refused, match="signature|noncanonical|off-curve|small-order"):
-        wire.verify_current(encode(tampered, wire=True), pubkeys=pubkeys)
+        wire.verify_current(encode(tampered), pubkeys=pubkeys)
 
     # Unknown key_id
     unknown_key = dict(env, key_id="unpinned-key")
     with pytest.raises(Refused, match="unknown signing key_id"):
-        wire.verify_current(encode(unknown_key, wire=True), pubkeys=pubkeys)
+        wire.verify_current(encode(unknown_key), pubkeys=pubkeys)
 
     # Self-supplied public_key field in envelope rejected (closed fields)
     rogue_priv = Ed25519PrivateKey.generate()
     rogue_pub = rogue_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
     self_supplied = dict(env, public_key=rogue_pub)
     with pytest.raises(Refused, match="expected fields"):
-        wire.verify_current(encode(self_supplied, wire=True), pubkeys=pubkeys)
+        wire.verify_current(encode(self_supplied), pubkeys=pubkeys)
 
     # Wrong domain
     with pytest.raises(Refused, match="domain mismatch"):
@@ -193,13 +195,13 @@ def test_envelope_tamper_unknown_key_self_supplied_and_domain_rejected() -> None
     s_overflow = (wire._ED25519_L + 1).to_bytes(32, "little")
     bad_s["sig_hex"] = (r_part + s_overflow).hex()
     with pytest.raises(Refused, match="noncanonical Ed25519 signature S"):
-        wire.verify_current(encode(bad_s, wire=True), pubkeys=pubkeys)
+        wire.verify_current(encode(bad_s), pubkeys=pubkeys)
 
     # Small-order R in signature
     bad_r = dict(env)
     bad_r["sig_hex"] = ("00" * 32) + env["sig_hex"][64:]
     with pytest.raises(Refused, match="small-order Ed25519 signature R"):
-        wire.verify_current(encode(bad_r, wire=True), pubkeys=pubkeys)
+        wire.verify_current(encode(bad_r), pubkeys=pubkeys)
 
 
 @pytest.mark.parametrize(
@@ -382,7 +384,7 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
     env = decode(gv["current_gen1"]["envelope_raw"].encode("utf-8"))
     env["payload_b64"] = base64.b64encode(b"{}").decode("ascii") + "\n"
     with pytest.raises(Refused, match="base64"):
-        wire.verify_envelope(encode(env, wire=True), expected_domain=wire.CURRENT_DOMAIN, pubkeys=pubkeys)
+        wire.verify_envelope(encode(env), expected_domain=wire.CURRENT_DOMAIN, pubkeys=pubkeys)
 
 
 # ---------------------------------------------------------------------------
@@ -460,11 +462,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         return dst
 
     # Positive control: clean DB with all 7 CORE_SIGNED_VIEWS passes; unguarded direct open refuses!
-    with duckdb.connect(
-        str(db_src),
-        read_only=True,
-        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
-    ) as db:
+    with duckdb.connect(str(db_src), read_only=True, config=GUARDED) as db:
         st, sv = wire.verify_signed_database(manifest, db)
         assert st == wire.REQUIRED_SIGNED_TABLES
         assert sv == wire.CORE_SIGNED_VIEWS
@@ -496,60 +494,38 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         ):
             wire.verify_signed_database(manifest, db)
 
-    # Non-main user schema -> REFUSED
-    d = _copy_db("extra_schema")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("CREATE SCHEMA sneaky")
-        with pytest.raises(Refused, match="unexpected schema"):
-            wire.verify_signed_database(manifest, db)
-
-    # Tampered signed row -> REFUSED
-    d = _copy_db("tamper_row")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("UPDATE _internal_claims SET status = 'refused'")
-        with pytest.raises(Refused, match="digest mismatch"):
-            wire.verify_signed_database(manifest, db)
-
-    # Unlisted base table with signed_claim row -> REFUSED
-    d = _copy_db("unlisted_signed")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("CREATE TABLE sneaky_claims (id VARCHAR, evidence_tier VARCHAR)")
-        db.execute("INSERT INTO sneaky_claims VALUES ('x', 'signed_claim')")
-        with pytest.raises(Refused, match="unlisted signed table"):
-            wire.verify_signed_database(manifest, db)
-
-    # 0-row unlisted base table with DEFAULT 'signed_claim' -> REFUSED
-    d = _copy_db("unlisted_signed_default")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("CREATE TABLE sneaky_empty (id VARCHAR, evidence_tier VARCHAR DEFAULT 'signed_claim')")
-        with pytest.raises(Refused, match="unlisted signed table default"):
-            wire.verify_signed_database(manifest, db)
-
-    # Missing evidence_tier column on unsigned table -> REFUSED
-    d = _copy_db("missing_tier")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("CREATE TABLE bare_table (id VARCHAR)")
-        with pytest.raises(Refused, match="missing evidence_tier"):
-            wire.verify_signed_database(manifest, db)
-
-    # Signed table replaced by VIEW -> REFUSED
-    d = _copy_db("table_as_view")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("DROP VIEW clinical_findings; DROP VIEW claims; DROP TABLE _internal_withdrawals")
-        db.execute("CREATE VIEW _internal_withdrawals AS SELECT 'x' AS claim_id, false AS is_withdrawn, '' AS reason, 'signed_claim' AS evidence_tier")
-        with pytest.raises(Refused, match="missing signed table|replaced by view"):
-            wire.verify_signed_database(manifest, db)
-
-    # Modified signed view DDL -> REFUSED
-    d = _copy_db("modified_view")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute(
-            f"CREATE OR REPLACE VIEW clinical_findings AS {GUARD_CTE}"
-            "SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier "
-            "FROM main.claims AS c CROSS JOIN _guard"
-        )
-        with pytest.raises(Refused, match="DDL mismatch"):
-            wire.verify_signed_database(manifest, db)
+    # Each change to the database is refused on its own copy.
+    unlisted_default = "CREATE TABLE sneaky (id VARCHAR, evidence_tier VARCHAR DEFAULT "
+    looser_view = (
+        f"CREATE OR REPLACE VIEW clinical_findings AS {GUARD_CTE}"
+        "SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier "
+        "FROM main.claims AS c CROSS JOIN _guard"
+    )
+    table_as_view = (
+        "DROP VIEW clinical_findings; DROP VIEW claims; DROP TABLE _internal_withdrawals; "
+        "CREATE VIEW _internal_withdrawals AS SELECT 'x' AS claim_id, false AS is_withdrawn, '' AS reason, "
+        "'signed_claim' AS evidence_tier"
+    )
+    for number, (sql, match) in enumerate((
+        ("CREATE SCHEMA sneaky", "unexpected schema"),
+        ("UPDATE _internal_claims SET status = 'refused'", "digest mismatch"),
+        ("CREATE TABLE sneaky (id VARCHAR, evidence_tier VARCHAR); INSERT INTO sneaky VALUES ('x', 'signed_claim')",
+         "unlisted signed table"),
+        (unlisted_default + "'signed_claim')", "unlisted signed table default"),
+        (unlisted_default + "('signed_claim'::VARCHAR))", "unlisted signed table default"),
+        (unlisted_default + "('sign' || 'ed_claim'))", "unsupported non-literal evidence_tier default"),
+        ("CREATE TABLE bare_table (id VARCHAR)", "missing evidence_tier"),
+        (table_as_view, "missing signed table|replaced by view"),
+        (looser_view, "DDL mismatch"),
+    )):
+        with (
+            duckdb.connect(str(_copy_db(f"refused_{number}")), config=GUARDED) as db,
+            duckdb.connect(":memory:", config=GUARDED) as scratch,
+        ):
+            db.execute(sql)
+            for scratch_db in (None, scratch):  # The D12 fallback does not excuse a real change either.
+                with pytest.raises(Refused, match=match):
+                    wire.verify_signed_database(manifest, db, scratch_db=scratch_db)
 
     # Partial manifest missing core signed views -> REFUSED when require_all_core_views=True!
     partial_db = tmp_path / "partial_core.duckdb"
@@ -557,10 +533,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
     partial_manifest = copy.deepcopy(manifest)
     partial_manifest["manifest_signed_tables"] = p_tables
     partial_manifest["manifest_signed_views"] = p_views
-    with duckdb.connect(
-        str(partial_db),
-        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
-    ) as db:
+    with duckdb.connect(str(partial_db), config=GUARDED) as db:
         with pytest.raises(Refused, match="missing required core views"):
             wire.verify_signed_database(partial_manifest, db)
         # With require_all_core_views=False it passes, until an unlisted core view is planted in DB!
@@ -575,26 +548,9 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
     # Positive control: hyphenated catalog name (`g1-abcdef123456.duckdb` quoted by DuckDB 2.0.1!) PASSES
     hyphen_db = tmp_path / "g1-abcdef123456.duckdb"
     hyphen_db.write_bytes(db_src.read_bytes())
-    with duckdb.connect(
-        str(hyphen_db),
-        read_only=True,
-        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
-    ) as db:
+    with duckdb.connect(str(hyphen_db), read_only=True, config=GUARDED) as db:
         st_h, sv_h = wire.verify_signed_database(manifest, db)
         assert st_h == wire.REQUIRED_SIGNED_TABLES and sv_h == wire.CORE_SIGNED_VIEWS
-
-    # 0-row unlisted base table with DEFAULT ('signed_claim'::VARCHAR) or concat expression -> REFUSED
-    d = _copy_db("unlisted_signed_cast_default")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("CREATE TABLE sneaky_cast (id VARCHAR, evidence_tier VARCHAR DEFAULT ('signed_claim'::VARCHAR))")
-        with pytest.raises(Refused, match="unlisted signed table default"):
-            wire.verify_signed_database(manifest, db)
-
-    d = _copy_db("unlisted_signed_concat_default")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute("CREATE TABLE sneaky_concat (id VARCHAR, evidence_tier VARCHAR DEFAULT ('sign' || 'ed_claim'))")
-        with pytest.raises(Refused, match="unsupported non-literal evidence_tier default"):
-            wire.verify_signed_database(manifest, db)
 
     # Mixed-case unlisted core signed view (`Personal_PRS`) -> REFUSED (case-insensitive check)
     partial_mixed = tmp_path / "unlisted_mixed_core_view.duckdb"
@@ -602,7 +558,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
     pm_manifest = copy.deepcopy(manifest)
     pm_manifest["manifest_signed_tables"] = pm_tables
     pm_manifest["manifest_signed_views"] = pm_views
-    with duckdb.connect(str(partial_mixed), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    with duckdb.connect(str(partial_mixed), config=GUARDED) as db:
         db.execute(
             f'CREATE VIEW "Personal_PRS" AS {GUARD_CTE}'
             "SELECT p.pgs_id, p.z_score FROM main._internal_prs AS p CROSS JOIN _guard"
@@ -630,39 +586,25 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
             v["normalized_sql"] = norm
             v["normalized_sql_sha256"] = sha(norm.encode("utf-8"))
     with (
-        duckdb.connect(str(db_src), read_only=True, config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db,
-        duckdb.connect(":memory:", config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as scratch,
+        duckdb.connect(str(db_src), read_only=True, config=GUARDED) as db,
+        duckdb.connect(":memory:", config=GUARDED) as scratch,
     ):
         with pytest.raises(Refused, match="DDL mismatch"):
             wire.verify_signed_database(d12_manifest, db, scratch_db=None)
         st_d12, sv_d12 = wire.verify_signed_database(d12_manifest, db, scratch_db=scratch)
         assert st_d12 == wire.REQUIRED_SIGNED_TABLES and sv_d12 == wire.CORE_SIGNED_VIEWS
 
-    # Semantic tamper on clinical_findings STILL fails even with scratch_db!
-    d_tamper = _copy_db("d12_semantic_tamper")
-    with (
-        duckdb.connect(str(d_tamper), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db,
-        duckdb.connect(":memory:", config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as scratch,
-    ):
-        db.execute(
-            f"CREATE OR REPLACE VIEW clinical_findings AS {GUARD_CTE}"
-            "SELECT c.claim_id, c.status, c.is_withdrawn, c.score, c.evidence_tier "
-            "FROM main.claims AS c CROSS JOIN _guard"
-        )
-        with pytest.raises(Refused, match="DDL mismatch"):
-            wire.verify_signed_database(manifest, db, scratch_db=scratch)
-
     # _assay_roster pin parity & #29B hardening: mandatory when require_all_core_views=True,
     # refuses views, noncanonical casing, missing columns, NULL/non-string rows, and mismatched pins!
     d_roster = _copy_db("assay_roster_parity")
-    with duckdb.connect(str(d_roster), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    with duckdb.connect(str(d_roster), config=GUARDED) as db:
         wire.verify_signed_database(manifest, db)
         db.execute("UPDATE _assay_roster SET calls_sha256 = ?", ["f" * 64])
         with pytest.raises(Refused, match="_assay_roster"):
             wire.verify_signed_database(manifest, db)
 
     d_missing_roster = _copy_db("assay_roster_missing")
-    with duckdb.connect(str(d_missing_roster), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    with duckdb.connect(str(d_missing_roster), config=GUARDED) as db:
         db.execute("DROP TABLE _assay_roster")
         with pytest.raises(Refused, match="missing required _assay_roster"):
             wire.verify_signed_database(manifest, db)
@@ -721,7 +663,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         ),
     ):
         d_bad = _copy_db(f"assay_roster_{label}")
-        with duckdb.connect(str(d_bad), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        with duckdb.connect(str(d_bad), config=GUARDED) as db:
             db.execute("DROP TABLE _assay_roster")
             db.execute(ddl)
             with pytest.raises(Refused, match=match):
@@ -731,7 +673,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
 
     # Rogue LEFT / RIGHT / FULL JOIN with _guard on preserved side -> REFUSED
     d = _copy_db("rogue_left_join_guard")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    with duckdb.connect(str(d), config=GUARDED) as db:
         db.execute(
             f"CREATE VIEW rogue_left_guard AS {GUARD_CTE}"
             "SELECT coalesce(c.claim_id, 'forged') AS claim_id "
@@ -750,7 +692,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
 
     # Rogue view scanning unsigned table / UNION literal / UNION FROM _guard -> REFUSED
     d = _copy_db("rogue_views")
-    with duckdb.connect(str(d), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+    with duckdb.connect(str(d), config=GUARDED) as db:
         db.execute(
             f"CREATE VIEW rogue_unsigned AS {GUARD_CTE}"
             "SELECT n.note_id FROM main.donor_notes AS n CROSS JOIN _guard"
@@ -790,7 +732,6 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
             "layout_sha256": layout,
             "paragraphs": [{"section": "s1", "items": [{"kind": "finding", "gene": "BRCA1"}]}],
         },
-        wire=True,
     )
     wire.verify_report_items(good, expected_assays=["sr_1", "lr_1"], expected_layout_sha256=layout)
 
@@ -803,7 +744,6 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
             "paragraphs": [{"section": "s1", "items": [{"kind": "finding"}]}],
             "report": {"sections": []},
         },
-        wire=True,
     )
     with pytest.raises(Refused, match="expected fields"):
         wire.verify_report_items(with_report, expected_assays=["sr_1"], expected_layout_sha256=layout)
@@ -817,7 +757,6 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
                 "layout_sha256": layout,
                 "paragraphs": bad_paragraphs,
             },
-            wire=True,
         )
         with pytest.raises(Refused, match="paragraphs"):
             wire.verify_report_items(raw_bad, expected_assays=["sr_1"], expected_layout_sha256=layout)
@@ -829,7 +768,6 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
             "layout_sha256": layout,
             "paragraphs": [{"section": "s1", "items": [{"nested": {"kind": "legacy"}}]}],
         },
-        wire=True,
     )
     with pytest.raises(Refused, match="legacy"):
         wire.verify_report_items(legacy, expected_assays=["sr_1"], expected_layout_sha256=layout)
@@ -883,35 +821,15 @@ def test_d4_generation_scoped_notices_and_validate_current() -> None:
     assert wire.has_blocking_withdrawn_notice(validated, 1)
 
 
-def test_changes_v1_interval_matching() -> None:
-    raw = build_changes_doc(
-        donor_id="tester",
-        prev_gen=1,
-        prev_plan_sha="1" * 64,
-        prev_db_sha="a" * 64,
-        curr_gen=2,
-        curr_plan_sha="2" * 64,
-        curr_db_sha="b" * 64,
-    )
-    doc = decode_changes(raw)
-    assert matches_interval(
-        doc,
-        previous_generation=1,
-        previous_plan_sha256="1" * 64,
-        previous_db_sha256="a" * 64,
-        current_generation=2,
-        current_plan_sha256="2" * 64,
-        current_db_sha256="b" * 64,
-    )
-    assert not matches_interval(
-        doc,
-        previous_generation=1,
-        previous_plan_sha256="1" * 64,
-        previous_db_sha256="c" * 64,
-        current_generation=2,
-        current_plan_sha256="2" * 64,
-        current_db_sha256="b" * 64,
-    )
+def test_changes_v1_roundtrip() -> None:
+    previous, current = (1, "1" * 64, "a" * 64), (2, "2" * 64, "b" * 64)
+    raw = build_changes_doc("tester", previous, current)
+    document = decode_changes(raw)
+    assert (snapshot(document, "previous"), snapshot(document, "current")) == (previous, current)
+    with pytest.raises(Refused, match="noncanonical"):
+        decode_changes(raw + b"\n")
+    with pytest.raises(Refused, match="generation rollback"):
+        decode_changes(build_changes_doc("tester", current, previous))
 
 
 def test_storage_and_wire_modules_have_zero_heavy_imports() -> None:
@@ -947,13 +865,13 @@ def test_b1_no_weak_builtin_keys_and_trivial_pubkey_rejected(tmp_path: Path, mon
     cfg_dir = tmp_path / "cfg" / "genome-sync"
     cfg_dir.mkdir(parents=True)
     key_file = cfg_dir / store.OPERATOR_KEYS_FILE
-    key_file.write_bytes(encode(TEST_PUBKEYS, wire=True))
+    key_file.write_bytes(encode(TEST_PUBKEYS))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     assert store.resolve_pubkeys() == TEST_PUBKEYS
-    key_file.write_bytes(encode({"weak": "00" * 32}, wire=True))
+    key_file.write_bytes(encode({"weak": "00" * 32}))
     with pytest.raises(Refused):
         store.resolve_pubkeys()
-    key_file.write_bytes(encode(TEST_PUBKEYS, wire=True))
+    key_file.write_bytes(encode(TEST_PUBKEYS))
 
     # R2 BLOCK 2: release wheel PINNED_OPERATOR_KEYS overrides stale enrolled operator-keys.json!
     newer_pins = {"op-ed25519-2027-new": TEST_PUBKEYS[TEST_ACTIVE_KEY_ID]}
@@ -1007,10 +925,7 @@ def test_b7_explain_plan_helper_cte_union_all_and_positional_single_joins(tmp_pa
     """B7: helper CTE + UNION ALL dual _guard accepted; ungrounded POSITIONAL/SINGLE joins rejected."""
     db_src = tmp_path / "b7.duckdb"
     build_valid_duckdb(db_src)
-    with duckdb.connect(
-        str(db_src),
-        config={"disabled_optimizers": "statistics_propagation,common_subplan"},
-    ) as db:
+    with duckdb.connect(str(db_src), config=GUARDED) as db:
         cat = db.execute("SELECT current_database()").fetchone()[0]
         # Helper materialized CTE grounded on signed table + CROSS JOIN _guard -> ACCEPTED
         db.execute(
@@ -1050,7 +965,7 @@ def test_b7_explain_plan_helper_cte_union_all_and_positional_single_joins(tmp_pa
 def test_b8_b10_canonical_json_view_sql_and_aware_datetime_utc_parity() -> None:
     """B8 & B10: normalize_view_sql trims before semicolon; -0.0 -> 0.0; aware datetimes normalize to UTC."""
     assert wire.normalize_view_sql("SELECT 1 ;  ") == "SELECT 1"
-    assert encode({"z": -0.0, "nested": [-0.0, {"k": -0.0}]}, wire=True) == b'{"nested":[0.0,{"k":0.0}],"z":0.0}'
+    assert encode({"z": -0.0, "nested": [-0.0, {"k": -0.0}]}) == b'{"nested":[0.0,{"k":0.0}],"z":0.0}'
 
     dt_utc = datetime(2026, 12, 29, 20, 30, 0, tzinfo=UTC)
     dt_pst = dt_utc.astimezone(timezone(timedelta(hours=-8)))

@@ -1,12 +1,10 @@
-"""Clean-slate local state, external anti-rollback floor, generation activation, and START_HERE.md."""
+"""Local state, external anti-rollback floor, activation, original reads and START_HERE.md."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
-import secrets
-import shutil
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -14,13 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from . import config, wire
-from .changes import CHANGES_FILE, decode_changes, matches_interval
+from .changes import CHANGES_FILE, decode_changes, snapshot
 from .storage import (
     CONTROL_LOCK,
     CURRENT_FILE,
     DB,
     EVIDENCE_GUIDE,
-    GC_LOCK,
     GENERATIONS_DIR,
     GUIDE,
     REPORT,
@@ -32,13 +29,11 @@ from .storage import (
     Refused,
     SnapshotStaleWithdrawn,
     advice,
-    canonical,
     check,
     decode,
     encode,
     exists,
     hexdigest,
-    instant,
     integer,
     load,
     lock,
@@ -61,12 +56,8 @@ START_HERE_MAX_BYTES = 2048
 VALID_STATUSES = frozenset({"ACTIVE", "WAITING", "WITHDRAWN"})
 _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
 DOWNLOAD_PREFIX = "download-"
-# Folders in `generations/` that only a running sync may own, by their complete generated names:
-# `.staging-<prefix>` (sync.py), `.install-<prefix>-<pid>` and `.damaged-<prefix>-<pid>` (below).
-_PARTIAL_RE = re.compile(
-    rf"\.staging-{_GEN_PREFIX_RE.pattern}|\.(?:install|damaged)-{_GEN_PREFIX_RE.pattern}-[1-9][0-9]*"
-)
-_LAB_COMMIT = "lab_commit_id"
+# Results that a sync has staged, by their complete generated name. Only a running sync may own them.
+_STAGING_RE = re.compile(rf"\.staging-{_GEN_PREFIX_RE.pattern}")
 
 # Client-only trust root configuration (kept out of pure shared `wire.py`).
 # `scripts/build_package.py --pubkeys` puts the pins beside this module; source checkouts have none (fail closed).
@@ -95,7 +86,7 @@ def _pubkeys(parsed: dict[str, str]) -> dict[str, str]:
 
 
 def save_enrolled_pubkeys(pubkeys: dict[str, str]) -> None:
-    put((config.folder() / OPERATOR_KEYS_FILE).resolve(), encode(_pubkeys(pubkeys), wire=True))
+    put((config.folder() / OPERATOR_KEYS_FILE).resolve(), encode(_pubkeys(pubkeys)))
 
 
 def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
@@ -157,8 +148,7 @@ def floor_path(donor_id: str) -> Path:
     base = os.environ.get("XDG_STATE_HOME")
     state_root = Path(base) if base else (Path.home() / ".local" / "state")
     require(state_root.is_absolute(), "XDG_STATE_HOME must be an absolute path")
-    digest_name = hashlib.sha256(donor_id.encode("utf-8")).hexdigest() + ".json"
-    return state_root / "genome-sync" / "floors" / digest_name
+    return state_root / "genome-sync" / "floors" / f"{sha(donor_id.encode())}.json"
 
 
 def load_floor(donor_id: str) -> dict[str, Any] | None:
@@ -193,70 +183,45 @@ def save_floor(
 ) -> dict[str, Any]:
     """Monotonically advance and fsync the external anti-rollback floor under a per-donor lock."""
     with lock(floor_path(donor_id).with_suffix(".lock")):
-        prior = load_floor(donor_id)
-        if prior is not None:
+        prior = load_floor(donor_id) or {}
+        if prior:
             wire.check_current_transition(current, raw_current, floor=prior)
         if manifest is not None:
-            wire.check_manifest_withdrawal_floor(manifest, prior)
-        seen: dict[str, str] = {}
-        if prior is not None:
-            for k, v in prior.get("seen_generations", {}).items():
-                seen[str(int(k))] = hexdigest(v)
-        withdrawn_map: dict[int, str] = {}
-        if prior is not None:
-            for entry in prior.get("withdrawn_generations", []):
-                withdrawn_map[integer(entry["generation"], 0)] = hexdigest(entry["manifest_sha256"])
-        for entry in current["withdrawn_generations"]:
-            g = entry["generation"]
-            h = entry["manifest_sha256"]
-            withdrawn_map[g] = h
-            seen[str(g)] = h
+            wire.check_manifest_withdrawal_floor(manifest, prior or None)
+        withdrawn = {
+            entry["generation"]: entry["manifest_sha256"]
+            for entry in (*prior.get("withdrawn_generations", ()), *current["withdrawn_generations"])
+        }
+        seen = {**prior.get("seen_generations", {}), **{str(generation): digest for generation, digest in withdrawn.items()}}
         if current["active_generation"] is not None:
             seen[str(current["active_generation"])] = current["active_manifest_sha256"]
-
-        highest_epoch = prior.get("highest_withdrawal_epoch") if prior is not None else None
-        highest_ledger = prior.get("highest_withdrawal_ledger_sha256") if prior is not None else None
-        if manifest is not None:
-            m_epoch = manifest["withdrawal_epoch"]
-            m_ledger = manifest["applied_ledger_sha256"]
-            if highest_epoch is None or m_epoch > highest_epoch:
-                highest_epoch = m_epoch
-                highest_ledger = m_ledger
+        epoch, ledger = prior.get("highest_withdrawal_epoch"), prior.get("highest_withdrawal_ledger_sha256")
+        if manifest is not None and (epoch is None or manifest["withdrawal_epoch"] > epoch):
+            epoch, ledger = manifest["withdrawal_epoch"], manifest["applied_ledger_sha256"]
 
         doc: dict[str, Any] = {
             "schema_version": FLOOR_SCHEMA,
             "donor_id": donor_id,
             "highest_control_seq": current["control_seq"],
             "last_current_sha256": sha(raw_current),
-            "minimum_generation": max(
-                current["minimum_generation"],
-                prior["minimum_generation"] if prior is not None else 0,
-            ),
+            "minimum_generation": max(current["minimum_generation"], prior.get("minimum_generation", 0)),
             "withdrawn_generations": [
-                {"generation": g, "manifest_sha256": h}
-                for g, h in sorted(withdrawn_map.items())
+                {"generation": generation, "manifest_sha256": digest} for generation, digest in sorted(withdrawn.items())
             ],
-            "seen_generations": dict(sorted(seen.items(), key=lambda kv: int(kv[0]))),
+            "seen_generations": seen,
         }
-        if highest_epoch is not None:
-            doc["highest_withdrawal_epoch"] = highest_epoch
-            doc["highest_withdrawal_ledger_sha256"] = highest_ledger
-        put(floor_path(donor_id), encode(doc, wire=True), mode=0o600)
+        if epoch is not None:
+            doc |= {"highest_withdrawal_epoch": epoch, "highest_withdrawal_ledger_sha256": ledger}
+        put(floor_path(donor_id), encode(doc))
         return doc
 
 
 def control_lock(root: Path):
-    """Separate control-acceptance lock (never held across SQL reads or long downloads)."""
-    return lock(state_dir(root) / CONTROL_LOCK)
+    """Guards CURRENT.json, state.json and the files that follow them. Never held during SQL or a download.
 
-
-def gc_lock(root: Path):
-    """File-reclamation lock, taken before the control lock.
-
-    Waits for another reclamation. Skipping instead could leave a withdrawal that was accepted
-    after the other process read the state, and still report success.
+    A reader takes it too, to finish an interrupted activation while a sync may hold `sync.lock` for hours.
     """
-    return lock(state_dir(root) / GC_LOCK)
+    return lock(state_dir(root) / CONTROL_LOCK)
 
 
 def sync_lock(root: Path):
@@ -266,34 +231,6 @@ def sync_lock(root: Path):
         blocking=False,
         busy="another genome-sync is already running on this folder",
     )
-
-
-def _validate_state_paths(doc: dict[str, Any]) -> None:
-    active_prefix = doc.get("active_prefix")
-    if active_prefix is not None:
-        _validate_gen_prefix(active_prefix)
-    owned = doc.get("owned_generations", [])
-    require(isinstance(owned, list), "corrupt state owned_generations")
-    for prefix in owned:
-        _validate_gen_prefix(prefix)
-    owned_labs = doc.get("owned_labs", {})
-    require(isinstance(owned_labs, dict), "corrupt state owned_labs")
-    for rel in owned_labs:
-        require(canonical(rel, bound=False).startswith("labs/"), f"unsafe state owned_labs path {rel!r}")
-    retained_labs = doc.get("retained_labs", {})
-    require(isinstance(retained_labs, dict), "corrupt state retained_labs")
-    for rel in retained_labs:
-        require(
-            canonical(rel, bound=False).startswith(f"{RETAINED_DIR}/"),
-            f"unsafe state retained_labs path {rel!r}",
-        )
-    pending = doc.get("pending_lab_cleanup")
-    if pending is not None:
-        require(isinstance(pending, dict), "corrupt state pending_lab_cleanup")
-        retire = pending.get("retire", {})
-        require(isinstance(retire, dict) and isinstance(pending.get("prune"), bool), "corrupt pending_lab_cleanup")
-        for rel in retire:
-            require(canonical(rel, bound=False).startswith("labs/"), f"unsafe pending lab cleanup path {rel!r}")
 
 
 def load_local_state(root: Path) -> dict[str, Any] | None:
@@ -307,31 +244,26 @@ def load_local_state(root: Path) -> dict[str, Any] | None:
         and doc.get("status") in VALID_STATUSES,
         "corrupt local state.json",
     )
-    _validate_state_paths(doc)
     return doc
 
 
-def lab_commit(root: Path) -> str | None:
-    """The random ID of the last sync that committed lab files. Every other change of `state.json` keeps it.
-
-    A digest of the state cannot replace it: a repair can commit the same state twice in one second.
-    """
-    path = state_path(root)
-    if not exists(path):
-        return None
-    state = load(path)
-    require(isinstance(state, dict), "corrupt local state.json")
-    return state.get(_LAB_COMMIT)
+def _save_state(root: Path, state: dict[str, Any]) -> None:
+    put(state_path(root), encode(state))
 
 
-def _new_lab_commit() -> str:
-    return secrets.token_hex(16)
+def _last_installed(state: dict[str, Any] | None) -> tuple[int | None, str | None, str | None]:
+    """Generation, plan digest and database digest of the last results that were active in this folder."""
+    state = state or {}
+    kind = "active" if state.get("active_generation") is not None else "last_active"
+    return state.get(f"{kind}_generation"), state.get(f"{kind}_plan_sha256"), state.get(f"{kind}_db_sha256")
 
 
-def _rewrite_state(root: Path, state: dict[str, Any]) -> None:
-    """Replace `state.json` without committing lab files, so that `transaction.recover` still decides the same."""
-    state[_LAB_COMMIT] = lab_commit(root)
-    put(state_path(root), encode(state, wire=True), mode=0o600)
+def is_withdrawn(current: dict[str, Any], generation: int) -> bool:
+    return (
+        generation < current["minimum_generation"]
+        or any(entry["generation"] == generation for entry in current["withdrawn_generations"])
+        or wire.has_blocking_withdrawn_notice(current, generation)
+    )
 
 
 def load_local_current(
@@ -398,163 +330,110 @@ def _chmod_readonly_tree(folder: Path) -> None:
         os.chmod(dirpath, 0o555)
 
 
-def _trim_bullet(text: str, limit: int = 160) -> str:
+def _bullet(label: str, text: str, limit: int = 160) -> str:
     cleaned = " ".join(text.split())
-    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+    return f"- {label}{cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + '...'}"
 
 
-def render_start_here(
-    status: str,
-    *,
-    donor_id: str,
-    generation: int | None = None,
-    manifest_prefix: str | None = None,
-    assays: list[str] | tuple[str, ...] = (),
-    notices: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
-    withdrawn_generations: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
-    lab_paths: list[str] | tuple[str, ...] = (),
-) -> str:
-    """Mechanically render `<2 KB` Prescriptive `START_HERE.md` (WITHDRAWN > WAITING > ACTIVE).
+_SCHEMA_LINK = f"[{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})"
 
-    Never fails on realistic donor metadata: trims/omits optional hints to stay <= 2,048 bytes.
-    """
-    require(status in VALID_STATUSES, f"invalid guide status {status!r}")
 
-    if status == "WITHDRAWN":
+def _active_guide(prefix: str, assays: str, labs: str, notices: str) -> str:
+    folder = f"{GENERATIONS_DIR}/{prefix}"
+    return (
+        "# Genome Folder Guide (GRCh38)\n\n"
+        f"Report: `{REPORT}` · Schema: {_SCHEMA_LINK} · Items: `{folder}/report_items.json`.\n"
+        "Precedence: If prose disagrees with a live row's `status`, `is_withdrawn`, `caveat`, or "
+        "`trap_warning` in `genome.duckdb`, follow the database row and flag the conflict.\n"
+        f"{notices}\n"
+        f"## 1. Query `{folder}/{DB}` first (flat `main`{assays})\n\n"
+        "- **Client (offline — checks local withdrawals + guards; sync first for remote updates):** `genome-sync query .`\n"
+        "- **Direct DuckDB/Python (RO; set first or views refuse):** "
+        "`SET disabled_optimizers='statistics_propagation,common_subplan';`\n\n"
+        "Front-door views (1-based GRCh38 unless `*0`):\n"
+        "```sql\n"
+        "SELECT * FROM gene_dossier('HFE');\n"
+        "SELECT * FROM medication_dossier('clopidogrel');       -- generic\n"
+        "SELECT * FROM coverage_at('chr6', 26092913, 26092913); -- gaps too\n"
+        "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
+        "SELECT * FROM key_positions WHERE gene = 'CYP2C19';\n"
+        "SELECT * FROM unavailable_sources;\n"
+        "```\n\n"
+        "## 2. Mandatory rules\n\n"
+        "1. **Read every row field:** `evidence_tier`, `status`, `reason`, `callable_status`, "
+        "`caveat`, `trap_warning`, `assay_agreement`.\n"
+        "2. **Tiers:** Only `evidence_tier='signed_claim'`, `status='value'`, `is_withdrawn=false` "
+        "is signed. Unsigned rows never override refused or withdrawn claims.\n"
+        "3. **Absence != negative:** `refused`, `uncovered`, `withdrawn`, `missing`, `NULL`, or 0 rows "
+        "is never an all-clear.\n"
+        "4. **Conflicts:** Never pick a winner on `assays_differ`. Assay agreement is not clinical "
+        "confirmation; actionable positives need clinical lab confirmation.\n"
+        "5. **Scope:** Screens check listed coding/splice targets only (miss >=50 bp SVs, deep introns, "
+        "paralogs, unscreened genes). Family history keeps its weight.\n"
+        f"6. **Freshness & raw:** Quote freshness warnings. `labs/<assay>/`{labs} "
+        "(`samtools`/`bcftools`) is unsigned; `survey.md` is self-reported context.\n"
+    )
+
+
+def _active_notices(notices: list[dict[str, Any]], count: int, limit: int) -> str:
+    """The first `count` notices, warnings first, so that they survive the trimming."""
+    if not notices:
+        return ""
+    ordered = sorted(notices, key=lambda notice: notice["severity"] != "warning")
+    lines = [_bullet(f"[{notice['severity']}] ", notice["text"], limit) for notice in ordered[:count]]
+    omitted = len(ordered) - len(lines)
+    if not lines:
+        lines = [f"- {omitted} active notice(s) in `.genome-sync/CURRENT.json`"]
+    elif omitted:
+        lines.append(f"- (+{omitted} more in `.genome-sync/CURRENT.json`)")
+    return "\n## Notices\n" + "\n".join(lines) + "\n"
+
+
+def render_start_here(current: dict[str, Any], state: dict[str, Any]) -> str:
+    """Render START_HERE.md for the state. Optional hints are trimmed until it fits START_HERE_MAX_BYTES."""
+    notices = current["notices"]
+    if state["status"] == "WITHDRAWN":
         reasons = [
-            f"- Gen {w['generation']}: {_trim_bullet(str(w['reason']))}"
-            for w in withdrawn_generations[-3:]
-            if isinstance(w, dict) and w.get("reason")
-        ]
-        if not reasons:
-            reasons = [
-                f"- {_trim_bullet(str(n['text']))}"
-                for n in notices[-3:]
-                if isinstance(n, dict) and n.get("severity") == "withdrawn"
-            ]
-        reason_block = "\n".join(reasons) if reasons else "- A prior release was withdrawn by the operator."
-        text = (
+            _bullet(f"Gen {entry['generation']}: ", entry["reason"]) for entry in current["withdrawn_generations"][-3:]
+        ] or [_bullet("", notice["text"]) for notice in notices[-3:] if notice["severity"] == "withdrawn"]
+        candidates = [
             "# Genome Results WITHDRAWN\n\n"
             "**DO NOT CITE prior printouts, reports, or databases from this folder.**\n"
             "`donor_report.txt` has been removed until a verified replacement is installed.\n\n"
             "## Action required\n"
             "Run `genome-sync sync --only results` to fetch the replacement release.\n\n"
-            f"## Withdrawal notice\n{reason_block}\n\n"
-            f"Schema guide: [{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})\n"
-        )
-    elif status == "WAITING":
-        notice_lines = [
-            f"- [{n['severity']}] {_trim_bullet(str(n['text']))}"
-            for n in notices[-3:]
-            if isinstance(n, dict) and n.get("text")
+            "## Withdrawal notice\n"
+            + ("\n".join(reasons) or "- A prior release was withdrawn by the operator.")
+            + f"\n\nSchema guide: {_SCHEMA_LINK}\n"
         ]
-        notice_block = ("\n## Notices\n" + "\n".join(notice_lines) + "\n") if notice_lines else ""
-        text = (
+    elif state["status"] == "WAITING":
+        lines = [_bullet(f"[{notice['severity']}] ", notice["text"]) for notice in notices[-3:]]
+        candidates = [
             "# Genome Results Pending (WAITING)\n\n"
             "No active verified generation is currently installed in this folder.\n"
             "Do not treat the absence of files as negative genetic findings.\n\n"
             "## Action required\n"
             "Run `genome-sync sync --only results` to download and verify the latest release.\n"
-            f"{notice_block}\n"
-            f"Schema guide: [{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})\n"
-        )
+            + ("\n## Notices\n" + "\n".join(lines) + "\n" if lines else "")
+            + f"\nSchema guide: {_SCHEMA_LINK}\n"
+        ]
     else:
-        db_rel = f"{GENERATIONS_DIR}/{manifest_prefix}/{DB}" if manifest_prefix else DB
-        items_rel = f"{GENERATIONS_DIR}/{manifest_prefix}/report_items.json" if manifest_prefix else "report_items.json"
-
-        def _active_body(assay_hint: str, lab_hint: str, notice_block: str) -> str:
-            return (
-                "# Genome Folder Guide (GRCh38)\n\n"
-                f"Report: `{REPORT}` · Schema: [{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE}) · Items: `{items_rel}`.\n"
-                "Precedence: If prose disagrees with a live row's `status`, `is_withdrawn`, `caveat`, or "
-                "`trap_warning` in `genome.duckdb`, follow the database row and flag the conflict.\n"
-                f"{notice_block}\n"
-                f"## 1. Query `{db_rel}` first (flat `main`{assay_hint})\n\n"
-                "- **Client (offline — checks local withdrawals + guards; sync first for remote updates):** `genome-sync query .`\n"
-                "- **Direct DuckDB/Python (RO; set first or views refuse):** "
-                "`SET disabled_optimizers='statistics_propagation,common_subplan';`\n\n"
-                "Front-door views (1-based GRCh38 unless `*0`):\n"
-                "```sql\n"
-                "SELECT * FROM gene_dossier('HFE');\n"
-                "SELECT * FROM medication_dossier('clopidogrel');       -- generic\n"
-                "SELECT * FROM coverage_at('chr6', 26092913, 26092913); -- gaps too\n"
-                "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
-                "SELECT * FROM key_positions WHERE gene = 'CYP2C19';\n"
-                "SELECT * FROM unavailable_sources;\n"
-                "```\n\n"
-                "## 2. Mandatory rules\n\n"
-                "1. **Read every row field:** `evidence_tier`, `status`, `reason`, `callable_status`, "
-                "`caveat`, `trap_warning`, `assay_agreement`.\n"
-                "2. **Tiers:** Only `evidence_tier='signed_claim'`, `status='value'`, `is_withdrawn=false` "
-                "is signed. Unsigned rows never override refused or withdrawn claims.\n"
-                "3. **Absence != negative:** `refused`, `uncovered`, `withdrawn`, `missing`, `NULL`, or 0 rows "
-                "is never an all-clear.\n"
-                "4. **Conflicts:** Never pick a winner on `assays_differ`. Assay agreement is not clinical "
-                "confirmation; actionable positives need clinical lab confirmation.\n"
-                "5. **Scope:** Screens check listed coding/splice targets only (miss >=50 bp SVs, deep introns, "
-                "paralogs, unscreened genes). Family history keeps its weight.\n"
-                f"6. **Freshness & raw:** Quote freshness warnings. `labs/<assay>/`{lab_hint} "
-                "(`samtools`/`bcftools`) is unsigned; `survey.md` is self-reported context.\n"
-            )
-
-        def _fmt_notices(limit_count: int, trim_len: int) -> str:
-            valid = [n for n in notices if isinstance(n, dict) and n.get("text")]
-            if not valid:
-                return ""
-            # Prioritize warning notices over informational notices so important notices survive trimming.
-            ordered = [n for n in valid if n.get("severity") == "warning"] + [
-                n for n in valid if n.get("severity") != "warning"
-            ]
-            if limit_count == 0:
-                return f"\n## Notices\n- {len(ordered)} active notice(s) in `.genome-sync/CURRENT.json`\n"
-            shown = ordered[:limit_count]
-            lines = [f"- [{n['severity']}] {_trim_bullet(str(n['text']), trim_len)}" for n in shown]
-            omitted = len(ordered) - len(shown)
-            if omitted > 0:
-                lines.append(f"- (+{omitted} more in `.genome-sync/CURRENT.json`)")
-            return "\n## Notices\n" + "\n".join(lines) + "\n"
-
-        assay_hint = f"; {', '.join(assays[:4])}" if assays else ""
-        lab_hint = f" ({', '.join(lab_paths[:2])})" if lab_paths else ""
-        candidates = (
-            (assay_hint, lab_hint, _fmt_notices(3, 120)),
-            (assay_hint, "", _fmt_notices(3, 120)),
-            ("", "", _fmt_notices(2, 90)),
-            ("", "", _fmt_notices(1, 60)),
-            ("", "", _fmt_notices(0, 0)),
-            ("", "", ""),
-        )
-        text = _active_body(*candidates[-1])
-        for a_h, l_h, n_b in candidates:
-            trial = _active_body(a_h, l_h, n_b)
-            if len(trial.encode("utf-8")) <= START_HERE_MAX_BYTES:
-                text = trial
-                break
-
-    encoded = text.encode("utf-8")
-    require(
-        len(encoded) <= START_HERE_MAX_BYTES,
-        f"START_HERE.md exceeded {START_HERE_MAX_BYTES}-byte budget ({len(encoded)} bytes)",
-    )
+        assays = f"; {', '.join(state['assays'][:4])}" if state["assays"] else ""
+        labs = f" ({', '.join(sorted(state['owned_labs'])[:2])})" if state["owned_labs"] else ""
+        candidates = [
+            _active_guide(state["active_prefix"], assay_hint, lab_hint, _active_notices(notices, count, limit))
+            for assay_hint, lab_hint, count, limit in (
+                (assays, labs, 3, 120), (assays, "", 3, 120), ("", "", 2, 90), ("", "", 1, 60), ("", "", 0, 0))
+        ]
+    text = next((text for text in candidates if len(text.encode()) <= START_HERE_MAX_BYTES), None)
+    require(text is not None, f"START_HERE.md exceeded its {START_HERE_MAX_BYTES}-byte budget")
+    assert text is not None
     return text
 
 
 def _ensure_evidence_md(root: Path) -> None:
     if not exists(root / EVIDENCE_GUIDE):
         put(root / EVIDENCE_GUIDE, DEFAULT_EVIDENCE_MD.encode("utf-8"), mode=0o644)
-
-
-def _guide(current: dict[str, Any], state: dict[str, Any]) -> str:
-    return render_start_here(
-        state["status"],
-        donor_id=state["donor_id"],
-        generation=state["active_generation"],
-        manifest_prefix=state["active_prefix"],
-        assays=state["assays"],
-        notices=current["notices"],
-        withdrawn_generations=current["withdrawn_generations"],
-        lab_paths=sorted(state["owned_labs"]),
-    )
 
 
 def _publish_root(root: Path, manifest: dict[str, Any], gen_dir: Path, guide: str) -> None:
@@ -583,30 +462,19 @@ def _effective_status(
     Routine upgrades (minimum_generation unchanged, local gen not withdrawn or blocked by a
     notice targeting it) keep the installed generation ACTIVE until the new generation activates.
     """
-    active_gen = current["active_generation"]
-    active_sha = current["active_manifest_sha256"]
-    min_gen = current["minimum_generation"]
-    withdrawn_gens = {entry["generation"] for entry in current["withdrawn_generations"]}
-
-    local_gen = prior_state.get("active_generation") if prior_state else None
-    local_sha = prior_state.get("active_manifest_sha256") if prior_state else None
-    last_gen = prior_state.get("last_active_generation") if prior_state else None
-    prior_was_withdrawn = bool(prior_state and prior_state.get("status") == "WITHDRAWN")
-
-    checked_gen = local_gen if local_gen is not None else last_gen
-    local_blocked_notice = wire.has_blocking_withdrawn_notice(current, checked_gen)
-    local_invalidated = (
-        checked_gen is not None
-        and (checked_gen in withdrawn_gens or checked_gen < min_gen or local_blocked_notice)
-    )
+    state = prior_state or {}
+    active_gen, active_sha = current["active_generation"], current["active_manifest_sha256"]
+    local_gen = state.get("active_generation")
+    checked_gen = local_gen if local_gen is not None else state.get("last_active_generation")
+    invalidated = state.get("status") == "WITHDRAWN" or (checked_gen is not None and is_withdrawn(current, checked_gen))
 
     if active_gen is None:
-        if local_invalidated or withdrawn_gens or wire.has_blocking_withdrawn_notice(current, None) or prior_was_withdrawn:
+        if invalidated or current["withdrawn_generations"] or wire.has_blocking_withdrawn_notice(current, None):
             return "WITHDRAWN", None
         return "WAITING", None
 
-    active_blocked_notice = wire.has_blocking_withdrawn_notice(current, active_gen)
-    if local_gen == active_gen and local_sha == active_sha and not local_invalidated and not active_blocked_notice:
+    invalidated = invalidated or wire.has_blocking_withdrawn_notice(current, active_gen)
+    if (local_gen, state.get("active_manifest_sha256")) == (active_gen, active_sha) and not invalidated:
         return "ACTIVE", None
 
     pending = {
@@ -615,7 +483,7 @@ def _effective_status(
         "target_manifest_prefix": current["manifest_prefix"],
         "control_seq": current["control_seq"],
     }
-    if local_invalidated or active_blocked_notice or prior_was_withdrawn:
+    if invalidated:
         return "WITHDRAWN", pending
     if local_gen is None:
         return "WAITING", pending
@@ -629,9 +497,8 @@ def accept_control(
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
-    checked_at: str | None = None,
 ) -> dict[str, Any]:
-    """Verify & atomically accept signed `CURRENT.json` under `control.lock` (decoupled from GC).
+    """Verify and accept a signed `CURRENT.json`.
 
     Unlinks `donor_report.txt` and our `survey.md` BEFORE committing `WAITING` or `WITHDRAWN`.
     """
@@ -642,8 +509,7 @@ def accept_control(
         raw_current, pubkeys=resolved, expected_donor_id=expected_donor_id
     )
     donor_id = current["donor_id"]
-    now = checked_at or _now_utc()
-    instant(now)
+    now = _now_utc()
 
     with control_lock(root):
         check_transition(root, raw_current, current, pubkeys=resolved)
@@ -654,58 +520,33 @@ def accept_control(
         status, unresolved = _effective_status(current, prior_state)
 
         # 1. Pre-render START_HERE.md BEFORE mutating local state so budget errors can never half-commit.
-        last_gen = (
-            prior_state["active_generation"]
-            if (prior_state and prior_state.get("active_generation") is not None)
-            else (prior_state.get("last_active_generation") if prior_state else None)
-        )
-        last_plan = (
-            prior_state["active_plan_sha256"]
-            if (prior_state and prior_state.get("active_generation") is not None)
-            else (prior_state.get("last_active_plan_sha256") if prior_state else None)
-        )
-        last_db = (
-            prior_state["active_db_sha256"]
-            if (prior_state and prior_state.get("active_generation") is not None)
-            else (prior_state.get("last_active_db_sha256") if prior_state else None)
-        )
+        prior = prior_state or {}
+        kept = prior if status == "ACTIVE" else {}
+        last_gen, last_plan, last_db = _last_installed(prior_state)
         new_state: dict[str, Any] = {
             "schema_version": STATE_SCHEMA,
             "donor_id": donor_id,
             "status": status,
             "control_seq": current["control_seq"],
             "current_sha256": sha(raw_current),
-            "active_generation": (
-                prior_state["active_generation"] if (status == "ACTIVE" and prior_state) else None
-            ),
-            "active_manifest_sha256": (
-                prior_state["active_manifest_sha256"] if (status == "ACTIVE" and prior_state) else None
-            ),
-            "active_prefix": (
-                prior_state["active_prefix"] if (status == "ACTIVE" and prior_state) else None
-            ),
-            "active_plan_sha256": (
-                prior_state["active_plan_sha256"] if (status == "ACTIVE" and prior_state) else None
-            ),
-            "active_db_sha256": (
-                prior_state["active_db_sha256"] if (status == "ACTIVE" and prior_state) else None
-            ),
+            **{
+                name: kept.get(name)
+                for name in ("active_generation", "active_manifest_sha256", "active_prefix", "active_plan_sha256", "active_db_sha256")
+            },
             "last_active_generation": last_gen,
             "last_active_plan_sha256": last_plan,
             "last_active_db_sha256": last_db,
-            "assays": prior_state["assays"] if (status == "ACTIVE" and prior_state) else [],
-            "owned_generations": list(prior_state.get("owned_generations", [])) if prior_state else [],
-            "owned_labs": dict(prior_state.get("owned_labs", {})) if prior_state else {},
-            "retained_labs": dict(prior_state.get("retained_labs", {})) if prior_state else {},
-            "owns_survey": bool(prior_state and prior_state.get("owns_survey")),
+            "assays": kept.get("assays", []),
+            "owned_generations": prior.get("owned_generations", []),
+            "owned_labs": prior.get("owned_labs", {}),
+            "retained_labs": prior.get("retained_labs", {}),
+            "owns_survey": bool(prior.get("owns_survey")),
             "unresolved_control": unresolved,
             "checked_at": now,
         }
-        if prior_state and prior_state.get("pending_lab_cleanup") is not None:
-            new_state["pending_lab_cleanup"] = prior_state["pending_lab_cleanup"]
         if status != "ACTIVE" and prior_state and prior_state.get("pending_survey_sha256"):
             new_state["pending_survey_sha256"] = list(prior_state["pending_survey_sha256"])
-        guide_text = _guide(current, new_state)
+        guide_text = render_start_here(current, new_state)
 
         # 2. Advance external anti-rollback floor FIRST so a crash can never lose floor progress.
         save_floor(donor_id, current, raw_current)
@@ -718,7 +559,7 @@ def accept_control(
 
         # 4. Persist verbatim CURRENT.json, local state.json, EVIDENCE.md, and START_HERE.md.
         put(current_path(root), raw_current, mode=0o600)
-        _rewrite_state(root, new_state)
+        _save_state(root, new_state)
         guide_error: OSError | None = None
         try:
             _ensure_evidence_md(root)
@@ -727,7 +568,7 @@ def accept_control(
             guide_error = exc
 
     # At-rest withdrawal deletion (Decision #2): immediately delete withdrawn generations/g<N>-<sha>/
-    # outside control_lock under gc_lock so direct DuckDB cannot read withdrawn rows.
+    # so direct DuckDB cannot read withdrawn rows.
     try:
         if status == "WITHDRAWN" or (status != "ACTIVE" and (exists(root / REPORT) or exists(root / SURVEY))):
             reclaim_generations(root)
@@ -738,89 +579,40 @@ def accept_control(
     return new_state
 
 
-def _verify_staged_generation_files(
-    staged_dir: Path,
-    manifest: dict[str, Any],
-    *,
-    prior_state: dict[str, Any] | None,
-    current: dict[str, Any] | None = None,
-) -> str:
-    """Verify every file listed in manifest['files'] inside staged_dir; return the database SHA-256."""
-    expected_logical = {entry["logical_path"]: entry for entry in manifest["files"]}
-    members = [path for path in staged_dir.rglob("*") if path.is_symlink() or not path.is_dir()]
-    require(all(path.is_file() and not path.is_symlink() for path in members), "unsafe file in staged generation")
-    actual_members = {path.relative_to(staged_dir).as_posix() for path in members} - {"manifest.json"}
-    require(actual_members == set(expected_logical), "staged generation file set mismatch")
-    for rel, entry in sorted(expected_logical.items()):
-        check(staged_dir / rel, entry["sha256"], entry["bytes"])
-
-    # Verify report_items.json (report-items/v2, zero legacy).
+def _verify_generation_files(folder: Path, manifest: dict[str, Any]) -> dict[str, Any] | None:
+    """Verify every listed file, `report_items.json` and `changes.json`. Return the changes document, if any."""
+    files = {entry["logical_path"]: entry for entry in manifest["files"]}
+    for rel, entry in sorted(files.items()):
+        check(folder / rel, entry["sha256"], entry["bytes"])
     wire.verify_report_items(
-        read(staged_dir / "report_items.json", expected_logical["report_items.json"]["sha256"]),
-        expected_assays=[a["assay_id"] for a in manifest["assays"]],
+        read(folder / "report_items.json"),
+        expected_assays=[assay["assay_id"] for assay in manifest["assays"]],
         expected_layout_sha256=manifest["report_layout_sha256"],
     )
+    if manifest["changes_sha256"] is None:
+        return None
+    changes = decode_changes(read(folder / CHANGES_FILE, manifest["changes_sha256"]))
+    require(changes["donor_id"] == manifest["donor_id"], "changes.json donor_id mismatch")
+    require(
+        snapshot(changes, "current") == (manifest["generation"], manifest["plan_sha256"], files[DB]["sha256"]),
+        "changes.json current snapshot mismatch",
+    )
+    return changes
 
-    db_sha = expected_logical[DB]["sha256"]
 
-    # Verify changes.json if present (and bind interval when upgrading from an unwithdrawn prior gen).
-    if manifest["changes_sha256"] is not None:
-        changes_doc = decode_changes(
-            read(staged_dir / CHANGES_FILE, manifest["changes_sha256"])
-        )
-        require(changes_doc["donor_id"] == manifest["donor_id"], "changes.json donor_id mismatch")
-        require(
-            changes_doc["current"]["generation"] == manifest["generation"]
-            and changes_doc["current"]["plan_sha256"] == manifest["plan_sha256"]
-            and changes_doc["current"]["genome_duckdb_sha256"] == db_sha,
-            "changes.json current snapshot mismatch",
-        )
-        prev_gen = None
-        prev_plan = None
-        prev_db = None
-        if prior_state is not None:
-            if prior_state.get("active_generation") is not None:
-                prev_gen = prior_state["active_generation"]
-                prev_plan = prior_state["active_plan_sha256"]
-                prev_db = prior_state["active_db_sha256"]
-            elif prior_state.get("last_active_generation") is not None:
-                prev_gen = prior_state["last_active_generation"]
-                prev_plan = prior_state["last_active_plan_sha256"]
-                prev_db = prior_state["last_active_db_sha256"]
-        withdrawn_gens = (
-            {entry["generation"] for entry in current["withdrawn_generations"]}
-            if current is not None
-            else set()
-        )
-        min_gen = current["minimum_generation"] if current is not None else 0
-        if (
-            prev_gen is not None
-            and prev_plan is not None
-            and prev_db is not None
-            and prev_gen < manifest["generation"]
-        ):
-            prev_was_withdrawn = (
-                prev_gen in withdrawn_gens
-                or prev_gen < min_gen
-                or (current is not None and wire.has_blocking_withdrawn_notice(current, prev_gen))
-            )
-            doc_prev_gen = changes_doc["previous"]["generation"]
-            if doc_prev_gen == prev_gen or (prev_gen + 1 == manifest["generation"] and not prev_was_withdrawn):
-                require(
-                    matches_interval(
-                        changes_doc,
-                        previous_generation=prev_gen,
-                        previous_plan_sha256=prev_plan,
-                        previous_db_sha256=prev_db,
-                        current_generation=manifest["generation"],
-                        current_plan_sha256=manifest["plan_sha256"],
-                        current_db_sha256=db_sha,
-                        require_contiguous=(prev_gen + 1 == manifest["generation"]),
-                    ),
-                    "changes.json interval mismatch against prior generation",
-                )
+def _check_interval(
+    changes: dict[str, Any], generation: int, current: dict[str, Any], prior_state: dict[str, Any] | None
+) -> None:
+    """Refuse a comparison that names the release installed here but not its content.
 
-    return db_sha
+    A comparison with an earlier release is fine if this one was withdrawn or is not the direct predecessor.
+    """
+    previous = _last_installed(prior_state)
+    if previous[0] is None or previous[0] >= generation:
+        return
+    direct = previous[0] + 1 == generation and not is_withdrawn(current, previous[0])
+    if direct or changes["previous"]["generation"] == previous[0]:
+        require(snapshot(changes, "previous") == previous, "changes.json interval mismatch against prior generation")
 
 
 def is_generation_intact(
@@ -864,131 +656,45 @@ def lab_records(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return records
 
 
-def _plan_lab_records(
-    root: Path,
-    manifest: dict[str, Any],
-    prior_state: dict[str, Any] | None,
-    *,
-    labs_synced: bool,
-    prune_labs: bool,
-    extra_retained: dict[str, dict[str, Any]] | None = None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None]:
-    """Verify desired labs WITHOUT destructively moving/deleting retired labs before state commit."""
-    prior_owned = dict(prior_state.get("owned_labs", {})) if prior_state else {}
-    prior_retained = dict(prior_state.get("retained_labs", {})) if prior_state else {}
-    prior_pending = prior_state.get("pending_lab_cleanup") if prior_state else None
-    if not labs_synced:
-        return prior_owned, prior_retained, prior_pending
+def install_labs(root: Path, manifest: dict[str, Any], moves: list[tuple[str, Path]], *, prune: bool) -> None:
+    """Move verified staged reads into place. Replaced and retired reads go to `_retained/`, or away with `prune`.
 
+    `state.json` claims every file before the first move. After an interruption the next sync therefore
+    finds only files that it knows, and the same steps finish the work.
+    """
     desired = lab_records(manifest)
-    for rel, rec in sorted(desired.items()):
-        check(root / rel, rec["sha256"], rec["bytes"])
-
-    new_retained = dict(prior_retained)
-    if extra_retained:
-        new_retained.update(extra_retained)
-
-    retire_map: dict[str, dict[str, Any]] = {}
-    if isinstance(prior_pending, dict):
-        for rel, rec in prior_pending.get("retire", {}).items():
-            if rel not in desired:
-                retire_map[rel] = rec
-    for rel, rec in sorted(prior_owned.items()):
-        if rel not in desired and exists(root / rel):
-            retire_map[rel] = rec
-
-    pending: dict[str, Any] | None = None
-    if retire_map or (prune_labs and new_retained):
-        pending = {"retire": retire_map, "prune": bool(prune_labs)}
-    return desired, new_retained, pending
-
-
-def _apply_pending_lab_cleanup(root: Path) -> None:
-    """Execute post-commit lab retirement/pruning recorded in `state.json` (crash-idempotent, zero-copy move)."""
-    with control_lock(root):
-        state = load_local_state(root)
-        if state is None:
-            return
-        pending = state.get("pending_lab_cleanup")
-        if not pending:
-            return
-        prune_labs = bool(pending["prune"])
-        retire_map = dict(pending.get("retire", {}))
-        owned_labs = state.get("owned_labs", {})
-        new_retained = dict(state.get("retained_labs", {}))
-
-        def _checkpoint_state() -> None:
-            state["retained_labs"] = new_retained
-            state["pending_lab_cleanup"] = (
-                {"retire": retire_map, "prune": prune_labs}
-                if (retire_map or (prune_labs and new_retained))
-                else None
-            )
-            _rewrite_state(root, state)
-
-        for rel in sorted(retire_map):
-            rec = retire_map[rel]
-            if rel in owned_labs:
-                retire_map.pop(rel, None)
-                continue
-            live_path = root / rel
-            if not exists(live_path):
-                retire_map.pop(rel, None)
-                continue
-            if prune_labs:
-                remove(live_path, prune_to=root)
-            else:
-                with live_path.open("rb") as src:
-                    observed_sha = hashlib.file_digest(src, "sha256").hexdigest()
-                    observed_size = os.fstat(src.fileno()).st_size
-                damaged = observed_sha != rec["sha256"]
-                retained_rel = retained_slot(root, rel, observed_sha, new_retained)
-                retained_path = root / retained_rel
-                rename(live_path, retained_path)
-                os.chmod(retained_path, 0o400)
-                prune_empty_parents(live_path, root)
-                new_retained[retained_rel] = {
-                    "original_path": rel,
-                    "expected_sha256": rec["sha256"],
-                    "observed_sha256": observed_sha,
-                    "bytes": observed_size,
-                    "damaged": damaged,
-                }
-            retire_map.pop(rel, None)
-            _checkpoint_state()
-
-        if prune_labs:
-            for retained_rel in sorted(new_retained):
-                retained_path = root / retained_rel
-                if exists(retained_path):
-                    remove(retained_path, prune_to=root)
-                new_retained.pop(retained_rel, None)
-                _checkpoint_state()
-
-        if state.get("pending_lab_cleanup") is not None:
-            state["retained_labs"] = new_retained
-            state["pending_lab_cleanup"] = None
-            _rewrite_state(root, state)
-
-
-def record_labs(
-    root: Path,
-    manifest: dict[str, Any],
-    *,
-    prune_labs: bool,
-    extra_retained: dict[str, dict[str, Any]],
-) -> None:
-    """Commit a lab-only sync. The installed results generation stays as it is."""
     with control_lock(root):
         state = load_local_state(root)
         require(state is not None, "missing .genome-sync/state.json")
         assert state is not None
-        state["owned_labs"], state["retained_labs"], state["pending_lab_cleanup"] = _plan_lab_records(
-            root, manifest, state, labs_synced=True, prune_labs=prune_labs, extra_retained=extra_retained
-        )
-        state[_LAB_COMMIT] = _new_lab_commit()
-        put(state_path(root), encode(state, wire=True), mode=0o600)
-    _apply_pending_lab_cleanup(root)
+        owned, retained = state["owned_labs"], dict(state["retained_labs"])
+        leaving = sorted(rel for rel in {rel for rel, _ in moves} | (owned.keys() - desired.keys()) if exists(root / rel))
+        slots: dict[str, str] = {}
+        for rel in [] if prune else leaving:
+            with (root / rel).open("rb") as source:
+                observed = hashlib.file_digest(source, "sha256").hexdigest()
+            expected = owned.get(rel, {}).get("sha256", observed)
+            slots[rel] = retained_slot(root, rel, observed, retained)
+            retained[slots[rel]] = {
+                "original_path": rel,
+                "expected_sha256": expected,
+                "observed_sha256": observed,
+                "bytes": (root / rel).stat().st_size,
+                "damaged": observed != expected,
+            }
+        _save_state(root, {**state, "owned_labs": {**desired, **owned}, "retained_labs": retained})
+
+        for rel in leaving:
+            if prune:
+                remove(root / rel, prune_to=root)
+            else:
+                rename(root / rel, root / slots[rel])
+                os.chmod(root / slots[rel], 0o400)
+                prune_empty_parents(root / rel, root)
+        for rel, staged in moves:
+            rename(staged, root / rel)
+        _save_state(root, {**state, "owned_labs": desired, "retained_labs": retained})
+    reclaim_generations(root, prune_retained=prune)
 
 
 def activate_generation(
@@ -999,10 +705,6 @@ def activate_generation(
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
-    labs_synced: bool = False,
-    prune_labs: bool = False,
-    extra_retained: dict[str, dict[str, Any]] | None = None,
-    checked_at: str | None = None,
 ) -> dict[str, Any]:
     """Verify signed manifest + DB + files, install immutable generation, and reclaim old gen."""
     from .query import _connect_readonly, _connect_scratch
@@ -1033,8 +735,6 @@ def activate_generation(
         expected_generation=active_gen,
         expected_manifest_sha256=active_sha,
     )
-    now = checked_at or _now_utc()
-    instant(now)
 
     with control_lock(root):
         floor = check_transition(root, raw_current, current, pubkeys=resolved)
@@ -1043,68 +743,30 @@ def activate_generation(
         if prior_state is not None:
             require(prior_state["donor_id"] == donor_id, "local state donor_id mismatch")
 
-        db_sha = _verify_staged_generation_files(
-            staged_gen_dir, manifest, prior_state=prior_state, current=current
-        )
+        files = {entry["logical_path"]: entry for entry in manifest["files"]}
+        staged = {path.relative_to(staged_gen_dir).as_posix() for path in staged_gen_dir.rglob("*") if not path.is_dir()}
+        require(staged - {"manifest.json"} == set(files), "staged generation file set mismatch")
+        changes = _verify_generation_files(staged_gen_dir, manifest)
+        if changes is not None:
+            _check_interval(changes, active_gen, current, prior_state)
 
         # Verify signed tables, signed views (D12 scratch fallback), _guard CTEs, and flat main schema BEFORE activation!
         with _connect_readonly(staged_gen_dir / DB) as db, _connect_scratch() as scratch:
             wire.verify_signed_database(manifest, db, scratch_db=scratch)
 
-        gens_root = root / GENERATIONS_DIR
-        mkdir(gens_root)
         target_dir = generation_dir(root, prefix)
-
-        def _install_from_staged() -> None:
-            put(staged_gen_dir / "manifest.json", raw_manifest, mode=0o600)
-            if staged_gen_dir.resolve().parent == gens_root.resolve():
-                os.replace(staged_gen_dir, target_dir)
-            else:
-                staging_local = gens_root / f".install-{prefix}-{os.getpid()}"
-                if staging_local.exists():
-                    remove_tree(staging_local)
-                shutil.copytree(staged_gen_dir, staging_local, symlinks=False)
-                os.replace(staging_local, target_dir)
-                remove_tree(staged_gen_dir)
-            _chmod_readonly_tree(target_dir)
-            sync_dir(gens_root)
-
-        owned_labs, retained_labs, pending_cleanup = _plan_lab_records(
-            root,
-            manifest,
-            prior_state,
-            labs_synced=labs_synced,
-            prune_labs=prune_labs,
-            extra_retained=extra_retained,
-        )
-
-        if exists(target_dir):
-            if staged_gen_dir.resolve() == target_dir.resolve():
-                # Already-installed immutable (0o555) generation: verify manifest in place, do not write.
-                check(target_dir / "manifest.json", active_sha)
-            elif is_generation_intact(root, prefix, manifest, active_sha):
-                remove_tree(staged_gen_dir)
-            else:
-                # Repair damaged/incomplete active generation directory atomically.
-                damaged_backup = gens_root / f".damaged-{prefix}-{os.getpid()}"
-                if damaged_backup.exists():
-                    remove_tree(damaged_backup)
-                os.replace(target_dir, damaged_backup)
-                try:
-                    _install_from_staged()
-                except BaseException:
-                    if not target_dir.exists() and damaged_backup.exists():
-                        os.replace(damaged_backup, target_dir)
-                    raise
-                remove_tree(damaged_backup)
+        mkdir(target_dir.parent)
+        if staged_gen_dir.resolve() == target_dir.resolve():
+            check(target_dir / "manifest.json", active_sha)  # Installed already, and read-only.
         else:
-            _install_from_staged()
+            put(staged_gen_dir / "manifest.json", raw_manifest)
+            remove_tree(target_dir)  # Damaged or never committed. The verified copy is staged.
+            os.replace(staged_gen_dir, target_dir)
+            _chmod_readonly_tree(target_dir)
+            sync_dir(target_dir.parent)
 
-        owned_gens = list(prior_state.get("owned_generations", [])) if prior_state else []
-        if prefix not in owned_gens:
-            owned_gens.append(prefix)
-
-        assays = [a["assay_id"] for a in manifest["assays"]]
+        prior = prior_state or {}
+        db_sha, plan_sha = files[DB]["sha256"], manifest["plan_sha256"]
         new_state: dict[str, Any] = {
             "schema_version": STATE_SCHEMA,
             "donor_id": donor_id,
@@ -1114,43 +776,40 @@ def activate_generation(
             "active_generation": active_gen,
             "active_manifest_sha256": active_sha,
             "active_prefix": prefix,
-            "active_plan_sha256": manifest["plan_sha256"],
+            "active_plan_sha256": plan_sha,
             "active_db_sha256": db_sha,
             "last_active_generation": active_gen,
-            "last_active_plan_sha256": manifest["plan_sha256"],
+            "last_active_plan_sha256": plan_sha,
             "last_active_db_sha256": db_sha,
-            "assays": assays,
-            "owned_generations": owned_gens,
-            "owned_labs": owned_labs,
-            "retained_labs": retained_labs,
-            "pending_lab_cleanup": pending_cleanup,
-            "owns_survey": any(entry["logical_path"] == SURVEY for entry in manifest["files"]),
-            _LAB_COMMIT: _new_lab_commit() if labs_synced else lab_commit(root),
+            "assays": [assay["assay_id"] for assay in manifest["assays"]],
+            "owned_generations": list(dict.fromkeys((*prior.get("owned_generations", []), prefix))),
+            "owned_labs": prior.get("owned_labs", {}),
+            "retained_labs": prior.get("retained_labs", {}),
+            "owns_survey": SURVEY in files,
             "unresolved_control": None,
-            "checked_at": now,
+            "checked_at": _now_utc(),
         }
-        guide_text = _guide(current, new_state)  # A budget error must come before the commit.
+        guide_text = render_start_here(current, new_state)  # A budget error must come before the commit.
 
         # Commit external floor -> CURRENT.json -> state.json, then refresh the donor's root files.
         save_floor(donor_id, current, raw_current, manifest=manifest)
-        survey_entry = next((e for e in manifest["files"] if e["logical_path"] == SURVEY), None)
+        survey = files.get(SURVEY)
         if (
-            survey_entry is not None
+            survey is not None
             and exists(root / SURVEY)
-            and not (prior_state and prior_state.get("owns_survey"))
-            and not matches(root / SURVEY, survey_entry["sha256"], survey_entry["bytes"])
+            and not prior.get("owns_survey")
+            and not matches(root / SURVEY, survey["sha256"], survey["bytes"])
         ):
             # Preserve a donor-authored survey.md under _retained/ rather than overwriting it silently.
             donor_survey = read(root / SURVEY)
-            backup_rel = retained_slot(root, SURVEY, sha(donor_survey), {})
-            put(root / backup_rel, donor_survey, mode=0o644)
-        if prior_state is None or prior_state["active_manifest_sha256"] != active_sha:
+            put(root / retained_slot(root, SURVEY, sha(donor_survey), {}), donor_survey, mode=0o644)
+        if prior.get("active_manifest_sha256") != active_sha:
             _unlink_root_copies(root, prior_state)
         put(current_path(root), raw_current, mode=0o600)
-        put(state_path(root), encode(new_state, wire=True), mode=0o600)
+        _save_state(root, new_state)
         _publish_root(root, manifest, target_dir, guide_text)
 
-    reclaim_generations(root, prune_retained=labs_synced and prune_labs)
+    reclaim_generations(root)
     return load_local_state(root) or new_state
 
 
@@ -1162,11 +821,11 @@ def reclaim_generations(
     keep: Path | None = None,
     resume: str | None = None,
 ) -> list[str]:
-    """Retain only the single active generation under fixed lock order `gc.lock -> control.lock`.
+    """Retain only the single active generation.
 
     Lists real `generations/g<N>-<sha12>` directories (closing crash leaks between os.replace and
     state.json commit) and strictly validates every prefix before removal. Tries every file, then
-    lab cleanup, and raises CleanupFailed if anything is left.
+    raises CleanupFailed if anything is left.
 
     `partials` also deletes what an interrupted sync left: staged results, which can be withdrawn by
     now, and partial downloads, except `keep` and the staged results of the release prefix `resume`.
@@ -1216,7 +875,7 @@ def reclaim_generations(
             )
         return removed
 
-    with gc_lock(root), control_lock(root):
+    with control_lock(root):
         state = load_local_state(root)
         installed = names(GENERATIONS_DIR)
         for name in names("."):
@@ -1226,7 +885,7 @@ def reclaim_generations(
             for name in installed:
                 if name == f".staging-{resume}":
                     continue
-                if _PARTIAL_RE.fullmatch(name) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
+                if _STAGING_RE.fullmatch(name) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
                     removed.append(name)
             for name in names(STATE_DIR):
                 if name.startswith(DOWNLOAD_PREFIX) and (keep is None or name != keep.name):
@@ -1308,13 +967,7 @@ def reclaim_generations(
                 state["pending_survey_sha256"] = pending_value
             else:
                 state.pop("pending_survey_sha256", None)
-            _rewrite_state(root, state)
-    try:
-        _apply_pending_lab_cleanup(root)
-    except OSError as exc:
-        if not failures:
-            raise
-        failures.append(("original reads", exc))
+            _save_state(root, state)
     return finish()
 
 
@@ -1323,8 +976,11 @@ def _check_control_and_manifest(
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Path, dict[str, dict[str, Any]], bool]:
-    """Lightweight O(1) currency, external anti-rollback floor, state, and manifest signature verification (D11)."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check CURRENT.json, the external floor, the state and the manifest. Hash no data file (D11).
+
+    Return the facts that every caller reports, and the manifest.
+    """
     resolved = resolve_pubkeys(pubkeys)
     raw_current, current = load_local_current(
         root, pubkeys=resolved, expected_donor_id=expected_donor_id
@@ -1361,12 +1017,7 @@ def _check_control_and_manifest(
         local_gen is not None and local_sha is not None and local_prefix is not None,
         "incomplete active generation metadata in state.json",
     )
-    withdrawn_gens = {e["generation"] for e in current["withdrawn_generations"]}
-    if (
-        local_gen in withdrawn_gens
-        or local_gen < current["minimum_generation"]
-        or wire.has_blocking_withdrawn_notice(current, local_gen)
-    ):
+    if is_withdrawn(current, local_gen):
         raise SnapshotStaleWithdrawn("installed generation is withdrawn; run genome-sync sync --only results")
 
     update_available = False
@@ -1399,12 +1050,25 @@ def _check_control_and_manifest(
     if floor is not None:
         wire.check_manifest_withdrawal_floor(manifest, floor)
 
-    files_by_logical = {entry["logical_path"]: entry for entry in manifest["files"]}
     if not exists(root / REPORT):  # An activation was interrupted after it deleted the old report.
         with control_lock(root):
             if load_local_state(root) == state:
-                _publish_root(root, manifest, gen_dir, _guide(current, state))
-    return current, state, manifest, gen_dir, files_by_logical, update_available
+                _publish_root(root, manifest, gen_dir, render_start_here(current, state))
+    return {
+        "donor_id": donor_id,
+        "status": state["status"],
+        "control_seq": current["control_seq"],
+        "generation": local_gen,
+        "manifest_sha256": local_sha,
+        "active_prefix": local_prefix,
+        "plan_sha256": manifest["plan_sha256"],
+        "db_sha256": next(entry["sha256"] for entry in manifest["files"] if entry["logical_path"] == DB),
+        "assays": [assay["assay_id"] for assay in manifest["assays"]],
+        "notices": current["notices"],
+        "checked_at": state["checked_at"],
+        "db_path": str(gen_dir / DB),
+        "update_available": update_available,
+    }, manifest
 
 
 def check_currency(
@@ -1413,33 +1077,13 @@ def check_currency(
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
 ) -> dict[str, Any]:
-    """Fast O(1) currency/floor/manifest verification for default `query` (ZERO whole-file hashing, D11)."""
+    """The check before a default `query`: currency, floor, manifest and file sizes, without whole-file hashing."""
     root = root.resolve()
-    current, state, manifest, gen_dir, files_by_logical, update_available = _check_control_and_manifest(
-        root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
-    )
-    db_path = gen_dir / DB
-    for path, name in ((db_path, DB), (root / REPORT, REPORT)):
-        require(
-            path.is_file() and path.stat().st_size == files_by_logical[name]["bytes"],
-            f"{name} missing or size mismatch",
-        )
-    return {
-        "donor_id": current["donor_id"],
-        "status": state["status"],
-        "control_seq": current["control_seq"],
-        "generation": state["active_generation"],
-        "manifest_sha256": state["active_manifest_sha256"],
-        "active_prefix": state["active_prefix"],
-        "plan_sha256": manifest["plan_sha256"],
-        "db_sha256": files_by_logical[DB]["sha256"],
-        "assays": [a["assay_id"] for a in manifest["assays"]],
-        "notices": current["notices"],
-        "checked_at": state["checked_at"],
-        "db_path": str(db_path),
-        "update_available": update_available,
-        "manifest": manifest,
-    }
+    info, manifest = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+    sizes = {entry["logical_path"]: entry["bytes"] for entry in manifest["files"]}
+    for path in (Path(info["db_path"]), root / REPORT):
+        require(path.is_file() and path.stat().st_size == sizes[path.name], f"{path.name} missing or size mismatch")
+    return {**info, "manifest": manifest}
 
 
 def verify_local(
@@ -1447,54 +1091,16 @@ def verify_local(
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
-    verify_db: bool = True,
 ) -> dict[str, Any]:
-    """Fail-closed full offline verification of CURRENT.json, external floor, file SHA-256s, and DB."""
+    """Full offline verification: CURRENT.json, external floor, every file SHA-256, and the signed database."""
     from .query import _connect_readonly, _connect_scratch
 
     root = root.resolve()
-    current, state, manifest, gen_dir, files_by_logical, update_available = _check_control_and_manifest(
-        root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
-    )
-    donor_id = current["donor_id"]
-
-    # Verify every file in the active generation and its copies at the top of the folder.
-    for rel, entry in sorted(files_by_logical.items()):
-        check(gen_dir / rel, entry["sha256"], entry["bytes"])
-    for name in (EVIDENCE_GUIDE, SURVEY, REPORT):
-        if name in files_by_logical:
-            check(root / name, files_by_logical[name]["sha256"], files_by_logical[name]["bytes"])
-
-    # Verify report_items.json & optional changes.json.
-    wire.verify_report_items(
-        read(gen_dir / "report_items.json", files_by_logical["report_items.json"]["sha256"]),
-        expected_assays=[a["assay_id"] for a in manifest["assays"]],
-        expected_layout_sha256=manifest["report_layout_sha256"],
-    )
-    if manifest["changes_sha256"] is not None:
-        changes_doc = decode_changes(read(gen_dir / CHANGES_FILE, manifest["changes_sha256"]))
-        require(changes_doc["donor_id"] == donor_id, "changes.json donor_id mismatch")
-
-    signed_tables: frozenset[str] = frozenset()
-    signed_views: frozenset[str] = frozenset()
-    if verify_db:
-        with _connect_readonly(gen_dir / DB) as db, _connect_scratch() as scratch:
-            signed_tables, signed_views = wire.verify_signed_database(manifest, db, scratch_db=scratch)
-
-    return {
-        "donor_id": donor_id,
-        "status": state["status"],
-        "control_seq": current["control_seq"],
-        "generation": state["active_generation"],
-        "manifest_sha256": state["active_manifest_sha256"],
-        "active_prefix": state["active_prefix"],
-        "plan_sha256": manifest["plan_sha256"],
-        "db_sha256": files_by_logical[DB]["sha256"],
-        "assays": [a["assay_id"] for a in manifest["assays"]],
-        "signed_tables": sorted(signed_tables),
-        "signed_views": sorted(signed_views),
-        "notices": current["notices"],
-        "checked_at": state["checked_at"],
-        "db_path": str(gen_dir / DB),
-        "update_available": update_available,
-    }
+    info, manifest = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+    _verify_generation_files(generation_dir(root, info["active_prefix"]), manifest)
+    for entry in manifest["files"]:  # The copies at the top of the folder.
+        if entry["logical_path"] in (EVIDENCE_GUIDE, SURVEY, REPORT):
+            check(root / entry["logical_path"], entry["sha256"], entry["bytes"])
+    with _connect_readonly(Path(info["db_path"])) as db, _connect_scratch() as scratch:
+        tables, views = wire.verify_signed_database(manifest, db, scratch_db=scratch)
+    return {**info, "signed_tables": sorted(tables), "signed_views": sorted(views)}

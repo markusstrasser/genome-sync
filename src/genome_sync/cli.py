@@ -218,30 +218,14 @@ def _query(arguments: list[str]) -> None:
             max_age_hours=args.max_age_hours,
             strict_open=args.strict_open,
         )
-        if result.freshness.get("offline"):
-            print(
-                f"genome-sync: offline query (last synced {result.freshness['checked_at']}; "
-                "run 'genome-sync sync --only results' to check remote withdrawals).",
-                file=sys.stderr,
-                flush=True,
-            )
-        payload = json.dumps(
-            {"freshness": result.freshness, "rows": result.rows},
-            default=str,
-            allow_nan=False,
-        )
-        print(payload, flush=True)
+        print(f"genome-sync: {result.freshness['warning']}.", file=sys.stderr, flush=True)
+        print(json.dumps({"freshness": result.freshness, "rows": result.rows}, allow_nan=False), flush=True)
     except SQLQueryError as exc:
         parser.exit(2, f"genome-sync: {exc}\n")
     except QueryWithheld as exc:
         parser.exit(
             3,
             f"genome-sync: QUERY WITHHELD ({exc}). Run genome-sync sync --only results before citing.\n",
-        )
-    except Exception:  # noqa: BLE001 — never leak SQL result values or paths via CLI tracebacks.
-        parser.exit(
-            3,
-            "genome-sync: QUERY WITHHELD (verification error). Run genome-sync sync --only results before citing.\n",
         )
 
 
@@ -358,7 +342,7 @@ def _sync(arguments: list[str]) -> None:
         os.environ[DISABLE_VARIABLE] = "1"
         os.execv(sys.executable, [sys.executable, "-P", "-m", "genome_sync", "sync", *arguments])
 
-    from . import sync, transaction
+    from . import sync
 
     access = _environment_access()
     saved = None
@@ -395,7 +379,7 @@ def _sync(arguments: list[str]) -> None:
         dry_run=args.dry_run,
         choose=only == "",
     )
-    with transaction.trap_termination():
+    with sync.trap_termination():
         status, chosen = sync.run(options, *access)
     if saved and options.choose and status == "ACTIVE" and chosen != saved.only and sync.interactive():
         config.save(replace(saved, only=chosen))

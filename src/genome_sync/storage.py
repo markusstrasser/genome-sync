@@ -1,10 +1,9 @@
-"""Shared constants, canonical JSON, checksums and atomic local files."""
+"""Shared constants, checksums and atomic local files. JSON and digests are those of `wire.py`."""
 
 from __future__ import annotations
 
 import errno
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -15,7 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .wire import Refused
+from .wire import Refused, canonical_json, decode_json, sha256_hex
 
 # fcntl exists only on POSIX and msvcrt only on Windows, so each is imported where it is used.
 WINDOWS = os.name == "nt"
@@ -25,7 +24,6 @@ STATE_DIR = ".genome-sync"
 CURRENT_FILE = "CURRENT.json"
 STATE_FILE = "state.json"
 CONTROL_LOCK = "control.lock"
-GC_LOCK = "gc.lock"
 SYNC_LOCK = "sync.lock"
 GENERATIONS_DIR = "generations"
 RETAINED_DIR = "_retained"
@@ -70,51 +68,9 @@ def require(ok: object, message: str) -> None:
         raise Refused(message)
 
 
-def _canonical_json_value(obj: object) -> object:
-    t = type(obj)
-    if obj is None or t is int or t is bool or t is str:
-        return obj
-    if t is float:
-        return 0.0 if obj == 0.0 else obj
-    if t is dict:
-        return {k: _canonical_json_value(v) for k, v in obj.items()}
-    if t is list or t is tuple:
-        return [_canonical_json_value(item) for item in obj]
-    return obj
-
-
-def encode(obj: object, *, wire: bool = False) -> bytes:
-    payload = _canonical_json_value(obj) if wire else obj
-    return json.dumps(
-        payload,
-        ensure_ascii=not wire,
-        sort_keys=True,
-        allow_nan=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def decode(data: bytes | str):
-    def unique(items):
-        obj = dict(items)
-        require(len(items) == len(obj), "duplicate JSON key")
-        return obj
-
-    def reject_constant(token: str):
-        raise ValueError(f"nonfinite JSON constant {token!r}")
-
-    try:
-        obj = json.loads(data, object_pairs_hook=unique, parse_constant=reject_constant)
-        encode(obj, wire=True)  # reject nonfinite numbers and lone surrogates
-        return obj
-    except Refused:
-        raise
-    except (UnicodeError, ValueError) as exc:
-        raise Refused("invalid JSON") from exc
+encode = canonical_json
+decode = decode_json
+sha = sha256_hex
 
 
 def integer(n: object, minimum: int = 0) -> int:

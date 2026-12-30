@@ -45,12 +45,7 @@ def load() -> Config | None:
         file.chmod(0o600)
     try:
         doc = decode(raw)
-        schema = doc.pop("schema_version")
-        if schema == "genome-sync-config/v4":  # Access was in the OS credential store.
-            skipped = doc.pop("exclude")
-            doc["only"] = doc["only"] or {"": "", "lab": "results", "results": "lab"}[skipped]
-        else:
-            require(schema == SCHEMA, "unsupported schema")
+        require(doc.pop("schema_version") == SCHEMA, "unsupported schema")
         saved = Config(**doc)
         require(
             all(isinstance(value, str) for value in asdict(saved).values())

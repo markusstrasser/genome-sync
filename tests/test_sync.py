@@ -24,9 +24,10 @@ from conftest import (
     publish_generation,
     publish_withdrawal,
     run_cli,
+    withdrawn,
 )
 
-from genome_sync import cli, config, storage, store, sync, transaction
+from genome_sync import cli, config, storage, store, sync
 from genome_sync.storage import BUCKET, DB, GENERATIONS_DIR, GUIDE, REPORT, Refused
 
 
@@ -233,7 +234,7 @@ def test_more_workers_than_files(saved):
     assert run.returncode == 0, run.stdout + run.stderr
     assert "[9/9]" in run.stdout and "\r" not in run.stdout
     assert all((saved.destination / rel).read_bytes() == data for rel, (_, data, _) in labs.items())
-    assert not transaction.staged_labs(saved.destination).exists()
+    assert not sync.staged_labs(saved.destination).exists()
     again = run_cli(saved, "sync", "--yes")
     assert "Changes: 0 new, 0 replaced, 9 unchanged" in again.stdout
 
@@ -247,15 +248,7 @@ def withdraw(client, *, control_seq: int = 2) -> bytes:
     [folder] = (remote / "tester").glob("g1-*")
     digest = hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()
     return publish_withdrawal(
-        remote,
-        control_seq=control_seq,
-        minimum_generation=2,
-        withdrawn_generations=[{
-            "generation": 1,
-            "manifest_sha256": digest,
-            "reason": "recalled",
-            "withdrawn_at": "2026-12-29T13:00:00Z",
-        }],
+        remote, control_seq=control_seq, minimum_generation=2, withdrawn_generations=[withdrawn(1, digest)]
     )
 
 
@@ -323,7 +316,7 @@ def test_gc_waits_for_another_cleanup_instead_of_skipping(saved):
     orphan.mkdir()
     removed: list[str] = []
     thread = threading.Thread(target=lambda: removed.extend(store.reclaim_generations(root)))
-    with store.gc_lock(root):
+    with store.control_lock(root):
         thread.start()
         thread.join(0.3)
         assert thread.is_alive() and orphan.exists()
@@ -418,34 +411,18 @@ def test_gc_leaves_a_folder_without_genome_sync_state_untouched(saved, tmp_path)
     assert tree(folder) == before  # Not even a lock file was added.
 
 
-def test_gc_deletes_only_complete_generated_names(saved, monkeypatch):
+def test_gc_deletes_only_complete_generated_names(saved):
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
-    prefix = store.load_local_state(root)["active_prefix"]
-    folder = store.generation_dir(root, prefix)
-
-    # A crash in the middle of a repair leaves the real `.damaged-*` folder.
-    folder.chmod(0o700)
-    (folder / DB).chmod(0o600)
-    (folder / DB).write_bytes(b"damaged")
-
-    def killed(*_):
-        raise Killed
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "_chmod_readonly_tree", killed)
-        with pytest.raises(Killed):
-            run_cli(saved, "sync", "--yes")
+    prefix, abandoned = store.load_local_state(root)["active_prefix"], ".staging-g1-0123456789ab"
     generations = root / GENERATIONS_DIR
-    [damaged] = generations.glob(".damaged-*")
-    abandoned = [damaged.name, ".staging-g1-0123456789ab", f".install-{prefix}-{os.getpid()}"]
-    for name in (*UNRELATED, *abandoned[1:]):
+    for name in (*UNRELATED, abandoned):
         (generations / name).mkdir()
         (generations / name / "file").write_bytes(b"data")
 
     done = run_cli(saved, "local", "gc", str(root))
     assert done.returncode == 0, done.stderr
-    assert json.loads(done.stdout) == {"removed_generations": sorted(abandoned)}
+    assert json.loads(done.stdout) == {"removed_generations": [abandoned]}
     assert sorted(path.name for path in generations.iterdir()) == sorted((*UNRELATED, prefix))
     assert run_cli(saved, "sync", "--yes").returncode == 0  # The sweep of a sync spares them too.
     assert all((generations / name / "file").read_bytes() == b"data" for name in UNRELATED)
@@ -477,137 +454,42 @@ def test_the_sweep_keeps_the_download_folder_of_this_sync_behind_a_symlink(saved
     mine, old = (link / ".genome-sync" / name for name in ("download-mine", "download-old"))
     mine.mkdir()
     old.mkdir()
-    transaction.sweep(link, keep=mine)
+    store.reclaim_generations(link, partials=True, keep=mine)
     assert mine.is_dir() and not old.exists()
 
 
 @pytest.mark.parametrize("only", ["all", "results", "lab"])
-def test_a_stuck_lab_backup_never_delays_a_withdrawal(saved, only):
+def test_every_section_records_a_withdrawal(saved, only):
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
     folder = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
     stage = root / GENERATIONS_DIR / ".staging-g2-0123456789ab"
     stage.mkdir()
-    staged = transaction.staged_labs(root)
-    staged.mkdir()
-    (staged / "stray.1.old").write_bytes(b"UNKNOWN")
     withdraw(saved)
-
-    run = run_cli(saved, "sync", "--yes", "--only", only)
-    assert run.returncode == 1 and "unresolved lab backups" in run.stderr
+    assert run_cli(saved, "sync", "--yes", "--only", only).returncode == 0
     assert store.load_floor("tester")["highest_control_seq"] == 2
     assert store.load_local_state(root)["status"] == "WITHDRAWN"
     assert not folder.exists() and not stage.exists() and not (root / REPORT).exists()
-    assert run_cli(saved, "query", str(root), stdin="SELECT 1").returncode == 3
-    assert (staged / "stray.1.old").read_bytes() == b"UNKNOWN"
-
-
-@pytest.mark.parametrize("committed", [False, True])
-def test_a_withdrawal_does_not_change_how_a_lab_replacement_is_recovered(saved, monkeypatch, committed):
-    """Accepting it rewrites `state.json`, which also says whether the interrupted replacement was committed."""
-    root = saved.destination
-    remote = Path(saved.environment["FAKE_B2_ROOT"])
-    assert run_cli(saved, "sync", "--yes").returncode == 0
-    live = root / "labs/sr_1/reads.cram"
-    old, new = live.read_bytes(), b"REPLACED-READS" * 50
-    published = publish_generation(
-        remote, generation=2, labs={"labs/sr_1/reads.cram": ("sr_1", new, b"INDEX-2")}
-    )
-
-    def killed(*_, **__):
-        raise Killed
-
-    with monkeypatch.context() as patch:
-        patch.setattr(transaction, "_settle", killed)
-        if not committed:
-            patch.setattr(store, "activate_generation", killed)
-        with pytest.raises(Killed):
-            run_cli(saved, "sync", "--yes")
-    staged = transaction.staged_labs(root)
-    assert live.read_bytes() == new and list(staged.glob("*.old"))
-
-    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[{
-        "generation": 2,
-        "manifest_sha256": hashlib.sha256(published["raw_manifest"]).hexdigest(),
-        "reason": "recalled",
-        "withdrawn_at": "2026-12-29T13:00:00Z",
-    }])
-
-    def busy(*_, **__):
-        raise PermissionError(errno.EACCES, "sharing violation")
-
-    with monkeypatch.context() as patch:  # Recovery is blocked, the withdrawal is not.
-        patch.setattr(transaction, "rename", busy)
-        patch.setattr(transaction, "remove", busy)
-        assert run_cli(saved, "sync", "--yes", "--only", "lab").returncode == 1
-        assert store.load_local_state(root)["status"] == "WITHDRAWN"
-        assert store.load_floor("tester")["highest_control_seq"] == 3
-        assert not list((root / GENERATIONS_DIR).iterdir()) and list(staged.glob("*.old"))
-        assert run_cli(saved, "local", "gc", str(root)).returncode == 0  # rewrites state.json at most
-
-    assert run_cli(saved, "sync", "--yes").returncode == 0
-    assert live.read_bytes() == (new if committed else old)
-    assert not list(staged.glob("*.old")) and not (staged / transaction.ROLLBACK_MARKER).exists()
-
-
-@pytest.mark.parametrize("only", ["all", "lab"])
-def test_a_repair_in_the_same_second_survives_a_crash_before_it_is_settled(saved, monkeypatch, only):
-    """Both commits write the same state. A digest of it took the repair for uncommitted and undid it."""
-    root = saved.destination
-    monkeypatch.setattr(store, "_now_utc", lambda: "2026-12-29T19:00:00Z")
-    assert run_cli(saved, "sync", "--yes").returncode == 0
-    first = store.load_local_state(root)
-    live = root / "labs/sr_1/reads.cram"
-    good = live.read_bytes()
-    live.chmod(0o600)
-    live.write_bytes(b"DAMAGED")
-
-    def killed(*_, **__):
-        raise Killed
-
-    with monkeypatch.context() as patch:
-        patch.setattr(transaction, "_settle", killed)
-        with pytest.raises(Killed):
-            run_cli(saved, "sync", "--yes", "--only", only, "--prune")
-    second = store.load_local_state(root)
-    [backup] = transaction.staged_labs(root).glob("*.old")
-    assert live.read_bytes() == good and backup.read_bytes() == b"DAMAGED"
-    assert first.pop("lab_commit_id") != second.pop("lab_commit_id")
-    assert first == second  # The trap is set: only the ID tells the two commits apart.
-
-    # Neither gc nor accepting CURRENT.json again may change the ID before the recovery.
-    assert run_cli(saved, "local", "gc", str(root)).returncode == 0
-    store.accept_control(root, store.current_path(root).read_bytes(), pubkeys=TEST_PUBKEYS)
-    assert transaction.recover(root) is True
-    assert live.read_bytes() == good and not backup.exists()
 
 
 # --- disk space
 
 
-def test_prune_needs_no_space_for_a_copy_of_the_replaced_reads(saved, monkeypatch):
-    """The new reads are staged and verified. Only an index is left to download."""
+@pytest.mark.parametrize("prune", [False, True])
+def test_replaced_reads_need_no_space_for_a_copy(saved, monkeypatch, prune):
+    """The new reads are staged and verified. Only an index is left to download, and the old reads are moved."""
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
     live, new, index = root / "labs/sr_1/reads.cram", b"REPLACED-READS" * 50, b"INDEX-2"
-    publish_generation(
-        Path(saved.environment["FAKE_B2_ROOT"]),
-        generation=2,
-        labs={"labs/sr_1/reads.cram": ("sr_1", new, index)},
-    )
-    slot = transaction.staged_labs(root) / f"{hashlib.sha256(new).hexdigest()}.1"
-    storage.put(slot, new)
-    margin = int(1.1 * len(index))
-    assert live.stat().st_size > margin
-    monkeypatch.setattr(sync, "free_bytes", lambda _: margin)
-
-    # Without --prune the old reads are copied to _retained/, which does not fit.
-    kept = run_cli(saved, "sync", "--yes", "--only", "lab")
-    assert kept.returncode == 1 and "Not enough free disk space" in kept.stderr and slot.is_file()
-    pruned = run_cli(saved, "sync", "--yes", "--only", "lab", "--prune")
-    assert pruned.returncode == 0, pruned.stderr
-    assert "1 from an interrupted sync" in pruned.stdout
-    assert live.read_bytes() == new and not (root / "_retained").exists()
+    old = live.read_bytes()
+    publish_generation(Path(saved.environment["FAKE_B2_ROOT"]), generation=2, labs={"labs/sr_1/reads.cram": ("sr_1", new, index)})
+    storage.put(sync.staged_labs(root) / f"{hashlib.sha256(new).hexdigest()}.1", new)
+    monkeypatch.setattr(sync, "free_bytes", lambda _: int(1.1 * len(index)))
+    done = run_cli(saved, "sync", "--yes", "--only", "lab", *(["--prune"] if prune else []))
+    assert done.returncode == 0 and "1 from an interrupted sync" in done.stdout, done.stderr
+    assert live.read_bytes() == new
+    kept = root / "_retained/labs/sr_1/reads.cram"
+    assert not kept.exists() if prune else kept.read_bytes() == old
 
 
 # --- the check just before activation
@@ -802,8 +684,7 @@ def test_evidence_and_survey_follow_the_release(saved):
     assert run_cli(saved, "sync", "--yes").returncode == 0
     assert (root / "survey.md").is_file()
     gen3 = store.load_local_state(root)["active_manifest_sha256"]
-    publish_withdrawal(remote, control_seq=4, minimum_generation=4, withdrawn_generations=[
-        {"generation": 3, "manifest_sha256": gen3, "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    publish_withdrawal(remote, control_seq=4, minimum_generation=4, withdrawn_generations=[withdrawn(3, gen3)])
     assert run_cli(saved, "sync", "--yes").returncode == 0
     assert not (root / "survey.md").exists() and not (root / REPORT).exists() and (root / "EVIDENCE.md").is_file()
 
@@ -833,8 +714,7 @@ def test_donor_survey_preserved_on_release_survey_and_lost_state_withdrawal_clea
     gen2 = store.load_local_state(root)["active_manifest_sha256"]
     store.state_path(root).unlink()
     (root / ".genome-temp-orphan").write_bytes(b"half written")
-    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[
-        {"generation": 2, "manifest_sha256": gen2, "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[withdrawn(2, gen2)])
     assert run_cli(saved, "sync", "--yes").returncode == 0
     assert not (root / "survey.md").exists()
     assert not (root / ".genome-temp-orphan").exists()
@@ -857,9 +737,7 @@ def test_unreadable_survey_never_blocks_withdrawn_generation_deletion(saved, shi
     assert (folder / DB).is_file()
     if shipped_survey:
         store.state_path(root).unlink()
-        publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[
-            {"generation": 1, "manifest_sha256": gen1_state["active_manifest_sha256"],
-             "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+        publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[withdrawn(1, gen1_state["active_manifest_sha256"])])
     else:
         withdraw(saved)
 
@@ -894,9 +772,7 @@ def test_failed_survey_unlink_with_lost_state_preserves_ownership_for_retry_gc(s
     gen1_state = store.load_local_state(root)
     folder = store.generation_dir(root, gen1_state["active_prefix"])
     store.state_path(root).unlink()
-    publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[
-        {"generation": 1, "manifest_sha256": gen1_state["active_manifest_sha256"],
-         "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[withdrawn(1, gen1_state["active_manifest_sha256"])])
 
     real_unlink = os.unlink
 
@@ -931,9 +807,7 @@ def test_unreadable_generation_survey_with_lost_state_keeps_generation_until_set
     if not shipped_survey:
         (root / "survey.md").write_text("donor edited notes", encoding="utf-8")
     store.state_path(root).unlink()
-    publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[
-        {"generation": 1, "manifest_sha256": gen1_state["active_manifest_sha256"],
-         "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[withdrawn(1, gen1_state["active_manifest_sha256"])])
 
     gen_survey = folder / "survey.md"
     gen_survey.chmod(0o000)

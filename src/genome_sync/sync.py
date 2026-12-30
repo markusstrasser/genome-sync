@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -18,11 +19,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import storage, store, summary, transaction, wire
+from . import storage, store, summary, wire
 from .storage import (
     BUCKET,
     CURRENT_FILE,
     GENERATIONS_DIR,
+    STATE_DIR,
     Refused,
     atomic,
     copy,
@@ -38,6 +40,33 @@ from .storage import (
 from .transport import decode_frame
 
 STREAMS_PER_FILE = 8
+# A closed terminal sends SIGHUP on POSIX and SIGBREAK on Windows.
+_TERMINATION_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, name)
+)
+
+
+@contextmanager
+def trap_termination():
+    """Turn a termination signal into SystemExit, so that the cleanup runs."""
+
+    def stop(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    previous = {sig: signal.getsignal(sig) for sig in _TERMINATION_SIGNALS}
+    for sig, before in previous.items():
+        if before != signal.SIG_IGN:
+            signal.signal(sig, stop)
+    try:
+        yield
+    finally:
+        for sig, before in previous.items():
+            signal.signal(sig, before)
+
+
+def staged_labs(root: Path) -> Path:
+    """Verified lab files that wait for installation. They survive an interrupted sync."""
+    return root / STATE_DIR / "staged-labs"
 
 
 @contextmanager
@@ -140,7 +169,6 @@ class Plan:
     downloads: list[tuple[Item, Path]] = field(default_factory=list)
     copies: list[tuple[Path, Path, str]] = field(default_factory=list)
     moves: list[tuple[str, Path]] = field(default_factory=list)
-    replaced_bytes: int = 0  # copied to _retained/ before the replacement
     unchanged: int = 0
     resumed: int = 0
 
@@ -156,7 +184,7 @@ class Plan:
         copied = sum(source.stat().st_size for source, _, _ in self.copies)
         # A stored zstd object sits beside its decoded output while a worker handles it.
         encoded = sorted((item.stored_bytes for item, _ in self.downloads if item.zstd), reverse=True)
-        return int(1.1 * (installed + copied + self.replaced_bytes + sum(encoded[:jobs])))
+        return int(1.1 * (installed + copied + sum(encoded[:jobs])))
 
 
 def human(count: int) -> str:
@@ -200,11 +228,9 @@ def lab_items(manifest: dict[str, Any]) -> list[Item]:
     ]
 
 
-def _plan_labs(
-    root: Path, items: list[Item], state: dict[str, Any], plan: Plan, *, retain_replaced: bool
-) -> None:
+def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan) -> None:
     owned = state.get("owned_labs", {})
-    staged = transaction.staged_labs(root)
+    staged = staged_labs(root)
     seen: Counter[str] = Counter()
     for item in items:
         seen[item.sha256] += 1
@@ -219,8 +245,6 @@ def _plan_labs(
                 f"{item.rel} is already in this folder with other contents and is not managed by genome-sync. "
                 "Move it away or choose an empty folder. No file was replaced",
             )
-            if retain_replaced:
-                plan.replaced_bytes += live.stat().st_size
         plan.moves.append((item.rel, slot))
         if matches(slot, item.sha256, item.bytes):
             plan.resumed += 1
@@ -396,14 +420,15 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     if options.dry_run:
         store.check_transition(root, raw_current, current, pubkeys=pubkeys)
     else:
-        # Even `--only lab` records a visible withdrawal at once. Only then clean up, so that neither
-        # a file that cannot be deleted nor a stuck lab backup ever delays a withdrawal.
+        # Even `--only lab` records a visible withdrawal at once. Only then clean up, so that no file
+        # that cannot be deleted ever delays a withdrawal.
         with suppress(store.CleanupFailed):  # The sweep tries again and names everything that is left.
             store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
     generation = current["active_generation"]
     withdrawn = generation is None or wire.has_blocking_withdrawn_notice(current, generation)
     if not options.dry_run:
-        transaction.sweep(root, keep=work, resume=None if withdrawn else current["manifest_prefix"])
+        resume = None if withdrawn else current["manifest_prefix"]
+        store.reclaim_generations(root, partials=True, keep=work, resume=resume)
 
     state = store.load_local_state(root) or {}
     if withdrawn:
@@ -440,7 +465,7 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     elif options.results:
         _plan_results(stage, result_items(manifest, prefix), plan, dry_run=options.dry_run)
     if options.labs:
-        _plan_labs(root, lab_items(manifest), state, plan, retain_replaced=not options.prune)
+        _plan_labs(root, lab_items(manifest), state, plan)
     sizes = remote.sizes() if plan.downloads else {}
     for item, _ in plan.downloads:
         require(sizes.get(item.remote) == item.stored_bytes, f"{item.rel} is missing or has another size in B2")
@@ -465,23 +490,11 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     _download(remote, plan, work, options.jobs)
     _recheck(remote, options, raw_current, stage)
 
-    with transaction.replacing(root, plan.moves, retain_replaced=not options.prune) as retained:
-        if options.results:
-            store.activate_generation(
-                root,
-                raw_current,
-                raw_manifest,
-                stage,
-                pubkeys=pubkeys,
-                expected_donor_id=donor,
-                labs_synced=options.labs,
-                prune_labs=options.prune,
-                extra_retained=retained,
-            )
-        else:
-            store.record_labs(root, manifest, prune_labs=options.prune, extra_retained=retained)
+    if options.results:
+        store.activate_generation(root, raw_current, raw_manifest, stage, pubkeys=pubkeys, expected_donor_id=donor)
     if options.labs:
-        remove_tree(transaction.staged_labs(root))
+        store.install_labs(root, manifest, plan.moves, prune=options.prune)
+        remove_tree(staged_labs(root))
 
     print(f"\n  Sync complete: {root}")
     if options.results:
