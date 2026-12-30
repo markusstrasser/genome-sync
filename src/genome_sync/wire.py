@@ -249,7 +249,7 @@ def _closed(obj: object, keys: frozenset[str], label: str) -> None:
 
 def _int_min(value: object, minimum: int = 0, label: str = "integer") -> int:
     _require(integer(value, minimum), f"invalid {label}")
-    assert isinstance(value, int)
+    assert type(value) is int
     return value
 
 
