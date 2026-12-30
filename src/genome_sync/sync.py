@@ -493,8 +493,10 @@ def run(options: Options, key_id: str, application_key: str) -> tuple[str, str]:
             return "CANCELLED", options.only
     remote = Remote(options.donor, key_id, application_key, jobs=options.jobs)
     mkdir(root)
-    with store.sync_lock(root):
-        with tempfile.TemporaryDirectory(
+    with (
+        store.sync_lock(root),
+        tempfile.TemporaryDirectory(
             prefix=store.DOWNLOAD_PREFIX, dir=store.state_dir(root), ignore_cleanup_errors=True
-        ) as work:
-            return _run(remote, options, Path(work))
+        ) as work,
+    ):
+        return _run(remote, options, Path(work))
