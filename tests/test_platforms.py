@@ -266,6 +266,12 @@ def test_doctor_checks_config_folder_and_duckdb_offline(fake_genome_sync, monkey
     ready = run_cli(client, "doctor")
     assert ready.returncode == 0 and "(activated)" in ready.stdout and "secret-key" not in ready.stdout
 
+    for partial in (config.Config("tester", str(client.destination), "id"), config.Config("tester", str(client.destination))):
+        config.save(partial)
+        refused = run_cli(client, "doctor")
+        assert refused.returncode == 1 and "FAILED  config: no saved access" in refused.stdout, refused.stdout
+        assert "activated)" not in refused.stdout and "access=missing" in run_cli(client, "status").stdout
+
     client.destination.write_text("a file, not a folder")
     broken = run_cli(client, "doctor")
     assert broken.returncode == 1 and "FAILED  folder" in broken.stdout and "ok      database" in broken.stdout

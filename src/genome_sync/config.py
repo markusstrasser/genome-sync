@@ -22,6 +22,10 @@ class Config:
     application_key: str = field(default="", repr=False)
     only: str = ""  # "" means results and lab
 
+    @property
+    def has_access(self) -> bool:
+        return bool(self.key_id and self.application_key)
+
 
 def folder() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME")

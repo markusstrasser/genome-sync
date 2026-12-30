@@ -29,6 +29,7 @@ DISABLE_VARIABLE = "GENOME_SYNC_NO_SELF_UPDATE"
 DOWNLOAD_LIMIT_SECONDS = 600
 START_LIMIT_SECONDS = 60
 ENVIRONMENT_KEYS = ("B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY")
+NO_ACCESS = "no saved access. Run genome-sync activate with a fresh invitation"
 DONOR = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
 USAGE = """Synchronize, verify and query your genome data.
@@ -359,7 +360,7 @@ def _sync(arguments: list[str]) -> None:
         require(saved, "not set up yet. Run genome-sync activate")
         assert saved is not None
         access = access or (saved.key_id, saved.application_key)
-        require(all(access), "no saved access. Run genome-sync activate with a fresh invitation")
+        require(all(access), NO_ACCESS)
         donor, root = saved.donor, _folder(saved.destination)
     assert access is not None
 
@@ -397,7 +398,7 @@ def _status(arguments: list[str]) -> None:
         ("donor", saved.donor),
         ("destination", saved.destination),
         ("selection", saved.only or "results and lab"),
-        ("access", "saved" if saved.key_id and saved.application_key else "missing"),
+        ("access", "saved" if saved.has_access else "missing"),
         ("release", state.get("status", "not downloaded")),
         ("generation", state.get("active_generation") or "none"),
         ("last_checked", state.get("checked_at", "never")),
@@ -431,6 +432,7 @@ def _doctor(arguments: list[str]) -> None:
     def setup() -> str:
         saved = config.load()
         writable(config.folder())
+        require(saved is None or saved.has_access, NO_ACCESS)
         return f"{config.path()} ({'activated' if saved else 'not activated yet'})"
 
     def folder() -> str:

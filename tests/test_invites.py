@@ -416,14 +416,17 @@ def test_renewal_of_a_v4_setup_keeps_its_folder_and_choice(cloud, donor_env, sec
     """Otherwise the next sync fills another folder, and the old one never hears of a withdrawal."""
     client = donor_env
     write_v4(client, **section)
-    blocked = run_cli(client, "sync")
+    blocked, doctor = run_cli(client, "sync"), run_cli(client, "doctor")
     assert blocked.returncode == 1 and "genome-sync activate" in blocked.stderr
+    assert doctor.returncode == 1 and "no saved access" in doctor.stdout and "no saved access" in blocked.stderr
+    assert "access=missing" in run_cli(client, "status").stdout
     code, _ = cloud.issue(PINNED)
     done = activate(client, code)
     assert done.returncode == 0, done.stderr
     saved = config.load()
     assert (saved.donor, saved.destination, saved.only) == ("tester", str(client.destination), only)
     assert (saved.key_id, saved.application_key) == (GRANT.key_id, GRANT.application_key)
+    assert "(activated)" in run_cli(client, "doctor").stdout
     assert json.loads(client.config_file.read_bytes())["schema_version"] == config.SCHEMA
 
 
