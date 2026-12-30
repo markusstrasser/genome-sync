@@ -1,0 +1,482 @@
+"""Download one donor's signed delivery from B2, verify it and activate it."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from . import store, summary, transaction, wire
+from .storage import (
+    BUCKET,
+    CURRENT_FILE,
+    GENERATIONS_DIR,
+    Refused,
+    atomic,
+    copy,
+    exists,
+    matches,
+    mkdir,
+    rename,
+    require,
+    sync,
+)
+from .transport import decode_frame
+
+STREAMS_PER_FILE = 8
+
+
+@contextmanager
+def _b2_errors(action: str):
+    """Turn B2 and network failures into one line without a traceback."""
+    from b2sdk.v3.exception import B2Error, RestrictedBucket, Unauthorized
+    from requests.exceptions import RequestException
+
+    try:
+        yield
+    except (Unauthorized, RestrictedBucket) as exc:
+        raise Refused(f"access denied while {action}; ask the sender for a new invitation") from exc
+    except (B2Error, RequestException) as exc:
+        raise Refused(f"B2 failed while {action} ({type(exc).__name__}); check the connection and retry") from exc
+
+
+class Remote:
+    """Read-only access to one donor prefix. The B2 session lives in memory only."""
+
+    def __init__(self, donor: str, key_id: str, application_key: str, *, jobs: int = 1):
+        from b2sdk.v3 import B2Api, InMemoryAccountInfo
+
+        self.prefix = f"{donor}/"
+        api = B2Api(
+            InMemoryAccountInfo(),
+            max_download_workers=jobs * STREAMS_PER_FILE,
+            max_download_streams_per_file=STREAMS_PER_FILE,
+        )
+        with _b2_errors("signing in"):
+            api.authorize_account(
+                application_key_id=key_id, application_key=application_key, realm="production"
+            )
+            self.bucket = api.get_bucket_by_name(BUCKET)
+
+    def sizes(self) -> dict[str, int]:
+        """Return the size of every object, by its path below the donor prefix."""
+        with _b2_errors("listing your files"):
+            rows = [version for version, _ in self.bucket.ls(self.prefix, recursive=True)]
+        require(all(row.file_name.startswith(self.prefix) for row in rows), "B2 listed another prefix")
+        return {row.file_name.removeprefix(self.prefix): row.size for row in rows}
+
+    def read(self, name: str) -> bytes:
+        """Return one small signed control document."""
+        with _b2_errors(f"reading {name}"):
+            download = self.bucket.download_file_by_name(self.prefix + name)
+            require(0 < download.download_version.content_length <= wire.CONTROL_LIMIT, f"invalid {name} size")
+            buffer = io.BytesIO()
+            download.save(buffer)
+        return buffer.getvalue()
+
+    def fetch(self, name: str, path: Path, progress: Callable[[int], None]) -> None:
+        from b2sdk.v3 import AbstractProgressListener
+
+        class Listener(AbstractProgressListener):
+            def set_total_bytes(self, total_byte_count: int) -> None:
+                pass
+
+            def bytes_completed(self, byte_count: int) -> None:
+                progress(byte_count)
+
+        with _b2_errors(f"downloading {name}"):
+            self.bucket.download_file_by_name(self.prefix + name, progress_listener=Listener()).save_to(path)
+
+
+@dataclass(frozen=True)
+class Item:
+    """One signed object: how it is stored in B2 and what it is on disk."""
+
+    remote: str
+    rel: str
+    stored_bytes: int
+    stored_sha256: str
+    bytes: int
+    sha256: str
+    zstd: bool = False
+
+
+@dataclass(frozen=True)
+class Options:
+    donor: str
+    root: Path
+    only: str = ""
+    prune: bool = False
+    jobs: int = 4
+    yes: bool = False
+    dry_run: bool = False
+    choose: bool = False  # ask whether to include the original reads
+
+    @property
+    def results(self) -> bool:
+        return self.only != "lab"
+
+    @property
+    def labs(self) -> bool:
+        return self.only != "results"
+
+
+@dataclass
+class Plan:
+    downloads: list[tuple[Item, Path]] = field(default_factory=list)
+    copies: list[tuple[Path, Path, str]] = field(default_factory=list)
+    moves: list[tuple[str, Path]] = field(default_factory=list)
+    replaced_bytes: int = 0
+    unchanged: int = 0
+    resumed: int = 0
+
+    def transfer_bytes(self, *, labs: bool | None = None) -> int:
+        return sum(
+            item.stored_bytes
+            for item, _ in self.downloads
+            if labs is None or item.rel.startswith("labs/") == labs
+        )
+
+    def needed_bytes(self, jobs: int) -> int:
+        installed = sum(item.bytes for item, _ in self.downloads)
+        copied = sum(source.stat().st_size for source, _, _ in self.copies)
+        # A stored zstd object sits beside its decoded output while a worker handles it.
+        encoded = sorted((item.stored_bytes for item, _ in self.downloads if item.zstd), reverse=True)
+        return int(1.1 * (installed + copied + self.replaced_bytes + sum(encoded[:jobs])))
+
+
+def human(count: int) -> str:
+    for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if count >= size:
+            return f"{count / size:.{0 if unit == 'KB' else 2}f} {unit}"
+    return f"{count} B"
+
+
+def free_bytes(root: Path) -> int:
+    return shutil.disk_usage(next(p for p in (root, *root.parents) if p.is_dir())).free
+
+
+def interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _ask(question: str) -> str:
+    return input(question).strip().lower()
+
+
+def result_items(manifest: dict[str, Any], prefix: str) -> list[Item]:
+    return [
+        Item(
+            remote=f"{prefix}/{entry['remote_path']}",
+            rel=entry["logical_path"],
+            stored_bytes=entry["compressed_bytes"],
+            stored_sha256=entry["compressed_sha256"],
+            bytes=entry["bytes"],
+            sha256=entry["sha256"],
+            zstd=entry["compression"] == "zstd",
+        )
+        for entry in manifest["files"]
+    ]
+
+
+def lab_items(manifest: dict[str, Any]) -> list[Item]:
+    return [
+        Item(record["remote_path"], rel, record["bytes"], record["sha256"], record["bytes"], record["sha256"])
+        for rel, record in store.lab_records(manifest).items()
+    ]
+
+
+def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan) -> None:
+    owned = state.get("owned_labs", {})
+    staged = transaction.staged_labs(root)
+    seen: Counter[str] = Counter()
+    for item in items:
+        seen[item.sha256] += 1
+        slot = staged / f"{item.sha256}.{seen[item.sha256]}"
+        live = root / item.rel
+        if matches(live, item.sha256, item.bytes):
+            plan.unchanged += 1
+            continue
+        if exists(live):
+            require(
+                item.rel in owned,
+                f"{item.rel} is already in this folder with other contents and is not managed by genome-sync. "
+                "Move it away or choose an empty folder. No file was replaced",
+            )
+            plan.replaced_bytes += live.stat().st_size
+        plan.moves.append((item.rel, slot))
+        if matches(slot, item.sha256, item.bytes):
+            plan.resumed += 1
+            continue
+        for rel, record in state.get("retained_labs", {}).items():
+            if record["observed_sha256"] == item.sha256 and matches(root / rel, item.sha256, item.bytes):
+                plan.copies.append((root / rel, slot, item.sha256))
+                break
+        else:
+            plan.downloads.append((item, slot))
+
+
+def _fetch(remote: Remote, item: Item, target: Path, work: Path, progress: Callable[[int], None]) -> None:
+    """Download, verify and place one object. `target` appears only with the signed content."""
+    fd, name = tempfile.mkstemp(dir=work)
+    os.close(fd)
+    stored = Path(name)
+    remote.fetch(item.remote, stored, progress)
+    require(
+        matches(stored, item.stored_sha256, item.stored_bytes),
+        f"downloaded {item.rel} does not match the signed manifest",
+    )
+    if item.zstd:
+        digest = hashlib.sha256()
+        with stored.open("rb") as source, atomic(target) as output:
+            for chunk in decode_frame(source, item.bytes):
+                output.write(chunk)
+                digest.update(chunk)
+            require(
+                output.tell() == item.bytes and digest.hexdigest() == item.sha256,
+                f"decoded {item.rel} does not match the signed manifest",
+            )
+        stored.unlink()
+    else:
+        with stored.open("rb") as source:
+            sync(source.fileno())
+        rename(stored, target)
+
+
+_WORKER = "genome-sync-download"
+
+
+def downloads_running(grace: float = 0) -> bool:
+    """True if B2 threads are still busy after `grace` seconds. They cannot be interrupted."""
+    deadline = time.monotonic() + grace
+    workers = [thread for thread in threading.enumerate() if thread.name.startswith(_WORKER)]
+    for thread in workers:
+        thread.join(max(0, deadline - time.monotonic()))
+    return any(thread.is_alive() for thread in workers)
+
+
+def _download(remote: Remote, plan: Plan, work: Path, jobs: int) -> None:
+    total = plan.transfer_bytes()
+    received: dict[str, int] = {}
+    pool = ThreadPoolExecutor(jobs, thread_name_prefix=_WORKER)
+    items: dict[Future, Item] = {}
+    live = sys.stdout.isatty()
+    done = 0
+    try:
+        for item, target in plan.downloads:
+
+            def progress(count: int, rel: str = item.rel) -> None:
+                received[rel] = count
+
+            items[pool.submit(_fetch, remote, item, target, work, progress)] = item
+        pending = set(items)
+        while pending:
+            finished, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+            for future in finished:
+                item = items[future]
+                future.result()
+                done += 1
+                clear = "\r\033[K" if live else ""
+                print(f"{clear}  [{done}/{len(items)}] {item.rel} ({human(item.stored_bytes)})", flush=True)
+            if live and pending:
+                got = sum(list(received.values()))
+                print(f"\r\033[K  {human(got)} of {human(total)}", end="", flush=True)
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if live:
+            print()
+        downloads_running(grace=2)  # Files that still arrive would escape the cleanup of `work`.
+        raise
+    pool.shutdown()
+
+
+def _confirm(options: Options, plan: Plan, free: int) -> str:
+    """Return what to sync: the chosen section filter, or "cancel"."""
+    needed = plan.needed_bytes(options.jobs)
+    fits = needed <= free
+    lab_bytes = plan.transfer_bytes(labs=True)
+    if options.choose and lab_bytes and options.results and interactive() and not options.yes:
+        if fits:
+            answer = _ask("  [Enter] Download everything  [R] Results only  [N] Cancel  ")
+        else:
+            print("  Not enough free disk space for the original reads.")
+            answer = _ask("  [R] Results only  [Enter] Cancel  ") or "n"
+        if answer in ("r", "results"):
+            return "results"
+        return options.only if fits and answer in ("", "y", "yes") else "cancel"
+    require(
+        fits,
+        f"Not enough free disk space. This sync needs {human(needed)} and {human(free)} is free",
+    )
+    if interactive() and not options.yes and _ask("  Apply this verified update? [Y/n] ") not in ("", "y", "yes"):
+        return "cancel"
+    return options.only
+
+
+def _describe(options: Options, plan: Plan, manifest: dict[str, Any], state: dict[str, Any], free: int) -> int:
+    """Print what will change. Return the number of lab files that leave the live folder."""
+    replaced = sum(exists(options.root / rel) for rel, _ in plan.moves)
+    new = len(plan.downloads) + len(plan.copies) + plan.resumed - replaced
+    print(f"  Changes: {new} new, {replaced} replaced, {plan.unchanged} unchanged")
+    if plan.resumed or plan.copies:
+        print(f"  Reused: {plan.resumed} from an interrupted sync, {len(plan.copies)} from _retained/")
+    if options.results:
+        print(f"  Report and results: {human(plan.transfer_bytes(labs=False))} to download")
+    retired = 0
+    if options.labs:
+        assays = sorted({entry["assay_id"] for entry in manifest["labs"]})
+        size = human(plan.transfer_bytes(labs=True))
+        print(f"  Original reads: {size} to download ({', '.join(assays) or 'none in this release'})")
+        current = store.lab_records(manifest)
+        retired = sum(rel not in current for rel in state.get("owned_labs", {}))
+        kept = len(state.get("retained_labs", {}))
+        if options.prune and retired + kept:
+            print(f"  Original reads to delete: {retired + kept}")
+        elif retired:
+            print(f"  Original reads to move to _retained/: {retired} (--prune deletes them instead)")
+    else:
+        print("  Original reads: skipped (--only all includes them)")
+    print(f"  Disk space: {human(plan.needed_bytes(options.jobs))} needed, {human(free)} free")
+    return retired
+
+
+def _recheck(remote: Remote, options: Options, raw_current: bytes, stage: Path) -> None:
+    """Refuse to activate if a withdrawal or a newer release arrived during the download."""
+    latest = remote.read(CURRENT_FILE)
+    if latest != raw_current:
+        # Record the withdrawal first, so that no cleanup error can hide it.
+        store.accept_control(options.root, latest, expected_donor_id=options.donor)
+        store.remove_tree(stage)
+        raise Refused("the release changed during the download; run genome-sync again")
+
+
+def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
+    root, donor = options.root, options.donor
+    pubkeys = store.resolve_pubkeys()
+    sizes = remote.sizes()
+    raw_current = remote.read(CURRENT_FILE)
+    _, current, _ = wire.verify_current(raw_current, pubkeys=pubkeys, expected_donor_id=donor)
+    if options.dry_run:
+        store.check_transition(root, raw_current, current, pubkeys=pubkeys)
+    else:
+        # Even `--only lab` records a visible withdrawal at once.
+        store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
+
+    state = store.load_local_state(root) or {}
+    generation = current["active_generation"]
+    if generation is None or wire.has_blocking_withdrawn_notice(current, generation):
+        status, _ = store._effective_status(current, state or None)
+        print(f"\n  Remote status is {status} (no active generation). See {root / store.GUIDE}.")
+        return status, options.only
+
+    prefix, manifest_sha = current["manifest_prefix"], current["active_manifest_sha256"]
+    raw_manifest = remote.read(f"{prefix}/manifest.json")
+    _, manifest, _ = wire.verify_manifest(
+        raw_manifest,
+        pubkeys=pubkeys,
+        expected_donor_id=donor,
+        expected_generation=generation,
+        expected_manifest_sha256=manifest_sha,
+    )
+    wire.check_manifest_withdrawal_floor(manifest, store.load_floor(donor))
+    installed = (
+        state.get("status") == "ACTIVE"
+        and state.get("active_manifest_sha256") == manifest_sha
+        and store.is_generation_intact(root, prefix, manifest, manifest_sha)
+    )
+    generations = root / GENERATIONS_DIR
+    stage = generations / (prefix if installed else f".staging-{prefix}")
+
+    plan = Plan()
+    if options.results and installed:
+        plan.unchanged += len(manifest["files"])
+    elif options.results:
+        plan.downloads += [(item, stage / item.rel) for item in result_items(manifest, prefix)]
+    if options.labs:
+        _plan_labs(root, lab_items(manifest), state, plan)
+    for item, _ in plan.downloads:
+        require(sizes.get(item.remote) == item.stored_bytes, f"{item.rel} is missing or has another size in B2")
+
+    free = free_bytes(root)
+    retired = _describe(options, plan, manifest, state, free)
+    if options.dry_run:
+        for item, _ in plan.downloads:
+            print(f"    would download {item.rel}")
+        print("\n  (dry run, no files changed)")
+        return "DRY RUN", options.only
+    if plan.moves or plan.downloads or retired or (options.prune and options.labs and state.get("retained_labs")):
+        choice = _confirm(options, plan, free)
+        if choice == "cancel":
+            print("  Cancelled. Run genome-sync to continue later.")
+            return "CANCELLED", options.only
+        if choice != options.only:
+            return _run(remote, replace(options, only=choice, yes=True), work)
+
+    for source, slot, digest in plan.copies:
+        copy(source, slot, digest, mode=0o600)
+    _download(remote, plan, work, options.jobs)
+    _recheck(remote, options, raw_current, stage)
+
+    with transaction.replacing(root, plan.moves, retain_replaced=not options.prune) as retained:
+        if options.results:
+            store.activate_generation(
+                root,
+                raw_current,
+                raw_manifest,
+                stage,
+                pubkeys=pubkeys,
+                expected_donor_id=donor,
+                labs_synced=options.labs,
+                prune_labs=options.prune,
+                extra_retained=retained,
+            )
+        else:
+            store.record_labs(root, manifest, prune_labs=options.prune, extra_retained=retained)
+    if options.labs:
+        store.remove_tree(transaction.staged_labs(root))
+
+    print(f"\n  Sync complete: {root}")
+    if options.results:
+        summary.present(root, donor, pubkeys=pubkeys, remember=interactive())
+    else:
+        print("  Only original reads were checked. Run genome-sync sync --only results for corrections.")
+    return "ACTIVE", options.only
+
+
+def run(options: Options, key_id: str, application_key: str) -> tuple[str, str]:
+    """Sync one folder. Return the status and the section choice, which the donor can change."""
+    root = options.root
+    state = store.load_local_state(root)
+    require(
+        state is None or state["donor_id"] == options.donor,
+        f"{root} belongs to another donor. Nothing was changed",
+    )
+    print(f"  Folder: {root}", flush=True)
+    if options.dry_run:
+        with tempfile.TemporaryDirectory(prefix="genome-sync-") as work:
+            return _run(Remote(options.donor, key_id, application_key), options, Path(work))
+
+    if state is None and interactive() and not options.yes and root.is_dir():
+        unrelated = [path for path in root.iterdir() if not path.name.startswith(".")]
+        if unrelated and _ask("  This folder has other files. Sync into it anyway? [y/N] ") not in ("y", "yes"):
+            return "CANCELLED", options.only
+    remote = Remote(options.donor, key_id, application_key, jobs=options.jobs)
+    mkdir(root)
+    with store.sync_lock(root):
+        transaction.sweep(root)
+        with tempfile.TemporaryDirectory(
+            prefix=transaction.DOWNLOAD_PREFIX, dir=store.state_dir(root), ignore_cleanup_errors=True
+        ) as work:
+            return _run(remote, options, Path(work))

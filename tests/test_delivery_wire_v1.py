@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import copy
 import json
-import os
 import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -874,17 +873,17 @@ def test_b1_no_weak_builtin_keys_and_trivial_pubkey_rejected(tmp_path: Path, mon
         with pytest.raises(Refused, match="weak trivial Ed25519"):
             wire.validate_ed25519_pubkey(weak_hex)
 
-    # Private 0o600 operator-keys.json in XDG_CONFIG_HOME resolves cleanly; 0o644 is refused!
+    # operator-keys.json in XDG_CONFIG_HOME resolves, with weak keys still refused.
     cfg_dir = tmp_path / "cfg" / "genome-sync"
     cfg_dir.mkdir(parents=True)
     key_file = cfg_dir / store.OPERATOR_KEYS_FILE
     key_file.write_bytes(encode(TEST_PUBKEYS, wire=True))
-    os.chmod(key_file, 0o644)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-    with pytest.raises(Refused, match="chmod 600"):
-        store.resolve_pubkeys()
-    os.chmod(key_file, 0o600)
     assert store.resolve_pubkeys() == TEST_PUBKEYS
+    key_file.write_bytes(encode({"weak": "00" * 32}, wire=True))
+    with pytest.raises(Refused):
+        store.resolve_pubkeys()
+    key_file.write_bytes(encode(TEST_PUBKEYS, wire=True))
 
     # R2 BLOCK 2: release wheel PINNED_OPERATOR_KEYS overrides stale enrolled operator-keys.json!
     newer_pins = {"op-ed25519-2027-new": TEST_PUBKEYS[TEST_ACTIVE_KEY_ID]}

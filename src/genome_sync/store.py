@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import errno
 import fcntl
 import hashlib
 import os
 import re
 import shutil
-import stat
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import wire
+from . import config, wire
 from .changes import CHANGES_FILE, decode_changes, matches_interval
 from .storage import (
     CONTROL_LOCK,
@@ -34,7 +31,6 @@ from .storage import (
     canonical,
     check,
     decode,
-    directory,
     encode,
     exists,
     hexdigest,
@@ -42,14 +38,16 @@ from .storage import (
     integer,
     load,
     lock,
+    matches,
     mkdir,
+    prune_empty_parents,
     put,
     read,
-    regular,
     remove,
+    rename,
     require,
     sha,
-    sync,
+    sync_dir,
 )
 
 STATE_SCHEMA = "genome-sync-state/v1"
@@ -65,49 +63,32 @@ OPERATOR_KEYS_ENV = "GENOME_SYNC_OPERATOR_KEYS"
 OPERATOR_KEYS_FILE = "operator-keys.json"
 
 
-def _enrolled_pubkeys_path() -> Path | None:
-    base = os.environ.get("XDG_CONFIG_HOME")
-    if base:
-        cfg_root = Path(base)
-    elif home := os.environ.get("HOME"):
-        cfg_root = Path(home) / ".config"
-    else:
-        return None
-    if not cfg_root.is_absolute():
-        return None
-    return cfg_root / "genome-sync" / OPERATOR_KEYS_FILE
-
-
 def _load_enrolled_pubkeys() -> dict[str, str] | None:
-    path = _enrolled_pubkeys_path()
-    if path is None:
-        return None
     try:
-        with regular(path) as stream:
-            st = os.fstat(stream.fileno())
-            require(st.st_mode & 0o077 == 0, "operator-keys.json must be private (chmod 600)")
-            raw = stream.read(wire.CONTROL_LIMIT + 1)
+        raw = read(config.folder() / OPERATOR_KEYS_FILE)
     except FileNotFoundError:
         return None
     require(0 < len(raw) <= wire.CONTROL_LIMIT, "invalid operator-keys.json size")
-    parsed = decode(raw)
+    return _pubkeys(decode(raw))
+
+
+def _pubkeys(parsed: dict[str, str]) -> dict[str, str]:
     wire.validate_pubkeys(parsed)
     return dict(parsed)
+
+
+def save_enrolled_pubkeys(pubkeys: dict[str, str]) -> None:
+    put((config.folder() / OPERATOR_KEYS_FILE).resolve(), encode(_pubkeys(pubkeys), wire=True))
 
 
 def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
     """Return pinned operator pubkeys (explicit > env override > release wheel pins > enrolled file)."""
     if pubkeys is not None:
-        wire.validate_pubkeys(pubkeys)
-        return dict(pubkeys)
-    override = os.environ.get(OPERATOR_KEYS_ENV)
-    if override:
-        parsed = decode(override)
-        wire.validate_pubkeys(parsed)
-        return dict(parsed)
+        return _pubkeys(pubkeys)
+    if override := os.environ.get(OPERATOR_KEYS_ENV):
+        return _pubkeys(decode(override))
     if PINNED_OPERATOR_KEYS:
-        wire.validate_pubkeys(PINNED_OPERATOR_KEYS)
-        return dict(PINNED_OPERATOR_KEYS)
+        return _pubkeys(PINNED_OPERATOR_KEYS)
     enrolled = _load_enrolled_pubkeys()
     if enrolled is not None:
         return enrolled
@@ -115,6 +96,7 @@ def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
         "no pinned operator keys configured; pass pubkeys, set GENOME_SYNC_OPERATOR_KEYS, "
         "or enroll with a pinned invitation"
     )
+
 
 DEFAULT_EVIDENCE_MD = (
     "# Evidence & Schema Reference\n\n"
@@ -185,28 +167,6 @@ def load_floor(donor_id: str) -> dict[str, Any] | None:
     return doc
 
 
-@contextmanager
-def _floor_lock(donor_id: str):
-    path = floor_path(donor_id).with_suffix(".lock")
-    mkdir(path.parent)
-    os.chmod(path.parent, 0o700)
-    with directory(path.parent) as fd:
-        try:
-            leaf = os.open(
-                path.name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=fd,
-            )
-        except FileExistsError:
-            pass
-        else:
-            os.close(leaf)
-            sync(fd)
-    with lock(path, fcntl.LOCK_EX):
-        yield
-
-
 def save_floor(
     donor_id: str,
     current: dict[str, Any],
@@ -215,7 +175,7 @@ def save_floor(
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Monotonically advance and fsync the external anti-rollback floor under a per-donor lock."""
-    with _floor_lock(donor_id):
+    with lock(floor_path(donor_id).with_suffix(".lock"), fcntl.LOCK_EX):
         prior = load_floor(donor_id)
         if prior is not None:
             wire.check_current_transition(current, raw_current, floor=prior)
@@ -264,59 +224,27 @@ def save_floor(
         if highest_epoch is not None:
             doc["highest_withdrawal_epoch"] = highest_epoch
             doc["highest_withdrawal_ledger_sha256"] = highest_ledger
-        path = floor_path(donor_id)
-        mkdir(path.parent)
-        os.chmod(path.parent, 0o700)
-        put(path, encode(doc, wire=True), mode=0o600)
+        put(floor_path(donor_id), encode(doc, wire=True), mode=0o600)
         return doc
 
 
-def _ensure_lock_file(root: Path, filename: str) -> Path:
-    sdir = state_dir(root)
-    mkdir(sdir)
-    path = sdir / filename
-    if not exists(path):
-        with directory(sdir) as fd:
-            try:
-                leaf = os.open(
-                    filename,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=fd,
-                )
-            except FileExistsError:
-                pass
-            else:
-                os.close(leaf)
-                sync(fd)
-    return path
-
-
-@contextmanager
-def control_lock(root: Path, *, shared: bool = False):
+def control_lock(root: Path):
     """Separate control-acceptance lock (never held across SQL reads or long downloads)."""
-    path = _ensure_lock_file(root, CONTROL_LOCK)
-    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-    with lock(path, mode):
-        yield
+    return lock(state_dir(root) / CONTROL_LOCK, fcntl.LOCK_EX)
 
 
-@contextmanager
-def gc_lock(root: Path, *, nonblocking: bool = False):
-    """Separate file-reclamation lock decoupled from control acceptance."""
-    path = _ensure_lock_file(root, GC_LOCK)
-    mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-    with lock(path, mode):
-        yield
+def gc_lock(root: Path):
+    """File-reclamation lock decoupled from control acceptance. Raises BlockingIOError if busy."""
+    return lock(state_dir(root) / GC_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-@contextmanager
-def sync_lock(root: Path, *, nonblocking: bool = True):
-    """Per-destination exclusive sync lock held from sweep through activation (distinct from control.lock)."""
-    path = _ensure_lock_file(root, SYNC_LOCK)
-    mode = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
-    with lock(path, mode):
-        yield
+def sync_lock(root: Path):
+    """One sync per folder, from sweep through activation."""
+    return lock(
+        state_dir(root) / SYNC_LOCK,
+        fcntl.LOCK_EX | fcntl.LOCK_NB,
+        busy="another genome-sync is already running on this folder",
+    )
 
 
 def _validate_state_paths(doc: dict[str, Any]) -> None:
@@ -392,6 +320,21 @@ def load_local_current(
     return raw, payload
 
 
+def check_transition(
+    root: Path, raw_current: bytes, current: dict[str, Any], *, pubkeys: dict[str, str]
+) -> dict[str, Any] | None:
+    """Refuse a rollback of the local CURRENT.json or the external floor. Return the floor."""
+    donor_id = current["donor_id"]
+    prior_raw, prior_current = load_local_current(
+        root, pubkeys=pubkeys, expected_donor_id=donor_id, allow_untrusted_prior=True
+    )
+    floor = load_floor(donor_id)
+    wire.check_current_transition(
+        current, raw_current, prior_current=prior_current, prior_raw=prior_raw, floor=floor
+    )
+    return floor
+
+
 def _unlink_report(root: Path) -> None:
     report = root / REPORT
     if exists(report):
@@ -399,43 +342,22 @@ def _unlink_report(root: Path) -> None:
 
 
 def _chmod_readonly_tree(folder: Path) -> None:
-    """Set generation files to 0o444 and directories to 0o555 without following symlinks."""
-    dirs: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
-        current_dir = Path(dirpath)
-        for name in dirnames:
-            child = current_dir / name
-            require(not child.is_symlink(), f"symlink inside generation: {name}")
+    """Set generation files to 0o444 and directories to 0o555."""
+    for dirpath, _, filenames in os.walk(folder, topdown=False):
         for name in filenames:
-            child = current_dir / name
-            st = child.lstat()
-            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, f"unsafe file in generation: {name}")
-            os.chmod(child, 0o444)
-        dirs.append(current_dir)
-    for d in reversed(dirs):
-        os.chmod(d, 0o555)
+            os.chmod(Path(dirpath) / name, 0o444)
+        os.chmod(dirpath, 0o555)
 
 
-def _remove_readonly_tree(folder: Path) -> None:
-    """Safely remove a 0o555/0o444 generation directory without following symlinks."""
-    if not folder.exists() and not folder.is_symlink():
+def remove_tree(folder: Path) -> None:
+    """Delete a folder, even a read-only generation. Never deletes what a link points to."""
+    if folder.is_symlink():
+        folder.unlink()
         return
-    st = folder.lstat()
-    require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), f"unsafe generation path {folder.name}")
-    os.chmod(folder, 0o700)
-    for dirpath, dirnames, filenames in os.walk(folder, topdown=True, followlinks=False):
-        current_dir = Path(dirpath)
-        for name in dirnames:
-            child = current_dir / name
-            cst = child.lstat()
-            require(stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode), f"unsafe subdir {name}")
-            os.chmod(child, 0o700)
-        for name in filenames:
-            child = current_dir / name
-            cst = child.lstat()
-            require(not stat.S_ISLNK(cst.st_mode), f"symlink in generation {name}")
-            os.chmod(child, 0o600)
-    shutil.rmtree(folder)
+    for dirpath, _, _ in os.walk(folder):
+        os.chmod(dirpath, 0o700)
+    if folder.exists():
+        shutil.rmtree(folder)
 
 
 def _trim_bullet(text: str, limit: int = 160) -> str:
@@ -658,17 +580,7 @@ def accept_control(
     instant(now)
 
     with control_lock(root):
-        prior_raw, prior_current = load_local_current(
-            root, pubkeys=resolved, expected_donor_id=donor_id, allow_untrusted_prior=True
-        )
-        floor = load_floor(donor_id)
-        wire.check_current_transition(
-            current,
-            raw_current,
-            prior_current=prior_current,
-            prior_raw=prior_raw,
-            floor=floor,
-        )
+        check_transition(root, raw_current, current, pubkeys=resolved)
         prior_state = load_local_state(root)
         if prior_state is not None:
             require(prior_state["donor_id"] == donor_id, "local state donor_id mismatch")
@@ -765,19 +677,9 @@ def _verify_staged_generation_files(
 ) -> tuple[str, bytes]:
     """Verify every file listed in manifest['files'] inside staged_dir; return (db_sha256, report_bytes)."""
     expected_logical = {entry["logical_path"]: entry for entry in manifest["files"]}
-    actual_members = set()
-    for dirpath, dirnames, filenames in os.walk(staged_dir, followlinks=False):
-        cur = Path(dirpath)
-        for d in dirnames:
-            require(not (cur / d).is_symlink(), f"symlink in staged generation: {d}")
-        for f in filenames:
-            p = cur / f
-            st = p.lstat()
-            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, f"unsafe file in staged generation: {f}")
-            rel = p.relative_to(staged_dir).as_posix()
-            if rel != "manifest.json":
-                actual_members.add(rel)
-
+    members = [path for path in staged_dir.rglob("*") if path.is_symlink() or not path.is_dir()]
+    require(all(path.is_file() and not path.is_symlink() for path in members), "unsafe file in staged generation")
+    actual_members = {path.relative_to(staged_dir).as_posix() for path in members} - {"manifest.json"}
     require(actual_members == set(expected_logical), "staged generation file set mismatch")
     for rel, entry in sorted(expected_logical.items()):
         check(staged_dir / rel, entry["sha256"], entry["bytes"])
@@ -858,20 +760,16 @@ def is_generation_intact(
     manifest: dict[str, Any],
     expected_manifest_sha256: str,
 ) -> bool:
-    """Return True iff `generations/<prefix>` exists, is non-symlink, and every pinned file verifies."""
+    """Return True iff every pinned file of `generations/<prefix>` verifies."""
+    gen_dir = generation_dir(root, prefix)
     try:
-        gen_dir = generation_dir(root, prefix)
-        if not gen_dir.is_dir() or gen_dir.is_symlink():
-            return False
         check(gen_dir / "manifest.json", expected_manifest_sha256)
-        for entry in manifest["files"]:
-            check(gen_dir / entry["logical_path"], entry["sha256"], entry["bytes"])
-        return True
     except (OSError, Refused):
         return False
+    return all(matches(gen_dir / e["logical_path"], e["sha256"], e["bytes"]) for e in manifest["files"])
 
 
-def _retained_slot(root: Path, rel: str, observed_sha: str, existing: dict[str, dict[str, Any]]) -> str:
+def retained_slot(root: Path, rel: str, observed_sha: str, existing: dict[str, dict[str, Any]]) -> str:
     """Choose a non-colliding `_retained/` path so repeated remove/re-add/remove never overwrites earlier bytes."""
     base = f"{RETAINED_DIR}/{rel}"
     if base not in existing and not exists(root / base):
@@ -880,6 +778,21 @@ def _retained_slot(root: Path, rel: str, observed_sha: str, existing: dict[str, 
     if prev is not None and prev.get("observed_sha256") == observed_sha:
         return base
     return f"{base}.{observed_sha[:8]}"
+
+
+def lab_records(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Every original read file of a release and its index, by local path."""
+    records: dict[str, dict[str, Any]] = {}
+    for entry in manifest["labs"]:
+        for part in ("", "index_"):
+            if entry[f"{part}local_path"] is not None:
+                records[entry[f"{part}local_path"]] = {
+                    "assay_id": entry["assay_id"],
+                    "remote_path": entry[f"{part}remote_path"],
+                    "sha256": entry[f"{part}sha256"],
+                    "bytes": entry[f"{part}bytes"],
+                }
+    return records
 
 
 def _plan_lab_records(
@@ -898,22 +811,7 @@ def _plan_lab_records(
     if not labs_synced:
         return prior_owned, prior_retained, prior_pending
 
-    desired: dict[str, dict[str, Any]] = {}
-    for entry in manifest["labs"]:
-        desired[entry["local_path"]] = {
-            "assay_id": entry["assay_id"],
-            "remote_path": entry["remote_path"],
-            "sha256": entry["sha256"],
-            "bytes": entry["bytes"],
-        }
-        if entry["index_local_path"] is not None:
-            desired[entry["index_local_path"]] = {
-                "assay_id": entry["assay_id"],
-                "remote_path": entry["index_remote_path"],
-                "sha256": entry["index_sha256"],
-                "bytes": entry["index_bytes"],
-            }
-
+    desired = lab_records(manifest)
     for rel, rec in sorted(desired.items()):
         check(root / rel, rec["sha256"], rec["bytes"])
 
@@ -934,17 +832,6 @@ def _plan_lab_records(
     if retire_map or (prune_labs and new_retained):
         pending = {"retire": retire_map, "prune": bool(prune_labs)}
     return desired, new_retained, pending
-
-
-def _prune_empty_parents(path: Path, root: Path) -> None:
-    cur = path.parent
-    resolved_root = root.resolve()
-    while cur.resolve() != resolved_root:
-        try:
-            cur.rmdir()
-        except OSError:
-            break
-        cur = cur.parent
 
 
 def _apply_pending_lab_cleanup(root: Path) -> None:
@@ -982,19 +869,15 @@ def _apply_pending_lab_cleanup(root: Path) -> None:
             if prune_labs:
                 remove(live_path, prune_to=root)
             else:
-                with regular(live_path) as src:
+                with live_path.open("rb") as src:
                     observed_sha = hashlib.file_digest(src, "sha256").hexdigest()
                     observed_size = os.fstat(src.fileno()).st_size
                 damaged = observed_sha != rec["sha256"]
-                retained_rel = _retained_slot(root, rel, observed_sha, new_retained)
+                retained_rel = retained_slot(root, rel, observed_sha, new_retained)
                 retained_path = root / retained_rel
-                mkdir(retained_path.parent)
-                with directory(live_path.parent) as src_fd, directory(retained_path.parent) as dst_fd:
-                    os.replace(live_path.name, retained_path.name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
-                    os.chmod(retained_path.name, 0o400, dir_fd=dst_fd)
-                    sync(dst_fd)
-                    sync(src_fd)
-                _prune_empty_parents(live_path, root)
+                rename(live_path, retained_path)
+                os.chmod(retained_path, 0o400)
+                prune_empty_parents(live_path, root)
                 new_retained[retained_rel] = {
                     "original_path": rel,
                     "expected_sha256": rec["sha256"],
@@ -1017,6 +900,25 @@ def _apply_pending_lab_cleanup(root: Path) -> None:
             state["retained_labs"] = new_retained
             state["pending_lab_cleanup"] = None
             put(state_path(root), encode(state, wire=True), mode=0o600)
+
+
+def record_labs(
+    root: Path,
+    manifest: dict[str, Any],
+    *,
+    prune_labs: bool,
+    extra_retained: dict[str, dict[str, Any]],
+) -> None:
+    """Commit a lab-only sync. The installed results generation stays as it is."""
+    with control_lock(root):
+        state = load_local_state(root)
+        require(state is not None, "missing .genome-sync/state.json")
+        assert state is not None
+        state["owned_labs"], state["retained_labs"], state["pending_lab_cleanup"] = _plan_lab_records(
+            root, manifest, state, labs_synced=True, prune_labs=prune_labs, extra_retained=extra_retained
+        )
+        put(state_path(root), encode(state, wire=True), mode=0o600)
+    _apply_pending_lab_cleanup(root)
 
 
 def activate_generation(
@@ -1065,17 +967,7 @@ def activate_generation(
     instant(now)
 
     with control_lock(root):
-        prior_raw, prior_current = load_local_current(
-            root, pubkeys=resolved, expected_donor_id=donor_id, allow_untrusted_prior=True
-        )
-        floor = load_floor(donor_id)
-        wire.check_current_transition(
-            current,
-            raw_current,
-            prior_current=prior_current,
-            prior_raw=prior_raw,
-            floor=floor,
-        )
+        floor = check_transition(root, raw_current, current, pubkeys=resolved)
         wire.check_manifest_withdrawal_floor(manifest, floor)
         prior_state = load_local_state(root)
         if prior_state is not None:
@@ -1100,25 +992,24 @@ def activate_generation(
             else:
                 staging_local = gens_root / f".install-{prefix}-{os.getpid()}"
                 if staging_local.exists():
-                    _remove_readonly_tree(staging_local)
+                    remove_tree(staging_local)
                 shutil.copytree(staged_gen_dir, staging_local, symlinks=False)
                 os.replace(staging_local, target_dir)
-                _remove_readonly_tree(staged_gen_dir)
+                remove_tree(staged_gen_dir)
             _chmod_readonly_tree(target_dir)
-            with directory(gens_root) as gfd:
-                sync(gfd)
+            sync_dir(gens_root)
 
-        if target_dir.exists() or target_dir.is_symlink():
+        if exists(target_dir):
             if staged_gen_dir.resolve() == target_dir.resolve():
                 # Already-installed immutable (0o555) generation: verify manifest in place, do not write.
                 check(target_dir / "manifest.json", active_sha)
             elif is_generation_intact(root, prefix, manifest, active_sha):
-                _remove_readonly_tree(staged_gen_dir)
+                remove_tree(staged_gen_dir)
             else:
                 # Repair damaged/incomplete active generation directory atomically.
                 damaged_backup = gens_root / f".damaged-{prefix}-{os.getpid()}"
                 if damaged_backup.exists():
-                    _remove_readonly_tree(damaged_backup)
+                    remove_tree(damaged_backup)
                 os.replace(target_dir, damaged_backup)
                 try:
                     _install_from_staged()
@@ -1126,7 +1017,7 @@ def activate_generation(
                     if not target_dir.exists() and damaged_backup.exists():
                         os.replace(damaged_backup, target_dir)
                     raise
-                _remove_readonly_tree(damaged_backup)
+                remove_tree(damaged_backup)
         else:
             _install_from_staged()
 
@@ -1204,7 +1095,7 @@ def reclaim_generations(root: Path, *, prune_retained: bool = False) -> list[str
     root = root.resolve()
     removed: list[str] = []
     try:
-        with gc_lock(root, nonblocking=True), control_lock(root):
+        with gc_lock(root), control_lock(root):
             state = load_local_state(root)
             if state is None:
                 return []
@@ -1212,23 +1103,15 @@ def reclaim_generations(root: Path, *, prune_retained: bool = False) -> list[str
             owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
             gens_root = root / GENERATIONS_DIR
             candidates: set[str] = set(owned)
-            if gens_root.is_dir() and not gens_root.is_symlink():
-                with directory(gens_root) as gfd:
-                    for name in os.listdir(gfd):
-                        if _GEN_PREFIX_RE.fullmatch(name):
-                            candidates.add(name)
+            if gens_root.is_dir():
+                candidates.update(name for name in os.listdir(gens_root) if _GEN_PREFIX_RE.fullmatch(name))
             for prefix in sorted(candidates):
-                _validate_gen_prefix(prefix)
-                if prefix == keep_prefix:
-                    continue
-                target = gens_root / prefix
-                if target.exists() and not target.is_symlink():
-                    require(target.parent.resolve() == gens_root.resolve(), "generation path escaped generations/")
-                    _remove_readonly_tree(target)
+                if prefix != keep_prefix and exists(gens_root / prefix):
+                    remove_tree(gens_root / prefix)
                     removed.append(prefix)
 
             updated_owned = [
-                p for p in owned if p == keep_prefix or (gens_root / p).exists()
+                p for p in owned if p == keep_prefix or exists(gens_root / p)
             ]
             retained = dict(state.get("retained_labs", {}))
             if prune_retained:
@@ -1241,9 +1124,8 @@ def reclaim_generations(root: Path, *, prune_retained: bool = False) -> list[str
                 state["owned_generations"] = updated_owned
                 state["retained_labs"] = retained
                 put(state_path(root), encode(state, wire=True), mode=0o600)
-    except OSError as exc:
-        if exc.errno not in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}:
-            raise
+    except BlockingIOError:
+        pass  # Another process is reclaiming the same folder.
     _apply_pending_lab_cleanup(root)
     return removed
 
@@ -1316,7 +1198,7 @@ def _check_control_and_manifest(
         update_available = True
 
     gen_dir = generation_dir(root, local_prefix)
-    require(gen_dir.is_dir() and not gen_dir.is_symlink(), "active generation directory missing")
+    require(gen_dir.is_dir(), "active generation directory missing")
     raw_manifest = read(gen_dir / "manifest.json", local_sha)
     _, manifest, _ = wire.verify_manifest(
         raw_manifest,
@@ -1344,27 +1226,11 @@ def check_currency(
         root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
     )
     db_path = gen_dir / DB
-    try:
-        db_st = db_path.lstat()
-    except FileNotFoundError as exc:
-        raise Refused("active genome.duckdb missing") from exc
-    require(
-        stat.S_ISREG(db_st.st_mode)
-        and not stat.S_ISLNK(db_st.st_mode)
-        and db_st.st_size == files_by_logical[DB]["bytes"],
-        "active genome.duckdb missing or size mismatch",
-    )
-    rep_path = root / REPORT
-    try:
-        rep_st = rep_path.lstat()
-    except FileNotFoundError as exc:
-        raise Refused("donor_report.txt missing") from exc
-    require(
-        stat.S_ISREG(rep_st.st_mode)
-        and not stat.S_ISLNK(rep_st.st_mode)
-        and rep_st.st_size == files_by_logical[REPORT]["bytes"],
-        "donor_report.txt missing or size mismatch",
-    )
+    for path, name in ((db_path, DB), (root / REPORT, REPORT)):
+        require(
+            path.is_file() and path.stat().st_size == files_by_logical[name]["bytes"],
+            f"{name} missing or size mismatch",
+        )
     return {
         "donor_id": current["donor_id"],
         "status": state["status"],

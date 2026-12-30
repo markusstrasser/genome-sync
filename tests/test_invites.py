@@ -1,20 +1,18 @@
-"""B2-only invitation, Grant pubkey pinning, and PTY enrollment tests."""
+"""B2-only invitations, pinned operator keys and donor activation."""
 
 import base64
 import hashlib
-import io
 import json
 import os
-from pathlib import Path
+import sys
+from dataclasses import replace
 
 import pexpect
 import pytest
-from conftest import TEST_PUBKEYS, publish_generation
+from conftest import TEST_PUBKEYS, run_cli
 
-from genome_sync import enrollment, invites
+from genome_sync import config, invites, store, sync
 from genome_sync.invites import Grant, Refused
-from genome_sync.storage import Corrupt, sha
-from genome_sync.transaction import reuse_files
 
 GRANT = Grant("tester", "test-key-id", "not-a-real-application-key")
 SECOND = Grant("tester", "second-id", "second-fake-key")
@@ -263,45 +261,6 @@ def test_refuse_broad_or_unusable_access_at_issuance_and_on_device(cloud, change
         invites.verify_scope(GRANT)
 
 
-def test_decline_untrusted_store_before_redemption(cloud, monkeypatch):
-    monkeypatch.setattr(enrollment, "secret", lambda _: pytest.fail("asked for a code"))
-    with pytest.raises(Refused):
-        enrollment.enroll(object(), "profile", "")
-
-
-class Store:
-    def __init__(self):
-        self.values = {}
-
-    def get_password(self, service, name):
-        return self.values.get((service, name))
-
-    def set_password(self, service, name, value):
-        self.values[service, name] = value
-
-    def delete_password(self, service, name):
-        del self.values[service, name]
-
-
-def test_resume_if_b2_check_fails_and_do_not_replace_other_profile(cloud, monkeypatch):
-    code, _ = cloud.issue()
-    store = Store()
-    monkeypatch.setattr(enrollment, "secure", lambda _: True)
-    with pytest.raises(Refused, match="No pending setup"):
-        enrollment.enroll(store, "profile", "", resume_only=True)
-    monkeypatch.setattr(enrollment, "secret", lambda _: code)
-    monkeypatch.setattr(enrollment, "verify_scope", lambda _: (_ for _ in ()).throw(OSError("outage")))
-    with pytest.raises(OSError):
-        enrollment.enroll(store, "profile", "")
-    monkeypatch.setattr(enrollment, "secret", lambda _: pytest.fail("second code"))
-    cloud.now += 120 * 3600
-    monkeypatch.setattr(enrollment, "verify_scope", invites.verify_scope)
-    with pytest.raises(Refused, match="another profile"):
-        enrollment.enroll(store, "profile", "other")
-    monkeypatch.setattr("builtins.input", lambda: "")
-    assert enrollment.enroll(store, "profile", "", replace=True) == GRANT
-
-
 def test_substitution_and_redirect_are_refused(cloud, monkeypatch):
     code, _ = cloud.issue()
     monkeypatch.setattr(invites, "request", lambda *a, **kw: (200, b"damaged"))
@@ -310,148 +269,6 @@ def test_substitution_and_redirect_are_refused(cloud, monkeypatch):
     monkeypatch.setattr(invites, "request", lambda *a, **kw: (302, b""))
     with pytest.raises(Refused, match="unavailable"):
         invites.redeem(code)
-
-
-@pytest.mark.parametrize("choice", ["", "r"])
-def test_private_terminal_first_download_and_repeat(cloud, fake_genome_sync, tmp_path, choice):
-    """End-to-end PTY enrollment (zero GENOME_SYNC_OPERATOR_KEYS env!), first download, and Gen-2 repeat sync."""
-    client = fake_genome_sync
-    remote_root = Path(client.environment["FAKE_B2_ROOT"])
-    cloud.token = "T" * 612
-    pinned_grant = Grant(GRANT.donor, GRANT.key_id, GRANT.application_key, pubkeys=TEST_PUBKEYS)
-    code, _ = cloud.issue(pinned_grant)
-    assert 880 <= len(code) <= invites.MAX_CODE
-    blob = tmp_path / "offline-invitation"
-    blob.write_text(json.dumps({"objects": {k: v.decode() for k, v in cloud.objects.items()},
-                                "permissions": cloud.permissions}))
-    tools = Path(client.environment["PATH"].split(os.pathsep)[0])
-    shim = tools / "python-for-fixture"
-    shim.write_text("""#!/bin/bash
-if [ "$3" = genome_sync.enrollment ]; then
-    exec "$REAL_PYTHON" -I "$FIXTURE" "$@"
-fi
-exec "$REAL_PYTHON" "$@"
-""")
-    shim.chmod(0o700)
-    bash = tools / "bash"
-    bash.write_text('#!/bin/bash\nexport REAL_PYTHON="$GENOME_SYNC_PYTHON"\nexport GENOME_SYNC_PYTHON="$SHIM"\nexec /bin/bash "$@"\n')
-    bash.chmod(0o700)
-    fixtures = tmp_path / "offline.py"
-    fixtures.write_text(r'''
-import sys, os, json
-from pathlib import Path
-sys.path.insert(0, os.environ["TESTS"])
-from test_invites import enrollment, invites, Storage, Store
-class FakeStore(Store):
-    def __init__(self):
-        super().__init__()
-        self.file = Path(os.environ["MOCK_KEYCHAIN"])
-        if self.file.exists():
-            self.values = {(enrollment.PENDING, k): v for k, v in json.loads(self.file.read_text()).items()}
-    def save(self):
-        self.file.write_text(json.dumps({k: v for (_, k), v in self.values.items()}))
-store = FakeStore()
-cloud = Storage()
-data = json.loads(Path(os.environ["OFFLINE_STORAGE"]).read_text())
-cloud.objects = {k: v.encode() for k, v in data["objects"].items()}
-cloud.permissions = data["permissions"]
-invites.request = cloud.request
-invites.time = type("Clock", (), {"time": lambda: cloud.now})
-enrollment.keyring.get_keyring = lambda: store
-enrollment.secure = lambda _: True
-sys.argv = sys.argv[3:]
-try:
-    enrollment.main()
-finally:
-    store.save()
-''')
-    env = dict(
-        client.environment,
-        FIXTURE=str(fixtures),
-        TESTS=str(Path(__file__).parent.absolute()),
-        MOCK_KEYCHAIN=str(tmp_path / "mock-secure"),
-        SHIM=str(shim),
-        OFFLINE_STORAGE=str(blob),
-    )
-    # BLOCK 1: exercise real enrolled operator-keys.json without any env-var crutch!
-    env.pop("GENOME_SYNC_OPERATOR_KEYS", None)
-    transcript = io.StringIO()
-
-    def start():
-        p = pexpect.spawn(str(client.command), [], env=env, encoding="utf-8", timeout=45)
-        p.logfile_read = transcript
-        return p
-
-    first = start()
-    first.expect_exact("Activation code (hidden): ")
-    if choice:
-        first.send(code[:60] + "\n" + code[60:] + "\n")
-        first.expect_exact("Copy the full code")
-        first.expect_exact("Activation code (hidden): ")
-    first.sendline(code)
-    first.expect_exact("Save your genome data where?")
-    first.sendline(str(client.destination))
-    assert first.expect_exact(["Download everything", "Apply this verified update?"], timeout=15) == 0
-    first.sendline("n")
-    first.expect(pexpect.EOF)
-    first.close()
-    assert first.exitstatus == 0 and not client.config_file.exists()
-
-    blob.write_text(json.dumps({"objects": {}, "permissions": {}}))
-    resumed = start()
-    resumed.expect_exact("Resuming setup with saved access")
-    resumed.expect_exact("Save your genome data where?")
-    resumed.sendline(str(client.destination))
-    assert resumed.expect_exact(["Download everything", "Apply this verified update?"], timeout=15) == 0
-    resumed.sendline(choice)
-    if choice:
-        resumed.expect_exact("Apply this verified update?")
-        resumed.sendline("")
-    resumed.expect(pexpect.EOF)
-    resumed.close()
-    assert resumed.exitstatus == 0, transcript.getvalue()
-    assert "Report:" in transcript.getvalue()
-    assert code[:60] not in transcript.getvalue() and code[60:] not in transcript.getvalue()
-    assert json.loads(client.config_file.read_bytes())["only"] == ("results" if choice else "")
-    enrolled_keys_file = Path(env["XDG_CONFIG_HOME"]) / "genome-sync" / "operator-keys.json"
-    assert enrolled_keys_file.is_file() and (enrolled_keys_file.stat().st_mode & 0o777) == 0o600
-    assert json.loads(enrolled_keys_file.read_bytes()) == TEST_PUBKEYS
-    for path in client.payloads:
-        assert (client.destination / path).exists() == (not choice)
-    assert json.loads((tmp_path / "mock-secure").read_text()) == {}
-    log = Path(env["XDG_STATE_HOME"]) / "genome-sync" / "sync.log"
-    for sensitive in (code, GRANT.application_key, GRANT.key_id):
-        assert sensitive not in transcript.getvalue() + log.read_text() + client.config_file.read_text()
-
-    env["FAKE_B2_DOWNLOAD_LOG"] = str(tmp_path / "again")
-    if not choice:
-        publish_generation(
-            remote_root,
-            donor=client.donor,
-            generation=2,
-            control_seq=2,
-            labs={
-                "labs/sr_1/reads.cram": (
-                    "sr_1",
-                    client.payloads["labs/sr_1/reads.cram"],
-                    client.payloads["labs/sr_1/reads.cram.crai"],
-                )
-            },
-        )
-    repeated = start()
-    if choice:
-        repeated.expect_exact("What should be synced?")
-        repeated.sendline("")
-    repeated.expect_exact("Apply this verified update?")
-    repeated.sendline("")
-    repeated.expect_exact("Sync complete.")
-    repeated.expect(pexpect.EOF)
-    repeated.close()
-    assert repeated.exitstatus == 0
-    requested = (tmp_path / "again").read_text()
-    assert not any(path in requested for path in client.payloads)
-    if not choice:
-        assert "since your last visit" in transcript.getvalue()
 
 
 def test_operator_prints_verified_code_only_and_reports_expiry(cloud, monkeypatch, capsys, tmp_path):
@@ -493,187 +310,160 @@ def test_failed_readback_never_prints_code(cloud, monkeypatch, capsys, tmp_path)
     assert not output.out and "readback" in output.err
 
 
-def test_b2_renewal_without_pubkeys_preserves_existing_operator_keys(cloud, fake_genome_sync, tmp_path):
-    """BLOCK 2: `genome-sync activate` with an invitation omitting pubkeys MUST NOT delete operator-keys.json."""
-    import subprocess
-
-    client = fake_genome_sync
-    # Issue a renewal grant with pubkeys=None (legacy/keyless renewal invitation)
-    code, _ = cloud.issue(GRANT)
-    blob = tmp_path / "renew-invitation"
-    blob.write_text(json.dumps({"objects": {k: v.decode() for k, v in cloud.objects.items()},
-                                "permissions": cloud.permissions}))
-    tools = Path(client.environment["PATH"].split(os.pathsep)[0])
-    shim = tools / "python-for-renew"
-    shim.write_text("""#!/bin/bash
-if [ "$3" = genome_sync.enrollment ]; then
-    exec "$REAL_PYTHON" -I "$FIXTURE" "$@"
-fi
-exec "$REAL_PYTHON" "$@"
-""")
-    shim.chmod(0o700)
-    bash = tools / "bash"
-    bash.write_text('#!/bin/bash\nexport REAL_PYTHON="$GENOME_SYNC_PYTHON"\nexport GENOME_SYNC_PYTHON="$SHIM"\nexec /bin/bash "$@"\n')
-    bash.chmod(0o700)
-    fixtures = tmp_path / "offline_renew.py"
-    fixtures.write_text(r'''
-import sys, os, json
-from pathlib import Path
-sys.path.insert(0, os.environ["TESTS"])
-from test_invites import enrollment, invites, Storage, Store
-class FakeStore(Store):
-    def __init__(self):
-        super().__init__()
-        self.file = Path(os.environ["MOCK_KEYCHAIN"])
-        if self.file.exists():
-            self.values = {(enrollment.PENDING, k): v for k, v in json.loads(self.file.read_text()).items()}
-    def save(self):
-        self.file.write_text(json.dumps({k: v for (_, k), v in self.values.items()}))
-store = FakeStore()
-cloud = Storage()
-data = json.loads(Path(os.environ["OFFLINE_STORAGE"]).read_text())
-cloud.objects = {k: v.encode() for k, v in data["objects"].items()}
-cloud.permissions = data["permissions"]
-invites.request = cloud.request
-invites.time = type("Clock", (), {"time": lambda: cloud.now})
-enrollment.keyring.get_keyring = lambda: store
-enrollment.secure = lambda _: True
-sys.argv = sys.argv[3:]
-try:
-    enrollment.main()
-finally:
-    store.save()
-''')
-    env = dict(
-        client.environment,
-        FIXTURE=str(fixtures),
-        TESTS=str(Path(__file__).parent.absolute()),
-        MOCK_KEYCHAIN=str(tmp_path / "mock-secure"),
-        SHIM=str(shim),
-        OFFLINE_STORAGE=str(blob),
-    )
-    env.pop("GENOME_SYNC_OPERATOR_KEYS", None)
-    # Seed existing enrolled operator-keys.json (0o600 inside private 0o700 config dir)
-    cfg_dir = Path(env["XDG_CONFIG_HOME"]) / "genome-sync"
-    cfg_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(cfg_dir, 0o700)
-    key_file = cfg_dir / "operator-keys.json"
-    key_file.write_text(json.dumps(TEST_PUBKEYS, sort_keys=True), encoding="utf-8")
-    os.chmod(key_file, 0o600)
-
-    # Run `genome-sync activate` (ENROLL=replace) with the keyless renewal code
-    p = pexpect.spawn(str(client.command), ["activate"], env=env, encoding="utf-8", timeout=45)
-    p.expect_exact("Activation code (hidden): ")
-    p.sendline(code)
-    p.expect_exact("Save your genome data where?")
-    p.sendline(str(client.destination))
-    p.expect_exact("Download everything")
-    p.sendline("")
-    p.expect(pexpect.EOF)
-    p.close()
-    assert p.exitstatus == 0
-
-    # Existing operator-keys.json MUST still exist, and offline verify + query MUST work without env keys!
-    assert key_file.is_file() and json.loads(key_file.read_bytes()) == TEST_PUBKEYS
-    ver = subprocess.run(
-        [str(client.command), "local", "verify", str(client.destination)],
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert ver.returncode == 0, ver.stdout + ver.stderr
-    q = subprocess.run(
-        [str(client.command), "query", str(client.destination)],
-        input="SELECT claim_id FROM clinical_findings",
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert q.returncode == 0, q.stdout + q.stderr
+PINNED = Grant(GRANT.donor, GRANT.key_id, GRANT.application_key, pubkeys=TEST_PUBKEYS)
 
 
-def test_replacement_cannot_lose_pending_grant(cloud, monkeypatch):
-    store = Store()
-    monkeypatch.setattr(enrollment, "secure", lambda _: True)
-    code, _ = cloud.issue()
-    monkeypatch.setattr(enrollment, "secret", lambda _: code)
-    assert enrollment.enroll(store, "profile", "") == GRANT
-    saved = store.values.copy()
+@pytest.fixture
+def donor_env(fake_genome_sync, monkeypatch):
+    """A donor computer that knows no operator keys before activation."""
+    fake_genome_sync.environment.pop("GENOME_SYNC_OPERATOR_KEYS")
+    monkeypatch.setenv("XDG_CONFIG_HOME", fake_genome_sync.environment["XDG_CONFIG_HOME"])
+    return fake_genome_sync
+
+
+def activate(client, code, *args, env=None):
+    return run_cli(client, "activate", "--code-stdin", *args, stdin=code + "\n", env=env)
+
+
+def test_activate_then_sync_verify_query_and_gc(cloud, donor_env):
+    """The whole donor path, with nothing but the invitation code."""
+    client = donor_env
+    code, _ = cloud.issue(PINNED)
+    done = activate(client, code, "--dest", str(client.destination))
+    assert done.returncode == 0, done.stderr
+    for sensitive in (code, GRANT.key_id, GRANT.application_key):
+        assert sensitive not in done.stdout + done.stderr
+    assert client.config_file.stat().st_mode & 0o777 == 0o600
+    assert client.config_file.parent.stat().st_mode & 0o777 == 0o700
+    saved = config.load()
+    assert (saved.donor, saved.key_id, saved.application_key) == (GRANT.donor, GRANT.key_id, GRANT.application_key)
+    assert saved.destination == str(client.destination) and GRANT.application_key not in repr(saved)
+    assert not client.destination.exists()  # activation downloads nothing
+
+    for command in (["sync"], ["pull", "--yes"], ["--only", "results"], []):
+        run = run_cli(client, *command)
+        assert run.returncode == 0 and "Sync complete" in run.stdout, run.stdout + run.stderr
+        assert GRANT.application_key not in run.stdout + run.stderr
+    for path, data in client.payloads.items():
+        assert (client.destination / path).read_bytes() == data
+    folder = str(client.destination)
+    assert json.loads(run_cli(client, "local", "verify", folder).stdout)["generation"] == 1
+    answer = run_cli(client, "query", folder, stdin="SELECT count(*) AS n FROM claims")
+    assert json.loads(answer.stdout)["rows"] == [{"n": 1}]
+    assert run_cli(client, "local", "gc", folder).returncode == 0
+
+
+def test_renewal_keeps_enrolled_keys_folder_and_choice(cloud, donor_env):
+    client = donor_env
     code, _ = cloud.issue(SECOND)
-    monkeypatch.setattr("builtins.input", lambda: "n")
-    cloud.data_scope["namePrefix"] = None
-    with pytest.raises(Refused):
-        enrollment.enroll(store, "profile", "tester", replace=True)
-    assert store.values == saved
-    cloud.data_scope = scope()
-    original = store.set_password
+    refused = activate(client, code)
+    assert refused.returncode == 1 and "no pinned operator keys" in refused.stderr
+    assert not client.config_file.exists()
 
-    def interrupt(service, account, value):
-        original(service, account, value)
-        if SECOND.application_key in value:
-            raise OSError("interrupted")
-
-    monkeypatch.setattr(store, "set_password", interrupt)
-    with pytest.raises(OSError):
-        enrollment.enroll(store, "profile", "tester", replace=True)
-    assert store.values == saved
+    first, _ = cloud.issue(PINNED)
+    assert activate(client, first, "--dest", str(client.destination)).returncode == 0
+    config.save(replace(config.load(), only="results"))
+    assert activate(client, code).returncode == 0
+    saved = config.load()
+    assert (saved.key_id, saved.only, saved.destination) == (SECOND.key_id, "results", str(client.destination))
+    assert store.resolve_pubkeys() == TEST_PUBKEYS
+    run = run_cli(client, "sync")
+    assert run.returncode == 0 and "Original reads: skipped" in run.stdout, run.stderr
 
 
-def test_an_unrelated_folder_does_not_allow_reuse(tmp_path):
-    folder = tmp_path / "old"
-    state = folder / ".genome-sync"
-    state.mkdir(parents=True)
-    (state / "state.json").touch()
-    with pytest.raises(Refused, match="fresh empty"):
-        enrollment.bind_folder(tmp_path, folder, GRANT.key_id)
+def test_activation_never_changes_another_profile(cloud, donor_env):
+    client = donor_env
+    config.save(config.Config("someone-else", str(client.destination), "id", "key"))
+    before = client.config_file.read_bytes()
+    code, _ = cloud.issue(PINNED)
+    refused = activate(client, code)
+    assert refused.returncode == 1 and "another profile" in refused.stderr
+    assert client.config_file.read_bytes() == before
 
 
-def test_lost_local_copy_cannot_turn_into_an_unapproved_transfer(tmp_path):
-    root = tmp_path / "folder"
-    (root / "generations").mkdir(parents=True)
-    digest = sha(b"old")
-    queue = tmp_path / "todo.tsv"
-    row = f"reused-local\tunverified\t3\t{digest}\tremote\tgenerations/.staging-g1/new\tidentity\t3\t{digest}\tsource\n"
-    queue.write_text(row)
-    (root / "source").write_bytes(b"bad")
-    with pytest.raises(Corrupt, match="new estimate"):
-        reuse_files(root, tmp_path)
-    assert queue.read_text() == row and not (root / "generations/.staging-g1/new").exists()
-    (root / "source").write_bytes(b"old")
-    reuse_files(root, tmp_path)
-    assert not queue.read_bytes() and (root / "generations/.staging-g1/new").read_bytes() == b"old"
+@pytest.mark.parametrize("scope_change", [{"namePrefix": "tester2/"}, {"namePrefix": None}, {"capabilities": ["writeFiles"]}])
+def test_activation_refuses_access_beyond_the_donor_prefix(cloud, donor_env, scope_change):
+    code, _ = cloud.issue(PINNED)
+    cloud.data_scope = scope(**scope_change)
+    refused = activate(donor_env, code)
+    assert refused.returncode == 1 and "prefix" in refused.stderr
+    assert not donor_env.config_file.exists()
 
 
-def test_b1_invite_pubkeys_flow_and_offline_resolution(cloud, monkeypatch, capsys, tmp_path):
-    """B1: operator --pubkeys -> Grant -> enrollment 4th line -> private operator-keys.json."""
-    from conftest import TEST_PUBKEYS
+def test_a_failed_check_saves_nothing_and_the_code_works_again(cloud, donor_env, monkeypatch):
+    code, _ = cloud.issue(PINNED)
+    with monkeypatch.context() as patch:
+        patch.setattr(invites, "verify_scope", lambda _: (_ for _ in ()).throw(OSError("outage")))
+        failed = activate(donor_env, code)
+    assert failed.returncode == 1 and "same code again" in failed.stderr
+    assert not donor_env.config_file.exists()
+    assert activate(donor_env, code).returncode == 0
+    assert activate(donor_env, "GS1.truncated").returncode == 1
 
-    from genome_sync import wire
 
-    monkeypatch.setattr(invites.sys.stdout, "isatty", lambda: True)
-    key_file = tmp_path / "op-keys.json"
-    key_file.write_text(json.dumps(TEST_PUBKEYS), encoding="utf-8")
-    inputs = iter([GRANT.donor, GRANT.key_id, GRANT.application_key, *ISSUER])
-    monkeypatch.setattr(invites, "secret", lambda _: next(inputs))
-    invites.operator(["--pubkeys", f"@{key_file}"])
-    code = capsys.readouterr().out.splitlines()[-1]
-    redeemed = invites.redeem(code)
-    assert redeemed.pubkeys == TEST_PUBKEYS
+def test_activation_replaces_a_config_without_saved_access(cloud, donor_env):
+    """Clients before v5 kept access in the OS credential store. The folder and the choice carry over."""
+    client = donor_env
+    client.config_file.parent.mkdir(parents=True)
+    old = {"schema_version": "genome-sync-config/v4", "donor": GRANT.donor,
+           "destination": str(client.destination), "only": "", "exclude": "lab"}
+    client.config_file.write_text(json.dumps(old))
+    blocked = run_cli(client, "sync")
+    assert blocked.returncode == 1 and "genome-sync activate" in blocked.stderr
+    code, _ = cloud.issue(PINNED)
+    assert activate(client, code).returncode == 0
+    saved = config.load()
+    assert (saved.destination, saved.only, saved.key_id) == (str(client.destination), "results", GRANT.key_id)
 
-    # enrollment.main() emits 4th line JSON pubkeys
-    store = Store()
-    monkeypatch.setattr(enrollment, "secure", lambda _: True)
-    monkeypatch.setattr(enrollment.keyring, "get_keyring", lambda: store)
-    monkeypatch.setattr(enrollment, "secret", lambda _: code)
-    cfg = tmp_path / "cfg"
-    monkeypatch.setattr(enrollment.sys.stdin, "isatty", lambda: True)
-    monkeypatch.setattr(enrollment.sys.stderr, "isatty", lambda: True)
-    monkeypatch.setattr(enrollment.sys.stdout, "isatty", lambda: False)
-    monkeypatch.setattr(enrollment.sys, "argv", ["enrollment", "auto", str(cfg), ""])
-    enrollment.main()
-    lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 4
-    assert json.loads(lines[3]) == TEST_PUBKEYS
-    assert wire.validate_pubkeys(json.loads(lines[3])) == {k: bytes.fromhex(v) for k, v in TEST_PUBKEYS.items()}
+    client.config_file.write_text("{broken")
+    assert run_cli(client, "sync").returncode == 1
+    assert activate(client, code, "--dest", str(client.destination)).returncode == 0
+    assert config.load().key_id == GRANT.key_id
+
+
+@pytest.mark.parametrize("answer, expected", [("", ""), ("r", "results"), ("n", None)])
+def test_first_run_prompts_activate_and_choose(cloud, donor_env, monkeypatch, answer, expected):
+    """Plain `genome-sync` on a new computer: code, folder, size check, download."""
+    client = donor_env
+    code, _ = cloud.issue(PINNED)
+    codes = iter([code[:60], code])
+    monkeypatch.setattr(invites, "secret", lambda _: next(codes))
+    monkeypatch.setattr(sync, "interactive", lambda: True)
+    asked = []
+
+    def reply(question):
+        asked.append(question)
+        return answer
+
+    monkeypatch.setattr("builtins.input", reply)
+    client.environment["HOME"] = str(client.destination.parent)
+    run = run_cli(client)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "Copy the full code" in run.stderr
+    assert any("Results only" in question for question in asked)
+    root = client.destination.parent / "Genome"
+    saved = config.load()
+    assert saved.destination == str(root)
+    if expected is None:
+        assert "Cancelled" in run.stdout and not (root / "donor_report.txt").exists()
+        return
+    assert saved.only == expected
+    assert all((root / path).exists() == (expected == "") for path in client.payloads)
+
+
+def test_hidden_prompt_in_a_real_terminal(tmp_path):
+    """The code is not echoed, and Ctrl-C leaves no configuration."""
+    env = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path), "GENOME_SYNC_NO_SELF_UPDATE": "1"}
+    child = pexpect.spawn(sys.executable, ["-P", "-m", "genome_sync"], env=env, encoding="utf-8", timeout=30)
+    try:
+        child.expect_exact("Activation code (hidden): ")
+        child.sendline("GS1.not-a-real-code")
+        child.expect_exact("Copy the full code")
+        assert "not-a-real-code" not in child.before
+        child.expect_exact("Activation code (hidden): ")
+        child.sendintr()
+        child.expect_exact("stopped")
+        child.expect(pexpect.EOF)
+    finally:
+        child.close(force=True)
+    assert child.exitstatus == 130 and not list(tmp_path.iterdir())

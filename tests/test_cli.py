@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 import shlex
 import shutil
@@ -8,12 +7,11 @@ import signal
 import subprocess
 import sys
 import time
-from importlib import resources
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import SETUP_KEYS, publish_generation, publish_withdrawal
+from conftest import SETUP_KEYS, publish_generation, publish_withdrawal, run_cli
 
 from genome_sync import cli, store
 
@@ -27,14 +25,8 @@ def _fake_uv(directory: Path, body: str) -> Path:
 
 
 def _sync(client, *args: str, fail: str | None = None, environment: dict[str, str] | None = None) -> None:
-    env = {**(environment or client.environment), **SETUP_KEYS}
-    proc = subprocess.run(
-        [str(client.command), "--yes", "-d", str(client.destination), *args, client.donor],
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    env = {**(environment or {}), **SETUP_KEYS}
+    proc = run_cli(client, "--yes", "-d", str(client.destination), *args, client.donor, env=env)
     if fail is None:
         assert proc.returncode == 0, proc.stdout + proc.stderr
     else:
@@ -107,8 +99,8 @@ def test_the_program_updates_itself_before_any_step_on_the_data(fake_genome_sync
             client,
             "--only",
             "results",
-            fail="could not capture",
-            environment={**client.environment, "FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "manifest.json"},
+            fail="manifest.json",
+            environment={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "manifest.json"},
         )
     elif state == "withdrawal":
         gen1_sha = store.load_local_state(root)["active_manifest_sha256"]
@@ -129,35 +121,33 @@ def test_the_program_updates_itself_before_any_step_on_the_data(fake_genome_sync
         store.state_path(root).write_bytes(b"{")
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
-    site, record, bin_dir = tmp_path / "site", tmp_path / "calls", Path(client.environment["PATH"].split(":")[0])
+    site, record, bin_dir = tmp_path / "site", tmp_path / "calls", tmp_path / "bin"
     shutil.copytree(Path(cli.__file__).parent, site / "genome_sync")
     (site / "genome_sync-0.dist-info").mkdir()
     (site / "genome_sync-0.dist-info/METADATA").write_text("Name: genome-sync\nVersion: 0\n")
     (site / "genome_sync-0.dist-info/direct_url.json").write_text('{"vcs_info": {"commit_id": "old"}}')
-    for name in ("uv", "uvx"):
-        (bin_dir / name).unlink()
     quoted_record = shlex.quote(str(record))
-    quoted_script = shlex.quote(str(site / "genome_sync/download-genome.sh"))
+    quoted_script = shlex.quote(str(site / "genome_sync/__main__.py"))
     _fake_uv(
         bin_dir,
         f"""echo "uv $*" >> {quoted_record}
 case "$*" in *--offline*)
   [ $(ps -o pgid= -p $$) != $(ps -o pgid= -p $PPID) ] && kill -INT $PPID || exit 1
   sleep 1
-  echo 'sh -c "kill -INT \\$\\$; echo Ctrl-C is dead"; echo "next version runs: $*"' > {quoted_script}; exit ;;
+  echo 'import signal, sys; assert signal.getsignal(signal.SIGINT) is signal.default_int_handler; print("next version runs:", *sys.argv[1:])' > {quoted_script}; exit ;;
 esac
 new="$UV_TOOL_DIR/genome-sync/lib/python3/site-packages/genome_sync-1.dist-info"
 mkdir -p "$new"; echo '{{"vcs_info": {{"commit_id": "new"}}}}' > "$new/direct_url.json"
 mkdir "$UV_TOOL_BIN_DIR"; printf '#!/bin/sh\\n[ "$*" = --help ]\\n' > "$UV_TOOL_BIN_DIR/genome-sync"; chmod 700 "$UV_TOOL_BIN_DIR/genome-sync\"""",
     )
-    (bin_dir / "uvx").write_text(f"#!/bin/bash\necho uvx >> {quoted_record}\nexit 1\n")
-    (bin_dir / "uvx").chmod(0o755)
+    environment = {**client.environment, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PYTHONPATH": str(site)}
+    environment.pop(cli.DISABLE_VARIABLE)
     run = subprocess.run(
         [sys.executable, "-c", "from genome_sync.cli import main; main()", "sync", "--yes"],
         check=False,
         text=True,
         capture_output=True,
-        env={**client.environment, "PYTHONPATH": str(site)},
+        env=environment,
         cwd=tmp_path,
     )
     assert run.stdout == "next version runs: sync --yes\n", run.stdout + run.stderr
@@ -193,9 +183,9 @@ printf '#!/bin/sh\\necho ImportError >&2; exit 1\\n' > "$UV_TOOL_BIN_DIR/genome-
 def test_ctrl_c_goes_on_with_the_installed_version(tmp_path: Path) -> None:
     site = tmp_path / "site"
     shutil.copytree(Path(cli.__file__).parent, site / "genome_sync")
-    (site / "genome_sync/download-genome.sh").write_text('echo "installed version runs: $*"\n')
     _fake_uv(tmp_path / "bin", "exec sleep 30")
     environment = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "PYTHONPATH": str(site)}
+    environment["XDG_CONFIG_HOME"] = str(tmp_path / "config")
     environment.pop(cli.DISABLE_VARIABLE, None)
     run = subprocess.Popen(
         [sys.executable, "-c", "from genome_sync.cli import main; main()", "sync"],
@@ -210,7 +200,9 @@ def test_ctrl_c_goes_on_with_the_installed_version(tmp_path: Path) -> None:
     time.sleep(0.5)
     os.killpg(run.pid, signal.SIGINT)
     out, err = run.communicate(timeout=20)
-    assert (out, err, run.returncode) == ("installed version runs: sync\n", "The installed version runs.\n", 0)
+    # The installed version goes on. It has no configuration here, so it says so and stops.
+    assert (out, err.splitlines()[0], run.returncode) == ("", "The installed version runs.", 1)
+    assert "Run genome-sync activate" in err
 
 
 def test_a_killed_download_leaves_the_command_alone(tmp_path: Path, capsys) -> None:
@@ -301,108 +293,26 @@ def test_donors_track_the_released_branch_not_main() -> None:
     assert not cli.SOURCE.endswith("@main")
 
 
-def test_bundled_client_is_the_checkout_resource() -> None:
-    checkout = Path(__file__).parents[1] / "src" / "genome_sync" / "download-genome.sh"
-    installed = resources.files("genome_sync").joinpath("download-genome.sh").read_bytes()
-    assert hashlib.sha256(installed).digest() == hashlib.sha256(checkout.read_bytes()).digest()
-
-
-def test_console_preserves_bash_exit_code() -> None:
+def test_help_version_and_errors_of_the_installed_command(tmp_path: Path) -> None:
     command = Path(os.environ["VIRTUAL_ENV"]) / "bin" / "genome-sync"
-    completed = subprocess.run(
-        [command, "--definitely-not-an-option"],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert completed.returncode == 1
-    assert "unknown option" in completed.stderr
+    environment = {**os.environ, "XDG_CONFIG_HOME": str(tmp_path), cli.DISABLE_VARIABLE: "1"}
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([command, *args], env=environment, text=True, capture_output=True, check=False)
+
+    shown = run("--help")
+    assert shown.returncode == 0 and "genome-sync activate" in shown.stdout
+    assert run("--version").stdout.startswith("genome-sync ")
+    unknown = run("--definitely-not-an-option")
+    assert unknown.returncode == 2 and "unrecognized arguments" in unknown.stderr
+    unset = run("sync")
+    assert unset.returncode == 1 and "Run genome-sync activate" in unset.stderr and "Traceback" not in unset.stderr
+    typo = run("synk")
+    assert typo.returncode == 1 and "genome-sync --help" in typo.stderr
 
 
-def test_console_hands_its_interpreter_to_the_engine(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_bash = fake_bin / "bash"
-    fake_bash.write_text(
-        "#!/usr/bin/python3\nimport os\nprint(os.environ.get('GENOME_SYNC_PYTHON', ''))\n",
-        encoding="utf-8",
-    )
-    fake_bash.chmod(0o700)
-    command = Path(os.environ["VIRTUAL_ENV"]) / "bin" / "genome-sync"
-    environment = os.environ.copy()
-    environment["PATH"] = str(fake_bin)
-    environment.pop("GENOME_SYNC_PYTHON", None)
-    completed = subprocess.run(
-        [command, "--help"], env=environment, text=True, capture_output=True, check=True
-    )
-    handed = Path(completed.stdout.strip())
-    assert handed.is_file()
-    version = subprocess.run(
-        [handed, "-c", "import sys; print(sys.version_info >= (3, 12))"],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert version.stdout.strip() == "True"
-
-
-def test_console_process_receives_signals_after_exec(tmp_path: Path) -> None:
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_bash = fake_bin / "bash"
-    fake_bash.write_text("#!/usr/bin/python3\nimport time\ntime.sleep(60)\n", encoding="utf-8")
-    fake_bash.chmod(0o700)
-    command = Path(os.environ["VIRTUAL_ENV"]) / "bin" / "genome-sync"
-    environment = os.environ.copy()
-    environment["PATH"] = str(fake_bin)
-    process = subprocess.Popen([command, "--help"], env=environment)
-    try:
-        time.sleep(0.2)
-        os.kill(process.pid, signal.SIGTERM)
-        assert process.wait(timeout=5) == -signal.SIGTERM
-    finally:
-        if process.poll() is None:
-            process.kill()
-
-
-def test_standalone_fake_tools_survive_child_process_exit(tmp_path: Path) -> None:
-    tests_dir = Path(__file__).resolve().parent
-    work = tmp_path / "standalone"
-    work.mkdir()
-    script = (
-        "import sys; from pathlib import Path; "
-        f"sys.path.insert(0, {str(tests_dir)!r}); "
-        "import conftest; "
-        f"conftest.make_fake_genome_sync(Path({str(work)!r}))"
-    )
-    subprocess.run([sys.executable, "-c", script], check=True)
-    for name in ("uv", "uvx", "sleep"):
-        tool = work / "bin" / name
-        assert tool.is_file() and not tool.is_symlink()
-    env = {"FAKE_B2_ROOT": str(work / "remote"), "PATH": "/usr/bin:/bin"}
-    uv_res = subprocess.run(
-        [work / "bin" / "uv", "run", "status", "unused1", "unused2"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "credential_present=true" in uv_res.stdout
-    uvx_res = subprocess.run(
-        [work / "bin" / "uvx", "b2", "account", "authorize"],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert uvx_res.returncode == 0
-    trap = subprocess.run(
-        [work / "bin" / "uv", "tool", "install"],
-        env={"FAKE_B2_ROOT": str(work / "remote"), "PATH": ""},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert trap.returncode == 1
-    assert "self-update forbidden" in trap.stderr
-    assert (work / "self-update-attempted").is_file()
+def test_no_bash_or_credential_store_is_left() -> None:
+    package = Path(cli.__file__).parent
+    assert not list(package.glob("*.sh"))
+    source = "".join(path.read_text(encoding="utf-8") for path in package.glob("*.py")).lower()
+    assert not [word for word in ("import keyring", "secretstorage", "o_nofollow", "dir_fd", "uvx") if word in source]

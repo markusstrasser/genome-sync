@@ -7,7 +7,6 @@ import http.client
 import json
 import os
 import re
-import stat
 import sys
 import time
 import warnings
@@ -20,7 +19,8 @@ from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .storage import BUCKET
+from .storage import BUCKET, mkdir
+from .wire import Refused as WireRefused
 
 RIGHTS = {"listBuckets", "listFiles", "readFiles"}
 ISSUER_RIGHTS = {"listBuckets", "writeFiles", "shareFiles"}
@@ -30,7 +30,7 @@ DEFAULT_HOURS = 72
 MAX_CODE = 900  # Leave room in a macOS terminal's canonical input line.
 
 
-class Refused(Exception):
+class Refused(WireRefused):
     """Safe to display without a traceback or upstream body."""
 
 
@@ -192,10 +192,7 @@ def _reserve(key_id, name, expires):
     folder = Path(state) / "genome-sync" / "issued"
     if not folder.is_absolute():
         raise Refused("Use an absolute private state directory.")
-    folder.mkdir(mode=0o700, exist_ok=True, parents=True)
-    info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise Refused("A private invitation receipt directory is required.")
+    mkdir(folder)
     path = folder / (hashlib.sha256(key_id.encode()).hexdigest() + ".json")
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

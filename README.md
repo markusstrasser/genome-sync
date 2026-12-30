@@ -9,18 +9,25 @@ uv tool install git+https://github.com/markusstrasser/genome-sync@released
 genome-sync
 ```
 
-Paste your time-limited activation code (`GS1....END`) into the hidden prompt. Credentials are stored in your operating system's credential store (macOS Keychain, Linux Secret Service, or KWallet; on headless Linux/WSL2 use `genome-sync --unlock`).
+Paste your time-limited activation code (`GS1....END`) into the hidden prompt, choose a folder and confirm the download. Run `genome-sync` again to resume or update.
+
+Your access is a B2 key that can only read your own delivery. It is saved with the folder in `~/.config/genome-sync/config.json` (or under `XDG_CONFIG_HOME`), readable only by your account (mode `0600`). The key is stored as plain text, so keep that file out of shared or published dotfiles and backups. A symlinked `~/.config` or `config.json` works.
 
 ## Commands
 
-- `genome-sync` / `genome-sync sync [--only results|lab] [--exclude results|lab] [--prune] [--dry-run]` — verify and synchronize signed deliveries from Backblaze B2.
+- `genome-sync` / `genome-sync sync` / `genome-sync pull [--only results|lab|all] [--exclude results|lab] [--prune] [--jobs 1..16] [--yes] [--dry-run]` — download, verify and activate the current signed delivery from Backblaze B2. Finished lab files survive an interruption.
+- `genome-sync activate [--dest FOLDER] [--code-stdin]` — redeem an invitation and save its access. A renewal keeps your folder and selection.
+- `genome-sync status` — show the saved setup and the local release.
+- `genome-sync destination <folder>` — use another existing folder. Moves no files.
 - `genome-sync query <folder> [--allow-dir DIR] [--max-age-hours HOURS] [--strict-open]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private `0700` spill storage (`2 GB`), and pre-/post-SQL currency and withdrawal checks (`--strict-open` adds full file SHA-256 + signed-table/view EXPLAIN verification):
   - Exit `0`: verified JSON `{"freshness": {...}, "rows": [...]}`.
   - Exit `2`: SQL syntax/binder/catalog/permission error (`Folder verification is intact; fix your SQL and retry.`).
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
 - `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection.
-- `genome-sync doctor` — offline check of the OS credential store.
+- `genome-sync doctor` — offline check of the configuration, folder, DuckDB and B2 library.
 - `genome-sync invite --pubkeys @operator-keys.json [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation carrying pinned operator public keys.
+
+For a one-off or recovery run, set `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_KEY`. Alone they replace the saved access for that run. With `genome-sync sync --dest <folder> <delivery-id>` no saved setup is needed. Neither form saves anything.
 
 ## Local Folder Layout
 
@@ -32,7 +39,7 @@ Paste your time-limited activation code (`GS1....END`) into the hidden prompt. C
   generations/g<N>-<sha12>/      # Immutable (0555/0444) active generation (genome.duckdb, manifest.json, report_items.json)
   labs/<assay_id>/               # Verified original lab reads (CRAM/BAM + index)
   _retained/                     # Removed/damaged original lab files kept until explicit --prune
-  .genome-sync/                  # Verbatim CURRENT.json, state.json, control.lock, gc.lock
+  .genome-sync/                  # Verbatim CURRENT.json, state.json, staged lab downloads, control.lock, gc.lock
 ```
 
 An external anti-rollback floor is maintained outside the synced folder at `~/.local/state/genome-sync/floors/<sha256(donor_id)>.json` (respecting `XDG_STATE_HOME`) to detect folder rollbacks and Time Machine restores.

@@ -65,7 +65,6 @@ def stage(work, revision):
     interpreter = os.path.relpath(python, (payload / BIN).parent)
     launcher(payload / BIN, f'"$here/{interpreter}" -I -c '
              "'from genome_sync.cli import main; main()'")
-    launcher(runtime / "bin/b2", '"$here/python3" -I -m b2._internal.b2v4')
     return payload, runtime
 
 
@@ -94,11 +93,11 @@ def smoke(work, archive, revision):
     check(revision, command, "--version")
     check("genome-sync activate", command, "--help")
     check("Read one SELECT", command, "query", "--help")
-    check("version 4.7.1 ", runtime / "bin/b2", "version")
+    check("ok      download: b2sdk 2.13.6", command, "doctor")
     check("--hours {24,72,120}", command, "invite", "--help")
     check("72", runtime / "bin/python3", "-I", "-c",
-          "import duckdb, keyring, backports.zstd, genome_sync.wire, genome_sync.store, genome_sync.query; "
-          "from genome_sync.enrollment import redeem; from genome_sync.invites import DEFAULT_HOURS; print(DEFAULT_HOURS)")
+          "import duckdb, b2sdk.v3, backports.zstd, genome_sync.wire, genome_sync.sync, genome_sync.query; "
+          "from genome_sync.invites import DEFAULT_HOURS; print(DEFAULT_HOURS)")
 
 
 def main():

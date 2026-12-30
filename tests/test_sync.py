@@ -1,0 +1,290 @@
+"""The pure-Python sync: B2 access, altered copies, saved setup, symlinks and interruptions."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from b2sdk.v3 import B2Api, B2HttpApiConfig, InMemoryAccountInfo, RawSimulator
+from conftest import SETUP_KEYS, TEST_PUBKEYS, publish_generation, run_cli
+
+from genome_sync import cli, config, store, sync, transaction
+from genome_sync.storage import BUCKET, REPORT, Refused
+
+
+@pytest.fixture
+def saved(fake_genome_sync, monkeypatch):
+    """A client that is already activated."""
+    for name in ("XDG_CONFIG_HOME", "XDG_STATE_HOME"):
+        monkeypatch.setenv(name, fake_genome_sync.environment[name])
+    config.save(config.Config("tester", str(fake_genome_sync.destination), "fake-id", "fake-key"))
+    return fake_genome_sync
+
+
+def remote_file(client, suffix: str) -> Path:
+    [path] = [p for p in (Path(client.environment["FAKE_B2_ROOT"]) / "tester").rglob("*") if p.name == suffix]
+    return path
+
+
+# --- the real B2 client, against the simulator that ships with b2sdk
+
+
+@pytest.fixture
+def b2(monkeypatch):
+    """A B2 account with two donors. Returns a function that makes a scoped key."""
+    import b2sdk.v3
+
+    simulator: list[RawSimulator] = []
+
+    def raw(http):
+        if not simulator:
+            simulator.append(RawSimulator(http))
+        return simulator[0]
+
+    settings = B2HttpApiConfig(_raw_api_class=raw)
+    owner = B2Api(InMemoryAccountInfo(), api_config=settings)
+    account_id, master_key = owner.session.raw_api.create_account()
+    owner.authorize_account(application_key_id=account_id, application_key=master_key, realm="production")
+    bucket = owner.create_bucket(BUCKET, "allPrivate")
+    for name, data in (("tester/CURRENT.json", b"mine"), ("tester/labs/x/r.cram", b"R" * 5000),
+                       ("tester2/CURRENT.json", b"other donor"), ("tester/large.json", b"L" * (17 << 20))):
+        bucket.upload_bytes(data, name)
+    monkeypatch.setattr(b2sdk.v3, "B2Api", lambda info, **options: B2Api(info, api_config=settings, **options))
+
+    def scoped(prefix: str) -> tuple[str, str]:
+        key = owner.create_key(["listBuckets", "listFiles", "readFiles"], "donor", bucket_ids=[bucket.id_], name_prefix=prefix)
+        return key.id_, key.application_key
+
+    return scoped
+
+
+def test_remote_reads_only_its_own_prefix(b2, tmp_path):
+    access = b2("tester/")
+    remote = sync.Remote("tester", *access, jobs=2)
+    assert remote.sizes() == {"CURRENT.json": 4, "labs/x/r.cram": 5000, "large.json": 17 << 20}
+    assert remote.read("CURRENT.json") == b"mine"
+    seen: list[int] = []
+    remote.fetch("labs/x/r.cram", tmp_path / "r", seen.append)
+    assert (tmp_path / "r").read_bytes() == b"R" * 5000 and seen[-1] == 5000
+
+    with pytest.raises(Refused, match="invalid large.json size"):
+        remote.read("large.json")
+    with pytest.raises(Refused, match="B2 failed while reading missing.json"):
+        remote.read("missing.json")
+    # The same key opens nothing of another donor.
+    other = sync.Remote("tester2", *access)
+    with pytest.raises(Refused, match="access denied"):
+        other.sizes()
+    with pytest.raises(Refused, match="access denied"):
+        sync.Remote("tester", access[0], "wrong-key")
+
+
+# --- altered copies
+
+
+@pytest.mark.parametrize("name", ["genome.duckdb.zst", "donor_report.txt", "report_items.json", "reads.cram", "manifest.json"])
+@pytest.mark.parametrize("change", ["flip", "truncate"])
+def test_an_altered_remote_copy_is_never_installed(saved, name, change):
+    path = remote_file(saved, name)
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] if change == "truncate" else data[:-1] + bytes([data[-1] ^ 1]))
+    run = run_cli(saved, "sync", "--yes")
+    assert run.returncode == 1 and "Traceback" not in run.stderr, run.stdout + run.stderr
+    assert not (saved.destination / REPORT).exists() and not (saved.destination / "labs").exists()
+    assert store.load_local_state(saved.destination)["status"] == "WAITING"
+
+    path.write_bytes(data)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert store.verify_local(saved.destination, pubkeys=TEST_PUBKEYS)["generation"] == 1
+
+
+@pytest.mark.parametrize("name", ["genome.duckdb", "donor_report.txt", "root report"])
+def test_an_altered_local_copy_fails_verify_and_the_next_sync_repairs_it(saved, name):
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    root = saved.destination
+    folder = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    path = root / REPORT if name == "root report" else folder / name
+    folder.chmod(0o700)
+    path.chmod(0o600)
+    data = path.read_bytes()
+    path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    failed = run_cli(saved, "local", "verify", str(root))
+    assert failed.returncode == 1 and "SHA-256 mismatch" in failed.stderr
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert run_cli(saved, "local", "verify", str(root)).returncode == 0
+    assert path.read_bytes() == data
+
+
+# --- the saved setup
+
+
+def test_symlinked_config_home_and_destination(saved, tmp_path):
+    """A dotfiles manager can own ~/.config, the config file or the data folder."""
+    base = Path(saved.environment["XDG_CONFIG_HOME"])
+    dotfiles = tmp_path / "dotfiles"
+    base.rename(dotfiles)
+    base.symlink_to(dotfiles)
+    real_file = tmp_path / "vault.json"
+    (dotfiles / "genome-sync/config.json").rename(real_file)
+    saved.config_file.symlink_to(real_file)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    saved.destination.symlink_to(drive)
+
+    run = run_cli(saved, "sync", "--yes")
+    assert run.returncode == 0, run.stderr
+    assert (drive / REPORT).is_file()
+    assert run_cli(saved, "local", "verify", str(saved.destination)).returncode == 0
+    assert run_cli(saved, "query", str(saved.destination), stdin="SELECT 1 AS ok").returncode == 0
+
+    other = tmp_path / "other"
+    other.mkdir()
+    assert run_cli(saved, "destination", str(other)).returncode == 0
+    assert saved.config_file.is_symlink() and base.is_symlink()
+    assert json.loads(real_file.read_bytes())["destination"] == str(other)
+    assert real_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_config_is_made_private_and_survives_a_failed_write(saved, monkeypatch):
+    saved.config_file.chmod(0o644)
+    before = config.load()
+    assert saved.config_file.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr("os.replace", lambda *_: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        config.save(config.Config("tester", "/elsewhere", "new", "new"))
+    assert config.load() == before and [p.name for p in saved.config_file.parent.iterdir()] == ["config.json"]
+
+
+def test_status_and_destination(saved, tmp_path):
+    shown = run_cli(saved, "status")
+    assert "release=not downloaded" in shown.stdout and "access=saved" in shown.stdout
+    assert "fake-key" not in shown.stdout + shown.stderr
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert "release=ACTIVE\ngeneration=1\n" in run_cli(saved, "status").stdout
+
+    missing = run_cli(saved, "destination", str(tmp_path / "missing"))
+    assert missing.returncode == 1 and "does not exist" in missing.stderr
+    config.save(config.Config("another", str(tmp_path), "id", "key"))
+    taken = run_cli(saved, "destination", str(saved.destination))
+    assert taken.returncode == 1 and "belongs to another donor" in taken.stderr
+
+
+def test_environment_keys_replace_saved_access_for_one_run(saved, monkeypatch):
+    used = []
+    original = cli.config.load
+
+    class Spy:
+        def __init__(self, donor, key_id, application_key, **_):
+            used.append((donor, key_id, application_key))
+            raise Refused("stop here")
+
+    def run(*args, env=None):
+        with monkeypatch.context() as patch:
+            patch.setattr("conftest.FakeRemote", Spy)
+            return run_cli(saved, *args, env=env)
+
+    before = saved.config_file.read_bytes()
+    run("sync")
+    run("sync", env=SETUP_KEYS)
+    run("sync", "--dest", str(saved.destination), "one-off", env=SETUP_KEYS)
+    keys = tuple(SETUP_KEYS.values())
+    assert used == [("tester", "fake-id", "fake-key"), ("tester", *keys), ("one-off", *keys)]
+    assert saved.config_file.read_bytes() == before and original() is not None
+    half = run("sync", env={"B2_APPLICATION_KEY_ID": "x"})
+    assert half.returncode == 1 and "set both" in half.stderr
+    bare = run("one-off")
+    assert bare.returncode == 1 and "needs B2_APPLICATION_KEY_ID" in bare.stderr
+    assert run("sync", "../escape", env=SETUP_KEYS).returncode == 1 and len(used) == 3
+
+
+def test_an_unmanaged_file_is_never_replaced(saved):
+    mine = saved.destination / "labs/sr_1/reads.cram"
+    mine.parent.mkdir(parents=True)
+    mine.write_bytes(b"my own file")
+    run = run_cli(saved, "sync", "--yes")
+    assert run.returncode == 1 and "not managed by genome-sync" in run.stderr
+    assert mine.read_bytes() == b"my own file"
+
+
+def test_more_workers_than_files(saved):
+    """Many parallel downloads each land in their own path, with plain progress lines."""
+    labs = {f"labs/sr_{n}/reads.bam": (f"sr_{n}", b"READS%d" % n * 50, b"INDEX%d" % n) for n in range(1, 4)}
+    assays = [{"assay_id": f"sr_{n}", "platform": "illumina_sr", "calls_sha256": str(n) * 64} for n in range(1, 4)]
+    publish_generation(Path(saved.environment["FAKE_B2_ROOT"]), labs=labs, assays=assays)
+    run = run_cli(saved, "sync", "--yes", "--jobs", "8")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "[9/9]" in run.stdout and "\r" not in run.stdout
+    assert all((saved.destination / rel).read_bytes() == data for rel, (_, data, _) in labs.items())
+    assert not transaction.staged_labs(saved.destination).exists()
+    again = run_cli(saved, "sync", "--yes")
+    assert "Changes: 0 new, 0 replaced, 9 unchanged" in again.stdout
+
+
+# --- interruptions
+
+
+def test_an_interrupt_while_downloads_are_queued_is_seen(monkeypatch):
+    """The first download may block before the last one is queued. Its thread must still be noticed."""
+    release = threading.Event()
+    monkeypatch.setattr(sync, "_fetch", lambda *_: release.wait(30))
+
+    class Plan:
+        def transfer_bytes(self):
+            return 1
+
+        @property
+        def downloads(self):
+            yield SimpleNamespace(rel="first"), Path("first")
+            raise KeyboardInterrupt
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            sync._download(None, Plan(), Path("."), 2)
+        assert sync.downloads_running()
+    finally:
+        release.set()
+    assert not sync.downloads_running(grace=30)
+
+STUCK = """
+import sys, time
+sys.path.insert(0, {tests!r})
+from conftest import FakeRemote
+from genome_sync import cli, sync
+class Stuck(FakeRemote):
+    def fetch(self, name, path, progress):
+        if name.endswith("genome.duckdb.zst"):
+            print("STUCK", flush=True)
+            time.sleep(60)
+        super().fetch(name, path, progress)
+sync.Remote = Stuck
+cli.main(["sync", "--yes"])
+"""
+
+
+@pytest.mark.parametrize("sig, code", [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
+def test_a_signal_stops_a_blocked_download_at_once(saved, sig, code):
+    """Python cannot interrupt B2 threads. The command must exit anyway, unlocked and clean."""
+    script = STUCK.format(tests=str(Path(__file__).parent))
+    process = subprocess.Popen([sys.executable, "-c", script], env=saved.environment, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert process.stdout is not None
+        assert any(line == "STUCK\n" for line in process.stdout)
+        started = time.monotonic()
+        os.kill(process.pid, sig)
+        _, err = process.communicate(timeout=20)
+    finally:
+        process.kill()
+    assert process.returncode == code and time.monotonic() - started < 15
+    assert "stopped" in err and "Traceback" not in err
+    # A blocked thread can leave one partial file behind. The next sync removes it.
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert not list((saved.destination / ".genome-sync").glob("download-*"))

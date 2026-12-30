@@ -5,28 +5,32 @@ import errno
 import fcntl
 import functools
 import hashlib
+import io
 import json
 import os
-import select
-import shlex
 import shutil
-import stat
+import signal
+import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import duckdb
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from genome_sync import wire
+from genome_sync import cli, sync, wire
 from genome_sync.changes import CHANGES_SCHEMA_VERSION
-from genome_sync.storage import DB, REPORT, encode, sha
+from genome_sync.storage import DB, REPORT, Refused, encode, sha
+
+# A shell's background job ignores Ctrl-C, and so would every client that a test starts.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 
 if sys.version_info >= (3, 14):
     from compression import zstd
@@ -66,7 +70,6 @@ GUARD_CTE = (
 
 SEEDS = pytest.StashKey[tuple[Path, str]]()
 WORKER_SEEDS = pytest.StashKey[Path]()
-FAKES = pytest.StashKey[Path]()
 CLEAN_EXIT = pytest.StashKey[bool]()
 _ACTIVE_CONFIG: pytest.Config | None = None
 
@@ -128,212 +131,57 @@ class FakeGenomeSync:
     payloads: dict[str, bytes]
 
 
-def _write_executable(path: Path, content: str) -> None:
-    path.write_text(content, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+class FakeRemote:
+    """Offline B2 double that serves the folder FAKE_B2_ROOT. Faults come from the environment."""
+
+    def __init__(self, donor: str, key_id: str, application_key: str, *, jobs: int = 1):
+        assert key_id and application_key
+        self.root = Path(os.environ["FAKE_B2_ROOT"])
+        self.donor = donor
+
+    def sizes(self) -> dict[str, int]:
+        base = self.root / self.donor
+        return {p.relative_to(base).as_posix(): p.stat().st_size for p in base.rglob("*") if p.is_file()}
+
+    def _object(self, name: str) -> Path:
+        if log := os.environ.get("FAKE_B2_DOWNLOAD_LOG"):
+            with open(log, "a") as handle:
+                print(name, file=handle)
+        suffix = os.environ.get("FAKE_B2_FAIL_DOWNLOAD_SUFFIX")
+        if (suffix and name.endswith(suffix)) or name not in self.sizes():
+            raise Refused(f"B2 failed while downloading {name}")
+        return self.root / self.donor / name
+
+    def read(self, name: str) -> bytes:
+        return self._object(name).read_bytes()
+
+    def fetch(self, name: str, path: Path, progress) -> None:
+        shutil.copyfile(self._object(name), path)
+        progress(path.stat().st_size)
+        swap = os.environ.get("FAKE_B2_SWAP_CURRENT_ON_DB_DOWNLOAD")
+        if swap and name.endswith("genome.duckdb.zst"):
+            shutil.copyfile(swap, self.root / self.donor / "CURRENT.json")
 
 
-FAKE_B2 = """import hashlib
-import json
-import os
-import shutil
-import sys
-from pathlib import Path
-
-BUCKET_PREFIX = "b2://computational-genomics/"
-
-
-def exact_path(root: Path, key: str) -> Path | None:
-    current = root
-    for part in key.split("/"):
+def run_cli(
+    client: FakeGenomeSync, *args: str, stdin: str = "", env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run one command in this process, against the offline B2 double."""
+    out, err, code = io.StringIO(), io.StringIO(), 0
+    with (
+        patch.dict(os.environ, {**client.environment, **(env or {})}, clear=True),
+        patch.object(sync, "Remote", FakeRemote),
+        patch.object(sys, "stdin", io.StringIO(stdin)),
+        redirect_stdout(out),
+        redirect_stderr(err),
+    ):
         try:
-            entries = os.listdir(current)
-        except OSError:
-            return None
-        if part not in entries:
-            return None
-        current = current / part
-    return current
-
-
-def parse_bucket_key(uri: str, *, allow_trailing_slash: bool) -> str:
-    if not uri.startswith(BUCKET_PREFIX):
-        raise SystemExit("fake uvx received the wrong bucket")
-    raw = uri.removeprefix(BUCKET_PREFIX)
-    key = raw[:-1] if allow_trailing_slash and raw.endswith("/") else raw
-    if not key or {"", ".", ".."} & set(key.split("/")):
-        raise SystemExit(f"fake B2 has no object with the key {raw!r}")
-    return key
-
-
-arguments = sys.argv[1:]
-try:
-    b2_index = arguments.index("b2")
-except ValueError:
-    raise SystemExit("fake uvx expected b2")
-arguments = arguments[b2_index + 1 :]
-remote_root = Path(os.environ["FAKE_B2_ROOT"])
-
-
-def pause(folder):
-    ready = Path(folder) / "ready"
-    if ready.exists():
-        with ready.open("wb") as signal:
-            ready.unlink()
-            signal.write(b"1")
-        with (Path(folder) / "resume").open("rb") as reply:
-            reply.read(1)
-
-
-if arguments == ["account", "authorize"]:
-    raise SystemExit(0)
-if arguments[:3] == ["ls", "--recursive", "--json"] and len(arguments) == 4:
-    key_prefix = parse_bucket_key(arguments[3], allow_trailing_slash=True)
-    base = exact_path(remote_root, key_prefix)
-    rows = []
-    if base is not None and base.is_dir():
-        for path in sorted(base.rglob("*")):
-            if not path.is_file():
-                continue
-            checksum = hashlib.sha1(usedforsecurity=False)
-            with path.open("rb") as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                    checksum.update(chunk)
-            relative = path.relative_to(remote_root).as_posix()
-            rows.append(
-                {
-                    "fileName": relative,
-                    "size": path.stat().st_size,
-                    "contentSha1": checksum.hexdigest(),
-                }
-            )
-    rows.extend(json.loads(os.environ.get("FAKE_B2_EXTRA_ROWS", "[]")))
-    if stall := os.environ.get("FAKE_B2_AFTER_LIST"):
-        pause(stall)
-    print(json.dumps(rows, sort_keys=True, separators=(",", ":")))
-    raise SystemExit(0)
-if arguments[:2] == ["file", "download"] and len(arguments) >= 4:
-    source_uri, destination = arguments[-2:]
-    key = parse_bucket_key(source_uri, allow_trailing_slash=False)
-    if log := os.environ.get("FAKE_B2_DOWNLOAD_LOG"):
-        with open(log, "a") as handle:
-            print(key, file=handle)
-    if (stall := os.environ.get("FAKE_B2_STALL")) and key.endswith("genome.duckdb.zst"):
-        pause(stall)
-    failure_suffix = os.environ.get("FAKE_B2_FAIL_DOWNLOAD_SUFFIX", "")
-    if failure_suffix and key.endswith(failure_suffix):
-        print("injected fake B2 download failure", file=sys.stderr)
-        raise SystemExit(9)
-    source = exact_path(remote_root, key)
-    if source is None or not source.is_file():
-        raise SystemExit(f"fake B2 has no object with the key {key!r}")
-    shutil.copyfile(source, destination)
-    swap_current = os.environ.get("FAKE_B2_SWAP_CURRENT_ON_DB_DOWNLOAD")
-    if swap_current and key.endswith("genome.duckdb.zst"):
-        donor_dir = remote_root / key.split("/", 1)[0]
-        shutil.copyfile(swap_current, donor_dir / "CURRENT.json")
-    raise SystemExit(0)
-raise SystemExit(f"unsupported fake b2 invocation: {arguments!r}")
-"""
-
-FAKE_UVX = """#!/bin/bash
-_exact_file() {
-  local cur="$1" key="$2" seg entry found
-  while [ "${cur%/}" != "$cur" ]; do cur="${cur%/}"; done
-  local IFS=/
-  shopt -s nullglob dotglob
-  set -f
-  local parts=($key)
-  set +f
-  for seg in "${parts[@]}"; do
-    found=0
-    for entry in "$cur"/*; do
-      if [ "$entry" = "$cur/$seg" ]; then
-        found=1
-        break
-      fi
-    done
-    [ "$found" -eq 1 ] || return 1
-    cur="$cur/$seg"
-  done
-  [ -f "$cur" ]
-}
-while [ $# -gt 0 ] && [ "$1" != b2 ]; do shift; done
-if [ "$1" = b2 ] && [ "${!FAKE_B2_*}" = FAKE_B2_ROOT ] && [ -n "${FAKE_B2_ROOT:-}" ]; then
-  if [ "$2" = account ] && [ "$3" = authorize ] && [ $# -eq 3 ]; then
-    exit 0
-  elif [ "$2" = file ] && [ "$3" = download ] && [ $# -ge 5 ]; then
-    source="${@: -2:1}"
-    dest="${@: -1:1}"
-    key="${source#b2://computational-genomics/}"
-    if [ "$key" != "$source" ]; then
-      case "/$key/" in
-        *//*|*/./*|*/../*) ;;
-        *)
-          root="$FAKE_B2_ROOT"
-          while [ "${root%/}" != "$root" ]; do root="${root%/}"; done
-          if _exact_file "$root" "$key"; then
-            exec /bin/cp -- "$root/$key" "$dest"
-          fi
-          ;;
-      esac
-    fi
-  fi
-fi
-"""
-
-FAKE_UV = """#!/bin/bash
-if [ $# -ge 2 ] && [ "$1" = tool ] && [ "$2" = install ]; then
-  root="${FAKE_B2_ROOT:-}"
-  while [ "${root%/}" != "$root" ]; do root="${root%/}"; done
-  if [ -n "$root" ]; then
-    parent="${root%/*}"
-    [ "$parent" = "$root" ] && parent=.
-    : >> "${parent}/self-update-attempted"
-  fi
-  echo "self-update forbidden in offline tests" >&2
-  exit 1
-fi
-if [ $# -ge 3 ]; then
-  case "${@: -3:1}" in
-    get) printf 'fake-key-id\\nfake-application-key'; exit 0 ;;
-    status) printf 'credential_backend=fake.test\\ncredential_present=true\\n'; exit 0 ;;
-    set|delete) exit 0 ;;
-  esac
-fi
-echo "unsupported fake uv invocation: $*" >&2
-exit 1
-"""
-
-FAKE_SLEEP = """#!/bin/bash
-[ "$#" -eq 1 ] && [ "$1" = 0.2 ] && set -- 0.02
-exec /bin/sleep "$@"
-"""
-
-
-def _populate_fake_tools(folder: Path, *, read_only: bool = True) -> Path:
-    (folder / "b2.py").write_text(FAKE_B2, encoding="utf-8")
-    full_fake = shlex.join([sys.executable, "-I", "-S", str(folder / "b2.py")])
-    _write_executable(folder / "uvx", f'{FAKE_UVX}exec {full_fake} "$@"\n')
-    _write_executable(folder / "uv", FAKE_UV)
-    _write_executable(folder / "sleep", FAKE_SLEEP)
-    if read_only:
-        for path in folder.iterdir():
-            path.chmod(path.stat().st_mode & ~0o222)
-    return folder
-
-
-def _fake_tools() -> Path | None:
-    config = _ACTIVE_CONFIG
-    if config is not None:
-        if FAKES in config.stash and config.stash[FAKES].exists():
-            return config.stash[FAKES]
-        factory = getattr(config, "_tmp_path_factory", None)
-        if factory is not None:
-            folder = factory.mktemp(f"fake-tools-{uuid.uuid4().hex[:8]}", numbered=False)
-            config.stash[FAKES] = _populate_fake_tools(folder)
-            return config.stash[FAKES]
-    return None
+            cli.main(list(args))
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+            if isinstance(exc.code, str):
+                print(exc.code, file=err)
+    return subprocess.CompletedProcess(list(args), code, out.getvalue(), err.getvalue())
 
 
 @pytest.fixture(scope="session")
@@ -868,25 +716,6 @@ def publish_withdrawal(
 
 
 @pytest.fixture
-def b2_pause(tmp_path):
-    ready, resume = tmp_path / "ready", tmp_path / "resume"
-    os.mkfifo(ready)
-    os.mkfifo(resume)
-
-    @contextmanager
-    def paused():
-        with ready.open("r+b", buffering=0) as signal, resume.open("r+b", buffering=0) as reply:
-            assert select.select([signal], [], [], 20)[0], "B2 did not reach pause"
-            signal.read(1)
-            try:
-                yield
-            finally:
-                reply.write(b"1")
-
-    return str(tmp_path), paused
-
-
-@pytest.fixture
 def fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
     return make_fake_genome_sync(tmp_path)
 
@@ -913,15 +742,6 @@ def make_fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
         },
     )
 
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    tools = _fake_tools()
-    if tools is None:
-        _populate_fake_tools(fake_bin, read_only=False)
-    else:
-        for name in ("uvx", "uv", "sleep"):
-            (fake_bin / name).symlink_to(tools / name)
-
     project_command = Path(os.environ["VIRTUAL_ENV"]) / "bin" / "genome-sync"
     home = tmp_path / "home"
     home.mkdir()
@@ -932,13 +752,12 @@ def make_fake_genome_sync(tmp_path: Path) -> FakeGenomeSync:
     environment.pop("B2_APPLICATION_KEY", None)
     environment.update(
         {
-            "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(config_home),
             "XDG_STATE_HOME": str(state_home),
             "FAKE_B2_ROOT": str(remote_root),
             "GENOME_SYNC_OPERATOR_KEYS": json.dumps(TEST_PUBKEYS, sort_keys=True),
-            "NO_COLOR": "1",
+            cli.DISABLE_VARIABLE: "1",
         }
     )
     return FakeGenomeSync(

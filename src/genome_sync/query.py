@@ -21,7 +21,6 @@ from . import store, wire
 from .storage import (
     Refused,
     SnapshotStaleWithdrawn,
-    directory,
     encode,
     instant,
     read,
@@ -90,10 +89,8 @@ def _resolve_allowed_dirs(allowed_directories: Sequence[Path | str]) -> list[str
         if not raw.is_absolute():
             raw = Path.cwd() / raw
         require(".." not in raw.parts, "traversal in allowed directory forbidden")
-        # Walk from `/` with O_NOFOLLOW on EVERY path component — rejects both leaf and intermediate symlinks!
-        with directory(raw):
-            st = raw.lstat()
-            require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), "symlink allowed directory forbidden")
+        # DuckDB confines reads by path prefix, so the granted path must be the real one.
+        require(raw.is_dir() and raw.resolve() == raw, "symlink allowed directory forbidden")
         resolved.append(str(raw))
     return resolved
 

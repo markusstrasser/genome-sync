@@ -1,4 +1,4 @@
-"""Local POSIX primitives shared by sync, store, and stateless query."""
+"""Shared constants, canonical JSON, checksums and atomic local files."""
 
 from __future__ import annotations
 
@@ -8,9 +8,8 @@ import hashlib
 import json
 import os
 import re
-import stat
 import sys
-import uuid
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -31,17 +30,9 @@ GUIDE = "START_HERE.md"
 REPORT = "donor_report.txt"
 EVIDENCE_GUIDE = "EVIDENCE.md"
 
-TEMP_DIR_NAME = re.compile(r"\.genome-download-tmp\.[A-Za-z0-9_-]{6,}")
-TEMP_MARKER = ".genome-sync-temp"
-TEMP_MARKER_BYTES = b"genome-sync-temp/v1\n"
-
 
 class SnapshotStaleWithdrawn(Refused):
     pass
-
-
-class Corrupt(Refused):
-    """A regular file no longer has its recorded content."""
 
 
 def sync(fd: int) -> None:
@@ -153,84 +144,41 @@ def canonical(path: object, *, bound: bool = True, selected: bool = True) -> str
     return path
 
 
-@contextmanager
-def directory(path: Path, create: bool = False):
-    """Walk from / without following even intermediate symlinks."""
-    require(path.is_absolute() and ".." not in path.parts, "unsafe local path")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open("/", flags)
+def sync_dir(path: Path) -> None:
+    """Make a rename, creation or deletion inside `path` durable."""
+    fd = os.open(path, os.O_RDONLY)
     try:
-        for part in path.parts[1:]:
-            if create:
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                    sync(fd)
-                except FileExistsError:
-                    pass
-            before = os.stat(part, dir_fd=fd, follow_symlinks=False)
-            require(stat.S_ISDIR(before.st_mode), f"unsafe directory {part}")
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            require(os.path.samestat(os.fstat(fd), before), "directory changed")
-        yield fd
+        sync(fd)
     finally:
         os.close(fd)
 
 
 def mkdir(path: Path) -> None:
-    with directory(path, True):
-        pass
+    """Create missing folders as private 0700. Existing folders and symlinks stay as they are."""
+    for folder in reversed((path, *path.parents)):
+        if not folder.is_dir():
+            folder.mkdir(mode=0o700, exist_ok=True)
+            sync_dir(folder.parent)
 
 
 def exists(path: Path) -> bool:
-    try:
-        with directory(path.parent) as fd:
-            found = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-            require(not stat.S_ISLNK(found.st_mode), f"symlink at {path}")
-        return True
-    except FileNotFoundError:
-        return False
+    """True for any entry, even a dangling link, so that withdrawal never overlooks one."""
+    return os.path.lexists(path)
 
 
-def regular(path: Path, flags: int = os.O_RDONLY):
-    with directory(path.parent) as fd:
-        leaf = os.open(
-            path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=fd
-        )
+@contextmanager
+def lock(path: Path, mode: int, *, busy: str | None = None):
+    mkdir(path.parent)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "rb") as handle:
         try:
-            info = os.fstat(leaf)
-            require(
-                stat.S_ISREG(info.st_mode) and info.st_nlink == 1, f"unsafe file {path}"
-            )
-            require(
-                os.path.samestat(
-                    info, os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-                ),
-                f"replaced {path}",
-            )
-            return os.fdopen(leaf, "ab" if flags & os.O_WRONLY else "rb")
-        except BaseException:
-            os.close(leaf)
-            raise
-
-
-def lock(path: Path, mode: int):
-    handle = regular(path)
-    try:
-        fcntl.flock(handle, mode)
-        require(
-            os.path.samestat(os.fstat(handle.fileno()), path.lstat()), "lock replaced"
-        )
-        return handle
-    except BaseException:
-        handle.close()
-        raise
+            fcntl.flock(handle, mode)
+        except BlockingIOError as exc:
+            raise Refused(busy) if busy else exc from None
+        yield
 
 
 def read(path: Path, expected: str | None = None) -> bytes:
-    with regular(path) as source:
-        data = source.read()
+    data = path.read_bytes()
     require(expected is None or sha(data) == expected, f"SHA-256 mismatch {path.name}")
     return data
 
@@ -240,7 +188,7 @@ def load(path: Path):
 
 
 def check(path: Path, expected: str, size: int | None = None) -> None:
-    with regular(path) as source:
+    with path.open("rb") as source:
         require(
             size is None or os.fstat(source.fileno()).st_size == size,
             f"size mismatch {path}",
@@ -251,52 +199,55 @@ def check(path: Path, expected: str, size: int | None = None) -> None:
         )
 
 
+def matches(path: Path, expected: str, size: int) -> bool:
+    try:
+        check(path, expected, size)
+        return True
+    except (OSError, Refused):
+        return False
+
+
+def rename(source: Path, target: Path) -> None:
+    mkdir(target.parent)
+    os.replace(source, target)
+    sync_dir(target.parent)
+    sync_dir(source.parent)
+
+
+def prune_empty_parents(path: Path, root: Path) -> None:
+    require(root in path.parents, "invalid prune root")
+    for folder in path.parents:
+        if folder == root:
+            break
+        try:
+            folder.rmdir()
+        except OSError:
+            break
+
+
 def remove(path: Path, *, prune_to: Path | None = None) -> None:
-    with directory(path.parent) as fd:
-        os.unlink(path.name, dir_fd=fd)
-        sync(fd)
+    path.unlink()
+    sync_dir(path.parent)
     if prune_to is not None:
-        require(prune_to in path.parents, "invalid prune root")
-        for ancestor in path.parents:
-            if ancestor == prune_to:
-                break
-            with directory(ancestor.parent) as fd:
-                try:
-                    os.rmdir(ancestor.name, dir_fd=fd)
-                except OSError as error:
-                    if error.errno in {errno.ENOTEMPTY, errno.EEXIST}:
-                        break
-                    raise
-                sync(fd)
+        prune_empty_parents(path, prune_to)
 
 
 @contextmanager
 def atomic(path: Path, mode: int = 0o600):
-    with directory(path.parent, True) as parent:
-        name = ".genome-temp-" + uuid.uuid4().hex
-        fd = os.open(
-            name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=parent,
-        )
-        try:
-            with os.fdopen(fd, "wb") as output:
-                yield output
-                output.flush()
-                os.fchmod(fd, mode)
-                sync(fd)
-            if exists(path):
-                with regular(path):
-                    pass
-            os.replace(name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-            sync(parent)
-        except BaseException:
-            try:
-                os.unlink(name, dir_fd=parent)
-            except FileNotFoundError:
-                pass
-            raise
+    """Write beside `path`, then replace it in one step. A failure leaves the old file."""
+    mkdir(path.parent)
+    fd, name = tempfile.mkstemp(prefix=".genome-temp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            yield output
+            output.flush()
+            os.fchmod(fd, mode)
+            sync(fd)
+        os.replace(name, path)
+        sync_dir(path.parent)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
 
 
 def put(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -304,53 +255,10 @@ def put(path: Path, data: bytes, mode: int = 0o600) -> None:
         output.write(data)
 
 
-def is_owned_temp_dir(parent_fd: int, name: str) -> bool:
-    """True only for a non-symlink dir matching TEMP_DIR_NAME with our regular ownership marker."""
-    if not TEMP_DIR_NAME.fullmatch(name):
-        return False
-    try:
-        info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        if not stat.S_ISDIR(info.st_mode):
-            return False
-        dir_fd = os.open(
-            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-        )
-    except OSError:
-        return False
-    try:
-        try:
-            marker_fd = os.open(
-                TEMP_MARKER,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                dir_fd=dir_fd,
-            )
-        except OSError:
-            return False
-        try:
-            st = os.fstat(marker_fd)
-            if (
-                not stat.S_ISREG(st.st_mode)
-                or st.st_nlink != 1
-                or st.st_size != len(TEMP_MARKER_BYTES)
-            ):
-                return False
-            return os.read(marker_fd, len(TEMP_MARKER_BYTES) + 1) == TEMP_MARKER_BYTES
-        finally:
-            os.close(marker_fd)
-    finally:
-        os.close(dir_fd)
-
-
-def copy(source: Path, target: Path, expected: str, mode: int = 0o400, *, sha1: str | None = None) -> None:
-    with regular(source) as src, atomic(target, mode) as out:
-        h = hashlib.sha256()
-        transport = hashlib.sha1(usedforsecurity=False) if sha1 else None
+def copy(source: Path, target: Path, expected: str, mode: int = 0o400) -> None:
+    with source.open("rb") as src, atomic(target, mode) as out:
+        digest = hashlib.sha256()
         while chunk := src.read(1024 * 1024):
             out.write(chunk)
-            h.update(chunk)
-            if transport:
-                transport.update(chunk)
-        if h.hexdigest() != expected:
-            raise Corrupt(f"SHA-256 mismatch {source.name}")
-        if transport and transport.hexdigest() != sha1:
-            raise Corrupt(f"SHA-1 mismatch {source.name}")
+            digest.update(chunk)
+        require(digest.hexdigest() == expected, f"SHA-256 mismatch {source.name}")

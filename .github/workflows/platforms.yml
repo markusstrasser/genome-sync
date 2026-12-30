@@ -24,10 +24,6 @@ jobs:
         with:
           version: "0.12.18"
           enable-cache: false
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus-daemon gnome-keyring
       - run: bash scripts/test_platform.sh
 
   wsl2:
@@ -53,7 +49,7 @@ jobs:
           $root = @("-d", "Pilot", "-u", "root", "--cd", "/", "--exec")
           wsl.exe @root grep -qi wsl2 /proc/sys/kernel/osrelease
           wsl.exe @root apt-get update
-          wsl.exe @root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git python3-venv dbus-daemon gnome-keyring
+          wsl.exe @root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git python3-venv
           wsl.exe @root useradd --create-home --shell /bin/bash pilot
           $user = @("-d", "Pilot", "-u", "pilot", "--cd", "/home/pilot", "--exec")
           wsl.exe @user python3 -m venv bootstrap

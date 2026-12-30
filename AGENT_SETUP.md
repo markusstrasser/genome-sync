@@ -6,12 +6,12 @@
 
 ## Choose the package
 
-Check the system and architecture with `uname -sm` in the intended terminal. The packages include Python and B2. No uv, Python installation or B2 account is needed.
+Check the system and architecture with `uname -sm` in the intended terminal. The packages include Python and everything needed to download. No uv, Python installation or B2 account is needed.
 
 | Recipient | Asset suffix | Local requirements |
 | --- | --- | --- |
-| Apple silicon Mac | `-arm64.pkg` | Terminal and Keychain |
-| Ubuntu 24.04 on x86-64 or ARM64 | `-linux-x86_64.tar.gz` or `-linux-aarch64.tar.gz` | Bash, system utilities and Secret Service or KWallet |
+| Apple silicon Mac | `-arm64.pkg` | Terminal |
+| Ubuntu 24.04 on x86-64 or ARM64 | `-linux-x86_64.tar.gz` or `-linux-aarch64.tar.gz` | A shell and standard system utilities |
 | Windows with Ubuntu 24.04 on WSL2 | Matching Linux archive | Run all Linux steps inside Ubuntu. Verify version 2 with `wsl.exe -l -v` in PowerShell. Use the Linux home directory. |
 
 These are pilot targets. Continue only if the sender has published a matching immutable release. Native Windows, Git Bash, WSL1 and Intel Mac installers are unsupported. If WSL2 is missing, explain the [Microsoft setup](https://learn.microsoft.com/en-us/windows/wsl/install) and get the owner’s agreement before changing Windows. Installation may require a restart.
@@ -43,10 +43,8 @@ On Linux or WSL2, set `ASSET` to the verified local archive path. Install as the
 
 Check `command -v genome-sync` and run the newly installed command by absolute path with `--version`. Its full revision must match the release. If the PATH points elsewhere, give the recipient the absolute path. Confirm they have a private local destination. On WSL2 use `~/Genome` inside Ubuntu and check space on both the Linux filesystem and the backing Windows drive. Avoid [Windows-mounted drives](https://learn.microsoft.com/en-us/windows/wsl/filesystems).
 
-Run `genome-sync doctor` by verified path. This offline check writes, reads and deletes one random keyring entry. It needs no code and reads no saved account. Let the owner respond to any system prompt.
+Run `genome-sync doctor` by verified path. This offline check looks at the configuration, folder permissions, DuckDB and the download library. It needs no code and prints no saved access. Every line should start with `ok`. Then give the owner the command `genome-sync` for their own unrecorded terminal. If a line says `FAILED`, resolve that message with the owner first.
 
-- **Secure storage works** — Give the owner the command `genome-sync` in their own unrecorded terminal.
-- **No desktop keyring on Ubuntu or WSL2** — With permission, install `dbus-daemon` and `gnome-keyring` from Ubuntu. Give the owner `genome-sync --unlock`. It opens a [private D-Bus session](https://keyring.readthedocs.io/en/latest/#using-keyring-on-headless-linux-systems) for this run. They choose a nonempty Linux keyring password on first use, keep it and enter it before each sync. The password and invitation are different. Use `genome-sync --unlock doctor` to test it privately.
-- **Other storage failure** — Have the owner unlock their system credential store and retry. Stop if the check still fails. Never switch to a plaintext store.
+Activation saves a B2 key that can only read this person's delivery. It is plain text in `~/.config/genome-sync/config.json`, readable only by their account. Do not open or print that file. If `~/.config` is a symlink into a dotfiles repository, tell the owner to keep `genome-sync/config.json` out of version control.
 
 Tell the owner to paste the entire `GS1.` through `.END` line only at **Activation code (hidden)**. They review the destination, space and transfer size before confirming. Return selects everything when space permits. **R** selects results only. **N** cancels. Rerun the same command to resume or update. Access to the report is a separate decision for the owner.

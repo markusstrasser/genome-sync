@@ -22,9 +22,10 @@ from conftest import (
     build_changes_doc,
     publish_generation,
     publish_withdrawal,
+    run_cli,
 )
 
-from genome_sync import query, store, summary, transaction, wire
+from genome_sync import config, query, store, summary, sync, transaction, wire
 from genome_sync.storage import (
     DB,
     EVIDENCE_GUIDE,
@@ -32,8 +33,6 @@ from genome_sync.storage import (
     GUIDE,
     REPORT,
     RETAINED_DIR,
-    TEMP_MARKER,
-    TEMP_MARKER_BYTES,
     Refused,
     encode,
     sha,
@@ -46,9 +45,8 @@ def _run_sync(
     env_extra: dict[str, str] | None = None,
     expect_ok: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    env = {**client.environment, **SETUP_KEYS, **(env_extra or {})}
-    cmd = [str(client.command), "--yes", "-d", str(client.destination), *args, client.donor]
-    proc = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
+    env = {**SETUP_KEYS, **(env_extra or {})}
+    proc = run_cli(client, "sync", "--yes", "-d", str(client.destination), *args, client.donor, env=env)
     if expect_ok:
         assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     else:
@@ -62,9 +60,7 @@ def _run_query_cli(
     *extra_args: str,
     env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = {**client.environment, **(env_extra or {})}
-    cmd = [str(client.command), "query", str(client.destination), *extra_args]
-    return subprocess.run(cmd, input=sql, env=env, text=True, capture_output=True, check=False)
+    return run_cli(client, "query", str(client.destination), *extra_args, stdin=sql, env=env_extra)
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +200,7 @@ def test_s04_external_floor_detects_time_machine_folder_restore(
     assert store.load_floor(client.donor)["highest_control_seq"] == 2
 
     # Restore Gen 1 folder from Time Machine backup (overwriting local .genome-sync/!)
-    store._remove_readonly_tree(
+    store.remove_tree(
         store.generation_dir(client.destination, store.load_local_state(client.destination)["active_prefix"])
     )
     shutil.rmtree(client.destination)
@@ -757,24 +753,33 @@ def test_s13_partial_download_and_sigkill_lab_rollback_recovery(
     assert store.load_local_state(client.destination)["active_generation"] == 2
     assert not (client.destination / GENERATIONS_DIR / gen1_prefix).exists()
 
-    # Simulate SIGKILL mid-lab replacement: .old backup + .genome-rollback-keep marker in owned temp dir
+    # Simulate SIGKILL in the middle of a lab replacement: the live file is new, its backup waits.
     lab_target = client.destination / "labs/sr_1/reads.cram"
     original_bytes = lab_target.read_bytes()
     lab_target.write_bytes(b"NEW-INTERRUPTED-BYTES")
-    owned_tmp = client.destination / ".genome-download-tmp.abcdef12"
-    owned_tmp.mkdir(mode=0o700)
-    (owned_tmp / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
-    (owned_tmp / "reads.cram.old").write_bytes(original_bytes)
-    (owned_tmp / transaction.ROLLBACK_MARKER).write_bytes(
+    staged = transaction.staged_labs(client.destination)
+    staged.mkdir(mode=0o700)
+    (staged / "new.1.old").write_bytes(original_bytes)
+    (staged / transaction.ROLLBACK_MARKER).write_bytes(
         encode({
             "schema": transaction.ROLLBACK_SCHEMA,
             "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
-            "entries": [{"rel": "labs/sr_1/reads.cram", "backup": "reads.cram.old"}],
+            "entries": [{"rel": "labs/sr_1/reads.cram", "staged": "new.1", "replaced": True}],
         })
     )
-    assert transaction.sweep_temp_dirs(client.destination) is True
+    partial = client.destination / ".genome-sync/download-killed"
+    partial.mkdir()
+    assert transaction.sweep(client.destination) is True
     assert lab_target.read_bytes() == original_bytes
-    assert not owned_tmp.exists()
+    assert (staged / "new.1").read_bytes() == b"NEW-INTERRUPTED-BYTES"  # verified download kept
+    assert not list(staged.glob("*.old")) and not (staged / transaction.ROLLBACK_MARKER).exists()
+    assert not partial.exists()
+
+    # A backup without a record is never deleted or ignored.
+    (staged / "stray.1.old").write_bytes(b"UNKNOWN")
+    with pytest.raises(Refused, match="unresolved lab backups"):
+        transaction.sweep(client.destination)
+    assert (staged / "stray.1.old").read_bytes() == b"UNKNOWN"
 
 
 # ---------------------------------------------------------------------------
@@ -809,27 +814,17 @@ def test_s14_staged_lab_disk_estimate_and_retained_copy_space_guard(
     )
     assert list((client.destination / ".genome-sync/staged-labs").iterdir())
 
-    # Fake `df` reporting only 2 MiB free (plenty for 41 B .crai + 3 KB results, < 8 MiB staged .cram)
-    df_dir = tmp_path / "fake_df_bin"
-    df_dir.mkdir()
-    fake_df = df_dir / "df"
-    fake_df.write_text(
-        '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
-        'echo "/dev/fake 1048576 1046528 ${FAKE_FREE_KB:-2048} 99% /"\n',
-        encoding="utf-8",
-    )
-    fake_df.chmod(0o755)
-    df_env = {
-        "PATH": f"{df_dir}{os.pathsep}{client.environment['PATH']}",
-        "FAKE_FREE_KB": "2048",
-    }
+    # Only 2 MiB free: enough for the 41 B .crai, too little for another copy of the .cram
+    free = {"bytes": 2 * 1024 * 1024}
+    monkeypatch.setattr(sync, "free_bytes", lambda root: free["bytes"])
 
     # Resuming with only 2 MiB free MUST SUCCEED because staged-labs/ is renamed in place!
-    _run_sync(client, "--jobs", "1", env_extra=df_env)
+    _run_sync(client, "--jobs", "1", "--only", "lab")
     assert (client.destination / "labs/sr_1/reads.cram").read_bytes() == big_cram
 
     # Control: retire 8 MiB lab into _retained/ (Gen 2), then re-add it (Gen 3 -> real copy from _retained/)
     publish_generation(remote_root, donor=client.donor, generation=2, control_seq=2, labs={})
+    free["bytes"] = 1 << 30
     _run_sync(client)
     assert (client.destination / RETAINED_DIR / "labs/sr_1/reads.cram").is_file()
     publish_generation(
@@ -839,9 +834,11 @@ def test_s14_staged_lab_disk_estimate_and_retained_copy_space_guard(
         control_seq=3,
         labs={"labs/sr_1/reads.cram": ("sr_1", big_cram, small_crai)},
     )
-    low_space = _run_sync(client, "--jobs", "1", env_extra=df_env, expect_ok=False)
+    free["bytes"] = 2 * 1024 * 1024
+    low_space = _run_sync(client, "--jobs", "1", "--only", "lab", expect_ok=False)
     assert "Not enough free disk space" in (low_space.stdout + low_space.stderr)
-    _run_sync(client, "--jobs", "1", env_extra={**df_env, "FAKE_FREE_KB": "20480"})
+    free["bytes"] = 20 * 1024 * 1024
+    _run_sync(client, "--jobs", "1", "--only", "lab")
     assert (client.destination / "labs/sr_1/reads.cram").read_bytes() == big_cram
 
 
@@ -938,35 +935,32 @@ def test_s14b_floor_equal_seq_conflict_notice_withdrawal_changes_and_staged_roll
 
     # WARN 3: Interrupted activation moves newly staged labs BACK into .genome-sync/staged-labs/ (never deletes them!)
     _run_sync(client)
-    staged_dir = client.destination / ".genome-sync" / "staged-labs"
+    staged_dir = transaction.staged_labs(client.destination)
     staged_dir.mkdir(parents=True, exist_ok=True)
     staged_blob = staged_dir / "deadbeef.1"
     staged_blob.write_bytes(b"40GB-SIMULATED-READS")
-    work = tmp_path / "w3_work"
-    work.mkdir()
-    (work / "replacements.tsv").write_text(f"labs/lr_new/reads.bam\t{staged_blob}\n", encoding="utf-8")
     with (
         pytest.raises(KeyboardInterrupt),
-        transaction.replacing(client.destination, work),
+        transaction.replacing(client.destination, [("labs/lr_new/reads.bam", staged_blob)]),
     ):
         assert (client.destination / "labs/lr_new/reads.bam").read_bytes() == b"40GB-SIMULATED-READS"
         assert not staged_blob.exists()
         raise KeyboardInterrupt()
-    assert not (client.destination / "labs/lr_new/reads.bam").exists()
+    assert not (client.destination / "labs/lr_new").exists()
     assert staged_blob.read_bytes() == b"40GB-SIMULATED-READS"
 
-    # SIGKILL recovery via sweep_temp_dirs also returns staged lab to .genome-sync/staged-labs/!
+    # SIGKILL recovery also returns the staged lab file.
     (client.destination / "labs/lr_kill").mkdir(parents=True, exist_ok=True)
     (client.destination / "labs/lr_kill/reads.bam").write_bytes(b"SIGKILL-STAGED-READS")
     (staged_dir / transaction.ROLLBACK_MARKER).write_bytes(
         encode({
             "schema": transaction.ROLLBACK_SCHEMA,
             "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
-            "entries": [{"rel": "labs/lr_kill/reads.bam", "created": True, "staged": "sigkill.2"}],
+            "entries": [{"rel": "labs/lr_kill/reads.bam", "staged": "sigkill.2", "replaced": False}],
         })
     )
-    assert transaction.sweep_temp_dirs(client.destination) is True
-    assert not (client.destination / "labs/lr_kill/reads.bam").exists()
+    assert transaction.sweep(client.destination) is True
+    assert not (client.destination / "labs/lr_kill").exists()
     assert (staged_dir / "sigkill.2").read_bytes() == b"SIGKILL-STAGED-READS"
 
 
@@ -1217,7 +1211,7 @@ def test_s19_realistic_start_here_cross_parent_activate_and_readonly_staging_swe
     stuck.mkdir(parents=True)
     (stuck / "partial.bin").write_bytes(b"abc")
     store._chmod_readonly_tree(stuck)
-    assert transaction.sweep_temp_dirs(dest) is True
+    assert transaction.sweep(dest) is True
     assert not stuck.exists()
 
 
@@ -1229,13 +1223,11 @@ def test_s20_e2e_changes_interval_enforced_prune_scope_damaged_lab_retain_and_wa
     monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
     remote_root = Path(client.environment["FAKE_B2_ROOT"])
 
-    # 1. Initial `setup` on WAITING (active_generation: null) saves config & creds cleanly!
+    # 1. A sync of a WAITING delivery (active_generation: null) with saved access ends cleanly.
     wait_remote = tmp_path / "wait_remote"
     wait_dest = tmp_path / "wait_dest"
     wait_cfg = tmp_path / "wait_cfg"
     wait_env = {
-        **client.environment,
-        **SETUP_KEYS,
         "FAKE_B2_ROOT": str(wait_remote),
         "XDG_CONFIG_HOME": str(wait_cfg),
     }
@@ -1258,24 +1250,13 @@ def test_s20_e2e_changes_interval_enforced_prune_scope_damaged_lab_retain_and_wa
     )
     (wait_remote / "wait-donor").mkdir(parents=True)
     (wait_remote / "wait-donor" / "CURRENT.json").write_bytes(wait_cur)
-    setup_proc = subprocess.run(
-        [str(client.command), "setup", "--yes", "-d", str(wait_dest), "wait-donor"],
-        env=wait_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert setup_proc.returncode == 0, setup_proc.stdout + setup_proc.stderr
-    assert (wait_cfg / "genome-sync" / "config.json").is_file()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(wait_cfg))
+    config.save(config.Config("wait-donor", str(wait_dest), "fake-id", "fake-key"))
+    waiting = run_cli(client, "sync", "--yes", env=wait_env)
+    assert waiting.returncode == 0 and "Remote status is WAITING" in waiting.stdout, waiting.stderr
     # Follow-up `genome-sync sync --yes` activates Gen 1 using saved config!
     publish_generation(wait_remote, donor="wait-donor", generation=1, control_seq=2)
-    sync_proc = subprocess.run(
-        [str(client.command), "sync", "--yes"],
-        env={k: v for k, v in wait_env.items() if k not in SETUP_KEYS},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    sync_proc = run_cli(client, "sync", "--yes", env=wait_env)
     assert sync_proc.returncode == 0, sync_proc.stdout + sync_proc.stderr
     assert store.load_local_state(wait_dest)["active_generation"] == 1
 
@@ -1905,10 +1886,9 @@ def test_b13_concurrent_sync_blocked_without_sweeping_active_staging(
     monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
     _run_sync(client)
 
-    # Plant in-flight temp and staging directories simulating an active sync holding sync.lock
-    inflight_tmp = client.destination / ".genome-download-tmp.active99"
+    # Plant the temporary folders of an active sync that holds sync.lock
+    inflight_tmp = client.destination / ".genome-sync/download-active99"
     inflight_tmp.mkdir(mode=0o700)
-    (inflight_tmp / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
     inflight_stage = client.destination / GENERATIONS_DIR / ".staging-g2-abcdef012345"
     inflight_stage.mkdir(parents=True)
     (inflight_stage / "partial").write_bytes(b"in-flight")
@@ -1928,39 +1908,39 @@ def test_b14_new_lab_atomic_rollback_and_precommit_enospc_preserves_retired_lab(
     remote_root = Path(client.environment["FAKE_B2_ROOT"])
     _run_sync(client)
 
-    # 1. New lab installed via transaction.replacing() is deleted on rollback when state.json is unchanged
-    work = tmp_path / "work_new"
-    work.mkdir()
-    temp_dir = client.destination / ".genome-download-tmp.newlab01"
-    temp_dir.mkdir(mode=0o700)
-    (temp_dir / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
-    staged_new = temp_dir / "new.bam"
-    staged_new.write_bytes(b"NEW-LAB-PAYLOAD")
-    (work / "replacements.tsv").write_text(f"labs/lr_new/reads.bam\t{staged_new}\n", encoding="utf-8")
-
+    # 1. A failed publication puts a new lab file AND a replaced one back where they were
+    staged = transaction.staged_labs(client.destination)
+    staged.mkdir(mode=0o700)
+    (staged / "new.1").write_bytes(b"NEW-LAB-PAYLOAD")
+    (staged / "repair.1").write_bytes(b"REPLACEMENT")
+    live = client.destination / "labs/sr_1/reads.cram"
     with (
         pytest.raises(RuntimeError, match="boom"),
-        transaction.replacing(client.destination, work),
+        transaction.replacing(
+            client.destination,
+            [("labs/lr_new/reads.bam", staged / "new.1"), ("labs/sr_1/reads.cram", staged / "repair.1")],
+        ),
     ):
         assert (client.destination / "labs/lr_new/reads.bam").read_bytes() == b"NEW-LAB-PAYLOAD"
+        assert live.read_bytes() == b"REPLACEMENT"
         raise RuntimeError("boom")
-    assert not (client.destination / "labs/lr_new/reads.bam").exists()
+    assert not (client.destination / "labs/lr_new").exists()
+    assert live.read_bytes() == client.payloads["labs/sr_1/reads.cram"]
+    assert (staged / "new.1").exists() and (staged / "repair.1").read_bytes() == b"REPLACEMENT"
 
-    # 2. SIGKILL recovery removes newly created lab recorded with created=True
-    (client.destination / "labs/lr_kill").mkdir(parents=True)
-    (client.destination / "labs/lr_kill/reads.bam").write_bytes(b"KILL-LAB")
-    kill_tmp = client.destination / ".genome-download-tmp.killlab1"
-    kill_tmp.mkdir(mode=0o700)
-    (kill_tmp / TEMP_MARKER).write_bytes(TEMP_MARKER_BYTES)
-    (kill_tmp / transaction.ROLLBACK_MARKER).write_bytes(
+    # 2. A SIGKILL after the commit keeps the new file and drops its backup
+    live.write_bytes(b"COMMITTED")
+    (staged / "done.1.old").write_bytes(client.payloads["labs/sr_1/reads.cram"])
+    (staged / transaction.ROLLBACK_MARKER).write_bytes(
         encode({
             "schema": transaction.ROLLBACK_SCHEMA,
-            "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
-            "entries": [{"rel": "labs/lr_kill/reads.bam", "created": True}],
+            "prior_state_sha256": "0" * 64,
+            "entries": [{"rel": "labs/sr_1/reads.cram", "staged": "done.1", "replaced": True}],
         })
     )
-    assert transaction.sweep_temp_dirs(client.destination) is True
-    assert not (client.destination / "labs/lr_kill/reads.bam").exists()
+    assert transaction.sweep(client.destination) is True
+    assert live.read_bytes() == b"COMMITTED" and not list(staged.glob("*.old"))
+    live.write_bytes(client.payloads["labs/sr_1/reads.cram"])
 
     # 3. Simulated ENOSPC on state.json commit leaves retired lab file untouched in labs/!
     pub2 = publish_generation(

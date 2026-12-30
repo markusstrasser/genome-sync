@@ -1,8 +1,7 @@
-"""End an interactive results sync with verified report and `changes.json` presentation."""
+"""Show the verified report and `changes.json` at the end of a results sync."""
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from . import store, wire
@@ -22,7 +21,10 @@ from .storage import (
 INTERACTIVE_CURSOR = ".last-interactive.json"
 
 
-def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None) -> None:
+def present(
+    root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None, remember: bool = True
+) -> None:
+    """Show the report and what changed. `remember` marks the changes as seen by the donor."""
     root = root.resolve()
     resolved_keys = store.resolve_pubkeys(pubkeys)
     try:
@@ -114,16 +116,6 @@ def present(root: Path, donor_id: str, *, pubkeys: dict[str, str] | None = None)
             print("  No complete comparison for this interval. Recheck the current report.")
             incomplete = True
 
-    sys.stdout.flush()
-    if not incomplete:
+    if remember and not incomplete:
         put(cursor_path, encode(current_snap, wire=True), mode=0o600)
 
-
-if __name__ == "__main__":
-    try:
-        present(Path(sys.argv[1]), sys.argv[2])
-    except Exception:  # noqa: BLE001 — never print report or identifier details.
-        sys.exit(
-            "Could not verify the current report and change history. "
-            "Run genome-sync again before using results."
-        )

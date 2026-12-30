@@ -4,13 +4,13 @@
 
 ## What to email
 
-Send personally. Confirm the person, address and computer first. Replace all brackets, including the link to the guide at the exact release commit. Use the correct command for their computer. For Ubuntu without a desktop keyring, including most WSL2 installs, use `genome-sync --unlock` and mention that they choose and keep a local keyring password. Omit the Apple signer on Linux. Leave out storage keys, delivery IDs, screenshots and findings.
+Send personally. Confirm the person, address and computer first. Replace all brackets, including the link to the guide at the exact release commit. Use the correct command for their computer. Omit the Apple signer on Linux. Leave out storage keys, delivery IDs, screenshots and findings.
 
 > Hi [name],
 >
 > Your genome files are ready. If you use an agent, copy just the next paragraph to it. If you’re doing this yourself, follow the same setup guide.
 >
-> **Setup** — Please install Genome Sync on my computer using [https://github.com/markusstrasser/genome-sync/blob/COMMIT/AGENT_SETUP.md]. Verify [asset filename] from [exact GitHub release URL], commit [full SHA], SHA-256 [digest], [Apple Developer ID and Team ID]. Check secure storage and give me the command to run privately. Stop before activation.
+> **Setup** — Please install Genome Sync on my computer using [https://github.com/markusstrasser/genome-sync/blob/COMMIT/AGENT_SETUP.md]. Verify [asset filename] from [exact GitHub release URL], commit [full SHA], SHA-256 [digest], [Apple Developer ID and Team ID]. Run its offline check and give me the command to run privately. Stop before activation.
 >
 > **Keep this part private.** Open [Terminal or Ubuntu], type `[command]` and press Return. At **Activation code (hidden)** paste the entire line below and press Return. Nothing will appear as you paste.
 >
@@ -33,13 +33,13 @@ uv sync --offline --locked --python 3.13.15
 uv run --offline --no-sync python3 scripts/build_package.py
 ```
 
-The builder makes a production-only environment and bundles Python, native dependencies and the pinned B2 CLI. It expands the package and checks the launcher, reader, imports, B2 version and invitation command under a system-only PATH. Never distribute the unsigned rehearsal.
+The builder makes a production-only environment and bundles Python, native dependencies and the pinned B2 library. It expands the package and checks the launcher, reader, imports, `doctor` and invitation command under a system-only PATH. Never distribute the unsigned rehearsal.
 
 Before release run `bash scripts/test_platform.sh` on each target. It prepares locked dependencies and then runs the offline package and synthetic sync checks. Use `UV_OFFLINE=1` with a populated cache. [CI](../.github/workflows/platforms.yml) checks both Linux architectures, Apple silicon and a real WSL2 kernel on Windows x86-64. Windows support is provisional until that job passes. The workflow never publishes packages.
 
-For an approved release, bump the version and lock together. On Linux pass `--release` to the builder in a clean checkout. Verify a fresh install and [secure storage](../AGENT_SETUP.md#hand-the-terminal-back) under the intended Linux account. Test separately inside WSL2 before offering it to a Windows recipient.
+For an approved release, bump the version and lock together. On Linux pass `--release` to the builder in a clean checkout. Verify a fresh install and [`genome-sync doctor`](../AGENT_SETUP.md#hand-the-terminal-back) under the intended Linux account. Test separately inside WSL2 before offering it to a Windows recipient.
 
-Keep the signing identities on the Mac. Pass `--application "$APP_ID" --installer "$INSTALLER_ID"` to the builder only for a signed release. Follow [Apple’s notarization and stapling procedure](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). Recompute SHA-256 after stapling. Check a clean install, upgrades, the identity, Keychain access and an invited test account before inviting anyone. The rehearsal cannot test those operations.
+Keep the signing identities on the Mac. Pass `--application "$APP_ID" --installer "$INSTALLER_ID"` to the builder only for a signed release. Follow [Apple’s notarization and stapling procedure](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). Recompute SHA-256 after stapling. Check a clean install, upgrades, the identity and an invited test account before inviting anyone. The rehearsal cannot test those operations.
 
 Publish the tag, source commit, final SHA-256 for each asset, Mac Developer ID and packages together in an [immutable release](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases). Give the recipient the exact values and link. For independent Mac checks use the following commands with the actual installer and tag. Linux installation and verification are in the [agent guide](../AGENT_SETUP.md).
 
@@ -69,16 +69,17 @@ Configure [lifecycle rules](https://www.backblaze.com/docs/cloud-storage-lifecyc
 
 The command checks both B2 permissions and the private bucket type. It reserves the data key ID locally, encrypts the grant with a fresh Fernet key and uploads only the sealed bytes under an opaque name. It requests a [B2 download token](https://www.backblaze.com/apidocs/b2-get-download-authorization) limited to that full filename as a prefix. It checks the returned scope and downloads the sealed bytes with that token before showing the code. The CLI uses the printed deadline, calculated before upload. B2 starts its own timer when it issues the token, so the two deadlines can differ slightly.
 
-The code carries the decryption key, B2 cluster number, invitation bucket name and temporary token. **Anyone with the email can activate until expiry, including after the donor activates.** The client sends the token in a request header and decrypts locally. The donor’s OS credential store saves data access for subsequent direct syncs. Neither a saved credential nor a copy of the encrypted grant plus the code can be recalled by letting the invitation expire.
+The code carries the decryption key, B2 cluster number, invitation bucket name and temporary token. **Anyone with the email can activate until expiry, including after the donor activates.** The client sends the token in a request header and decrypts locally. The client saves data access for later syncs as plain text in `~/.config/genome-sync/config.json`, readable only by the donor’s account. Neither a saved credential nor a copy of the encrypted grant plus the code can be recalled by letting the invitation expire.
 
 ## Support and revocation
 
 - Keep the same private operator state across issuances. `~/.local/state/genome-sync/issued/` (or `$XDG_STATE_HOME/genome-sync/issued/`) holds a reservation with the data key ID, object name and deadline in Unix seconds. The record prevents local key reuse even after a failed upload. It proves neither successful delivery nor activation. Keep a separate personal record if you work across Macs.
 - After a failed issuance, resolve any uncertain key status before retrying. Revoke abandoned keys and issue a fresh one. Never infer an invitation was unused from its expiry.
-- If interrupted, rerun `genome-sync` to resume. If prompted again, the same code works during the window. After expiry a new setup needs a fresh invitation. Use `genome-sync activate` to replace access on a configured computer. Add `--unlock` before `activate` if they use that option. Decline resuming a previous pending setup when replacing it.
+- If interrupted, rerun `genome-sync` to resume. If prompted again, the same code works during the window. After expiry a new setup needs a fresh invitation. Use `genome-sync activate` to replace access on a configured computer. Their folder and selection stay.
+- A donor who activated with a client that used the OS credential store needs a fresh invitation once. `genome-sync` tells them so. Their folder and selection carry over.
 - For a suspected compromise, contact the person through a trusted channel and revoke the affected data key in B2. Every activation from that email shares it. Separate keys can be revoked independently. Existing sessions and downloaded files may persist. Verify the person before reissuing.
 - Handle freeze and deletion personally. Confirm independent local copies and explain the impact before removal. Follow the publisher’s separate withdrawal, approval and deletion procedure. A withdrawal can make a local report unavailable. Once hosting ends, automatic corrections stop. A changelog cannot establish that local results are current.
 
 ## Source checkout and offline rehearsal
 
-For internal credential-based rehearsals, `uv run genome-sync setup --dest "$DEST" "$DELIVERY_ID"` takes the separately scoped credentials from the B2 environment. Keep this separate from recipient onboarding. Run `uv run --offline --no-sync python3 -m pytest tests/test_invites.py tests/test_delivery_wire_v1.py tests/test_flat_store_and_query.py` for fake B2 issuance, activation, cancellation, signed-wire verification, corrections and flat-store query checks with B2 4.7.1. The tests use synthetic credentials and files.
+For internal credential-based rehearsals, `uv run genome-sync sync --dest "$DEST" "$DELIVERY_ID"` takes the separately scoped credentials from `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_KEY` and saves nothing. Keep this separate from recipient onboarding. Run `uv run --offline --no-sync python3 -m pytest tests/test_invites.py tests/test_sync.py tests/test_delivery_wire_v1.py tests/test_flat_store_and_query.py` for fake B2 issuance, activation, cancellation, signed-wire verification, corrections and flat-store query checks. `test_sync.py` also runs the pinned B2 library against its own simulator. The tests use synthetic credentials and files.
