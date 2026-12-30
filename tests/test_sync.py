@@ -643,6 +643,37 @@ def test_a_query_never_brings_back_the_report_of_a_withdrawn_release(saved, monk
     assert not (root / REPORT).exists()
 
 
+@pytest.mark.parametrize("command", [("query",), ("sync", "--yes", "--only", "results")])
+def test_another_folder_records_no_withdrawal_while_a_report_is_published(saved, tmp_path, monkeypatch, command):
+    """Both folders share the floor. Between its last check and the report, the withdrawal has to wait."""
+    root, other = saved.destination, tmp_path / "other"
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    if command[0] == "query":
+        command = (*command, str(root))
+    else:  # The activation repairs the results.
+        storage.remove_tree(store.generation_dir(root, store.load_local_state(root)["active_prefix"]))
+    (root / REPORT).unlink()
+    publish, lock, withdrawals = store._publish_root, store.lock, []
+
+    def withdraw_elsewhere(*args):
+        withdrawals.append(withdraw(saved))
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "lock", lambda path: lock(path, blocking=False, busy=f"{path.name} is busy"))
+            with pytest.raises(Refused, match=f"{store.floor_path('tester').stem}.lock is busy"):
+                store.accept_control(other, withdrawals[0], pubkeys=TEST_PUBKEYS)
+        assert store.load_floor("tester")["highest_control_seq"] == 1
+        publish(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_publish_root", withdraw_elsewhere)
+        done = run_cli(saved, *command, stdin="SELECT 1")
+    assert done.returncode == 0 and len(withdrawals) == 1, done.stderr
+    store.accept_control(other, withdrawals[0], pubkeys=TEST_PUBKEYS)
+    (root / REPORT).unlink()
+    held = run_cli(saved, "query", str(root), stdin="SELECT 1")
+    assert held.returncode == 3 and "anti-rollback floor" in held.stderr and not (root / REPORT).exists()
+
+
 def test_a_changed_report_fails_verify_and_a_query_never_reads_it(saved, monkeypatch):
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
@@ -887,7 +918,7 @@ def test_a_full_disk_never_keeps_a_withdrawn_generation_for_the_sake_of_its_surv
         remove(path, **kwargs)
 
     def full(folder_, state):
-        if state["owns_survey"] and folder.exists():
+        if state["owns_survey"] and (folder / DB).exists():
             raise OSError(errno.ENOSPC, "No space left on device")
         save(folder_, state)
 
@@ -898,6 +929,70 @@ def test_a_full_disk_never_keeps_a_withdrawn_generation_for_the_sake_of_its_surv
             store.accept_control(root, raw, pubkeys=TEST_PUBKEYS)
     assert not folder.exists() and store.load_local_state(root)["owns_survey"] is True
     assert run_cli(saved, "local", "gc", str(root)).returncode == 0 and not survey.exists()
+
+
+@pytest.mark.parametrize("killed", [False, True])
+def test_a_survey_claim_that_cannot_be_saved_leaves_its_proof(saved, monkeypatch, killed):
+    """No write of the claim succeeds. The results go, and the copy in the release still shows whose survey.md it is."""
+    root, survey = saved.destination, saved.destination / "survey.md"
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1, extra_files={"survey.md": b"# Shipped survey\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    state = store.load_local_state(root)
+    folder = store.generation_dir(root, state["active_prefix"])
+    store.state_path(root).unlink()
+    raw = publish_withdrawal(remote, control_seq=2, minimum_generation=2,
+                             withdrawn_generations=[withdrawn(1, state["active_manifest_sha256"])])
+    remove, save, claims = store.remove, store._save_state, []
+
+    def keep_survey(path, **kwargs):
+        if path == survey:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        remove(path, **kwargs)
+
+    def full(folder_, state):
+        if state["owns_survey"]:
+            claims.append(state)
+            if killed and len(claims) == 2:
+                raise Killed
+            raise OSError(errno.ENOSPC, "No space left on device")
+        save(folder_, state)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "remove", keep_survey)
+        patch.setattr(store, "_save_state", full)
+        with pytest.raises(Killed if killed else store.CleanupFailed):
+            store.accept_control(root, raw, pubkeys=TEST_PUBKEYS)
+        assert len(claims) == 2 and [path.name for path in folder.iterdir()] == ["survey.md"]
+        killed = False
+        failed = run_cli(saved, "local", "gc", str(root))
+        assert failed.returncode == 1 and "survey.md" in failed.stderr and survey.exists(), failed.stdout
+    done = run_cli(saved, "local", "gc", str(root))
+    assert done.returncode == 0 and not survey.exists() and not folder.exists(), done.stderr
+
+
+def test_gc_without_state_never_passes_over_installed_results(saved, monkeypatch):
+    """A withdrawal that cannot write state.json leaves everything in place, and gc cannot tell what it is."""
+    root = saved.destination
+    publish_generation(Path(saved.environment["FAKE_B2_ROOT"]), generation=1, extra_files={"survey.md": b"# Shipped\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    state = store.load_local_state(root)
+    folder = store.generation_dir(root, state["active_prefix"])
+    store.state_path(root).unlink()
+    publish_withdrawal(Path(saved.environment["FAKE_B2_ROOT"]), control_seq=2, minimum_generation=2,
+                       withdrawn_generations=[withdrawn(1, state["active_manifest_sha256"])])
+
+    def full(*_args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_save_state", full)
+        assert run_cli(saved, "sync", "--yes").returncode == 1
+    failed = run_cli(saved, "local", "gc", str(root))
+    assert failed.returncode == 1 and folder.name in failed.stderr and not failed.stdout
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert not folder.exists() and not (root / "survey.md").exists()
+    assert run_cli(saved, "local", "gc", str(root)).returncode == 0
 
 
 @pytest.mark.parametrize("shipped_survey", [True, False], ids=["shipped_survey", "donor_authored_survey"])

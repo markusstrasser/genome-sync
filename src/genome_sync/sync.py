@@ -230,6 +230,7 @@ def lab_items(manifest: dict[str, Any]) -> list[Item]:
 
 def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan) -> None:
     owned = state.get("owned_labs", {})
+    respelled = store.respelled_labs(root, owned, [item.rel for item in items])
     staged = staged_labs(root)
     seen: Counter[str] = Counter()
     for item in items:
@@ -241,7 +242,7 @@ def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan)
             continue
         if exists(live):
             require(
-                item.rel in owned,
+                item.rel in owned or item.rel in respelled,
                 f"{item.rel} is already in this folder with other contents and is not managed by genome-sync. "
                 "Move it away or choose an empty folder. No file was replaced",
             )
@@ -382,8 +383,8 @@ def _describe(options: Options, plan: Plan, manifest: dict[str, Any], state: dic
         assays = sorted({entry["assay_id"] for entry in manifest["labs"]})
         size = human(plan.transfer_bytes(labs=True))
         print(f"  Original reads: {size} to download ({', '.join(assays) or 'none in this release'})")
-        current = store.lab_records(manifest)
-        retired = sum(rel not in current for rel in state.get("owned_labs", {}))
+        current, owned = store.lab_records(manifest), state.get("owned_labs", {})
+        retired = len(owned.keys() - current.keys() - set(store.respelled_labs(options.root, owned, current).values()))
         kept = len(state.get("retained_labs", {}))
         if options.prune and retired + kept:
             print(f"  Original reads to delete: {retired + kept}")

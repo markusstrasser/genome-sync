@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -573,11 +574,118 @@ def test_the_guide_names_only_reads_that_are_there(client, remote):
             assert (rel in guide) is (rel in labs) is (root / rel).exists(), (generation, rel)
 
 
+def another_disk(*_args, **_kwargs):
+    raise OSError(errno.EXDEV, "Cross-device link")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks and POSIX modes")
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_kept_reads_never_follow_a_link_to_reads_that_a_later_release_replaces(client, remote, monkeypatch, hard_links):
+    root, moved = client.destination, "labs/sr_1/moved.cram"
+    reads = client.payloads[CRAM]
+    _run_sync(client)
+    (root / CRAM).rename(root / moved)
+    (root / CRAM).symlink_to("moved.cram")
+    if not hard_links:
+        monkeypatch.setattr(os, "link", another_disk)
+    for generation, raw in ((2, reads), (3, b"READS-3"), (4, b"READS-4")):  # The second one names the donor's file.
+        publish_generation(remote, generation=generation, labs={moved: ("sr_1", raw, None)})
+        _run_sync(client, "--only", "lab")
+        assert (root / moved).read_bytes() == raw and not storage.exists(root / CRAM)
+        retained = _state(client)["retained_labs"]
+        assert (root / RETAINED_DIR / CRAM).read_bytes() == reads
+        for rel, record in retained.items():
+            assert storage.matches(root / rel, record["observed_sha256"], record["bytes"]), (generation, rel)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_a_link_to_reads_that_leave_with_it_keeps_its_bytes(client, remote):
+    """`a.bam` sorts first. If it left first, the two links would lead nowhere."""
+    root, first, middle = client.destination, "labs/sr_1/a.bam", "labs/sr_1/b.bam"
+    publish_generation(remote, labs={first: ("sr_1", b"READS-A", None), middle: ("sr_1", b"READS-B", None),
+                                     CRAM: ("sr_1", b"READS-C", None)})
+    _run_sync(client)
+    for rel, target in ((middle, "a.bam"), (CRAM, "b.bam")):
+        (root / rel).unlink()
+        (root / rel).symlink_to(target)
+    publish_generation(remote, generation=2, labs={})
+    _run_sync(client, "--only", "lab")
+    assert [(root / RETAINED_DIR / rel).read_bytes() for rel in (first, middle, CRAM)] == [b"READS-A"] * 3
+    assert not (root / "labs").exists()
+
+
+@pytest.mark.parametrize("prune", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("renamed", ["labs/sr_1/Reads.cram", "labs/SR_1/reads.cram", "labs/SR_1/READS.CRAM"])
+def test_reads_survive_a_rename_that_only_changes_case(client, remote, renamed, changed, prune):
+    """macOS and Windows find the live file under both names, so it once left as retired reads."""
+    root, assay = client.destination, renamed.split("/")[1]
+    old = client.payloads[CRAM]
+    raw = b"NEW-READS" if changed else old
+    publish_generation(remote, labs={CRAM: ("sr_1", old, None)})
+    _run_sync(client)
+    ignores_case = (root / CRAM.upper()).exists()
+    publish_generation(remote, generation=2, labs={renamed: (assay, raw, None)},
+                       assays=[{"assay_id": assay, "platform": "illumina_sr", "calls_sha256": "3" * 64}])
+    for section in ("lab", "all"):  # The first sync completes the work, and the second one finds nothing to do.
+        _run_sync(client, "--only", section, *(("--prune",) if prune else ()))
+        labs = [path for path in (root / "labs").rglob("*") if path.is_file()]
+        assert {path.relative_to(root).as_posix(): path.read_bytes() for path in labs} == {renamed: raw}
+        assert set(_state(client)["owned_labs"]) == {renamed} and renamed in (root / GUIDE).read_text(encoding="utf-8")
+        kept = [(root / rel).read_bytes() for rel in _state(client)["retained_labs"]]
+        assert kept == ([] if prune or (ignores_case and not changed) else [old])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("commit", [1, 2])
+def test_a_rename_that_only_changes_case_survives_a_crash(client, remote, monkeypatch, commit, changed):
+    root, renamed = client.destination, "labs/SR_1/READS.CRAM"
+    old = client.payloads[CRAM]
+    raw = b"NEW-READS" if changed else old
+    publish_generation(remote, labs={CRAM: ("sr_1", old, None)})
+    _run_sync(client)
+    publish_generation(remote, generation=2, labs={renamed: ("SR_1", raw, None)},
+                       assays=[{"assay_id": "SR_1", "platform": "illumina_sr", "calls_sha256": "3" * 64}])
+    install, save, commits = store.install_labs, store._save_state, []
+
+    def killed(*args):
+        commits.append(args)
+        if len(commits) == commit:
+            raise Killed
+        save(*args)
+
+    with monkeypatch.context() as patch:
+        def installing(*args, **kwargs):
+            patch.setattr(store, "_save_state", killed)
+            install(*args, **kwargs)
+
+        patch.setattr(store, "install_labs", installing)
+        with pytest.raises(Killed):
+            _run_sync(client, "--only", "lab")
+    _run_sync(client, "--only", "lab")
+    labs = [path for path in (root / "labs").rglob("*") if path.is_file()]
+    assert {path.relative_to(root).as_posix(): path.read_bytes() for path in labs} == {renamed: raw}
+    assert not any(record["damaged"] for record in _state(client)["retained_labs"].values())
+    if changed:
+        assert old in [(root / rel).read_bytes() for rel in _state(client)["retained_labs"]]
+
+
+def test_two_hard_links_that_differ_in_case_are_two_files(tmp_path):
+    old, new = "labs/sr_1/reads.cram", "labs/sr_1/Reads.cram"
+    storage.put(tmp_path / old, b"READS")
+    if (tmp_path / new).exists():
+        assert store.respelled_labs(tmp_path, [old], [new]) == {new: old}
+    else:
+        os.link(tmp_path / old, tmp_path / new)
+        assert store.respelled_labs(tmp_path, [old], [new]) == {}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs symlinks and POSIX modes")
 @pytest.mark.parametrize("crash", [False, True])
 @pytest.mark.parametrize("retired", [False, True])
 def test_reads_behind_a_relative_link_stay_readable_when_they_are_kept(client, remote, tmp_path, monkeypatch, retired, crash):
     """The donor moved a large file to another disk. A moved relative link would point nowhere."""
+    monkeypatch.setattr(os, "link", another_disk)
     root, disk = client.destination, tmp_path / "disk" / "reads.cram"
     _run_sync(client)
     disk.parent.mkdir()

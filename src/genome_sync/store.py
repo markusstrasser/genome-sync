@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +30,7 @@ from .storage import (
     SnapshotStaleWithdrawn,
     advice,
     check,
+    copy,
     decode,
     encode,
     exists,
@@ -177,6 +178,15 @@ def load_floor(donor_id: str) -> dict[str, Any] | None:
     return doc
 
 
+def floor_lock(donor_id: str):
+    """Guards the floor, which every folder of the donor shares. Taken after `control_lock`, never before it.
+
+    A folder that publishes a report holds it from the check of the floor until the report is in place.
+    So another folder cannot record a withdrawal in between.
+    """
+    return lock(floor_path(donor_id).with_suffix(".lock"))
+
+
 def save_floor(
     donor_id: str,
     current: dict[str, Any],
@@ -184,39 +194,38 @@ def save_floor(
     *,
     manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Monotonically advance and fsync the external anti-rollback floor under a per-donor lock."""
-    with lock(floor_path(donor_id).with_suffix(".lock")):
-        prior = load_floor(donor_id) or {}
-        if prior:
-            wire.check_current_transition(current, raw_current, floor=prior)
-        if manifest is not None:
-            wire.check_manifest_withdrawal_floor(manifest, prior or None)
-        withdrawn = {
-            entry["generation"]: entry["manifest_sha256"]
-            for entry in (*prior.get("withdrawn_generations", ()), *current["withdrawn_generations"])
-        }
-        seen = {**prior.get("seen_generations", {}), **{str(generation): digest for generation, digest in withdrawn.items()}}
-        if current["active_generation"] is not None:
-            seen[str(current["active_generation"])] = current["active_manifest_sha256"]
-        epoch, ledger = prior.get("highest_withdrawal_epoch"), prior.get("highest_withdrawal_ledger_sha256")
-        if manifest is not None and (epoch is None or manifest["withdrawal_epoch"] > epoch):
-            epoch, ledger = manifest["withdrawal_epoch"], manifest["applied_ledger_sha256"]
+    """Monotonically advance and fsync the external anti-rollback floor. The caller holds `floor_lock`."""
+    prior = load_floor(donor_id) or {}
+    if prior:
+        wire.check_current_transition(current, raw_current, floor=prior)
+    if manifest is not None:
+        wire.check_manifest_withdrawal_floor(manifest, prior or None)
+    withdrawn = {
+        entry["generation"]: entry["manifest_sha256"]
+        for entry in (*prior.get("withdrawn_generations", ()), *current["withdrawn_generations"])
+    }
+    seen = {**prior.get("seen_generations", {}), **{str(generation): digest for generation, digest in withdrawn.items()}}
+    if current["active_generation"] is not None:
+        seen[str(current["active_generation"])] = current["active_manifest_sha256"]
+    epoch, ledger = prior.get("highest_withdrawal_epoch"), prior.get("highest_withdrawal_ledger_sha256")
+    if manifest is not None and (epoch is None or manifest["withdrawal_epoch"] > epoch):
+        epoch, ledger = manifest["withdrawal_epoch"], manifest["applied_ledger_sha256"]
 
-        doc: dict[str, Any] = {
-            "schema_version": FLOOR_SCHEMA,
-            "donor_id": donor_id,
-            "highest_control_seq": current["control_seq"],
-            "last_current_sha256": sha(raw_current),
-            "minimum_generation": max(current["minimum_generation"], prior.get("minimum_generation", 0)),
-            "withdrawn_generations": [
-                {"generation": generation, "manifest_sha256": digest} for generation, digest in sorted(withdrawn.items())
-            ],
-            "seen_generations": seen,
-        }
-        if epoch is not None:
-            doc |= {"highest_withdrawal_epoch": epoch, "highest_withdrawal_ledger_sha256": ledger}
-        put(floor_path(donor_id), encode(doc))
-        return doc
+    doc: dict[str, Any] = {
+        "schema_version": FLOOR_SCHEMA,
+        "donor_id": donor_id,
+        "highest_control_seq": current["control_seq"],
+        "last_current_sha256": sha(raw_current),
+        "minimum_generation": max(current["minimum_generation"], prior.get("minimum_generation", 0)),
+        "withdrawn_generations": [
+            {"generation": generation, "manifest_sha256": digest} for generation, digest in sorted(withdrawn.items())
+        ],
+        "seen_generations": seen,
+    }
+    if epoch is not None:
+        doc |= {"highest_withdrawal_epoch": epoch, "highest_withdrawal_ledger_sha256": ledger}
+    put(floor_path(donor_id), encode(doc))
+    return doc
 
 
 def control_lock(root: Path):
@@ -552,7 +561,8 @@ def accept_control(
         guide_text = render_start_here(current, new_state)
 
         # 2. Advance external anti-rollback floor FIRST so a crash can never lose floor progress.
-        save_floor(donor_id, current, raw_current)
+        with floor_lock(donor_id):
+            save_floor(donor_id, current, raw_current)
 
         # 3. Unlink donor_report.txt BEFORE committing WAITING/WITHDRAWN! A failure must not stop the
         # commit. `reclaim_generations` below tries again and reports it.
@@ -659,21 +669,73 @@ def lab_records(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return records
 
 
-def _retain(path: Path, slot: Path, observed_sha: str, size: int) -> None:
+def respelled_labs(root: Path, owned: Collection[str], desired: Collection[str]) -> dict[str, str]:
+    """Names of `desired` that reach the file of an `owned` name, because the disk ignores upper and lower case.
+
+    Maps the new name to the old one. Two real files stay two, even as hard links of each other.
+    """
+
+    def same_entry(new: str, old: str) -> bool:
+        if not (exists(root / new) and exists(root / old) and os.path.samestat(os.lstat(root / new), os.lstat(root / old))):
+            return False
+        folder = root
+        for name, before in zip(new.split("/"), old.split("/"), strict=True):
+            if name != before:
+                return not {name, before} <= set(os.listdir(folder))
+            folder /= name
+        return False
+
+    leaving = {wire._path_alias(rel): rel for rel in set(owned) - set(desired)}
+    pairs = {rel: leaving.get(wire._path_alias(rel)) for rel in set(desired) - set(owned)}
+    return {new: old for new, old in pairs.items() if old is not None and same_entry(new, old)}
+
+
+def _respell(root: Path, rel: str) -> None:
+    """Write each folder and the file of `rel` as the release does. Each step is one rename of one entry."""
+    folder = root
+    for name in rel.split("/"):
+        entries = os.listdir(folder)
+        if name not in entries:
+            stored = next((entry for entry in entries if wire._path_alias(entry) == wire._path_alias(name)), None)
+            if stored is None:
+                return  # The old reads have left. The new ones arrive with the right name.
+            os.rename(folder / stored, folder / name)
+            sync_dir(folder)
+        folder /= name
+
+
+def _link_depth(path: Path) -> int:
+    depth = 0
+    while path.is_symlink():
+        path = path.parent / os.readlink(path)
+        depth += 1
+    return depth
+
+
+def _retain(path: Path, slot: Path, observed_sha: str, size: int, managed: set[Path]) -> None:
     """Move reads to their slot in `_retained/`.
 
-    A relative link would point nowhere from there, so the slot links to the file itself. That file is the
-    donor's own, often on another disk, and stays as it is.
+    If the donor put a link in their place, the slot must keep the bytes that the link shows now. A hard link
+    does that without space: a sync replaces a name and never writes into a file. From another disk, the slot
+    links to the donor's own file, or gets a copy if that file is in a `managed` folder, where a later
+    release can replace it. The donor's file stays where it is, with its mode.
     """
     if not path.is_symlink():
         rename(path, slot)
         os.chmod(slot, 0o400)
         return
-    if not matches(slot, observed_sha, size):  # An interrupted move has made the link already.
+    if not matches(slot, observed_sha, size):  # An interrupted move has filled the slot already.
         if exists(slot):
             remove(slot)
         mkdir(slot.parent)
-        slot.symlink_to(path.resolve(strict=True))
+        target = path.resolve(strict=True)
+        try:
+            os.link(target, slot)
+        except OSError:  # Another disk, or one without hard links.
+            if managed.isdisjoint(target.parents):
+                slot.symlink_to(target)
+            else:
+                copy(target, slot, observed_sha)
         sync_dir(slot.parent)
     remove(path)
 
@@ -691,6 +753,8 @@ def install_labs(
     The first commit records what goes to `_retained/`. The second one claims the new reads, when the old
     ones are gone and before the first new one arrives. So `owned_labs` always has the digest of the file
     in place. After an interruption the same steps finish the work.
+
+    Reads that only change between upper and lower case stay in place on a disk that ignores case.
     """
     desired = lab_records(manifest)
     with control_lock(root):
@@ -701,7 +765,14 @@ def install_labs(
         require(current is not None, "missing .genome-sync/CURRENT.json")
         assert current is not None
         owned, retained = state["owned_labs"], dict(state["retained_labs"])
-        leaving = sorted(rel for rel in {rel for rel, _ in moves} | (owned.keys() - desired.keys()) if exists(root / rel))
+        arriving = {rel for rel, _ in moves}
+        respelled = respelled_labs(root, owned, desired)
+        # One file can have an old and a new name here. It leaves once, by the old one, or not at all.
+        staying = respelled.keys() | {old for new, old in respelled.items() if new not in arriving}
+        leaving = sorted(rel for rel in (arriving | (owned.keys() - desired.keys())) - staying if exists(root / rel))
+        managed = {
+            folder.resolve() for rel in {*owned, *desired} for folder in (root / rel).parents if folder.is_relative_to(root)
+        }
         slots: dict[str, str] = {}
         for rel in [] if prune else leaving:
             with (root / rel).open("rb") as source:
@@ -719,13 +790,16 @@ def install_labs(
         guide_text = render_start_here(current, installed)  # A budget error must come before the first move.
         _save_state(root, {**state, "retained_labs": retained})
 
-        for rel in leaving:
+        # A link to other reads that leave goes before them, while it still leads somewhere.
+        for rel in leaving if prune else sorted(leaving, key=lambda rel: _link_depth(root / rel), reverse=True):
             if prune:
                 remove(root / rel, prune_to=root)
             else:
                 record = retained[slots[rel]]
-                _retain(root / rel, root / slots[rel], record["observed_sha256"], record["bytes"])
+                _retain(root / rel, root / slots[rel], record["observed_sha256"], record["bytes"], managed)
                 prune_empty_parents(root / rel, root)
+        for rel in respelled:
+            _respell(root, rel)
         _save_state(root, installed)
         for rel, staged in moves:
             rename(staged, root / rel)
@@ -828,22 +902,23 @@ def activate_generation(
         guide_text = render_start_here(current, new_state)  # A budget error must come before the commit.
 
         # Commit external floor -> CURRENT.json -> state.json, then refresh the donor's root files.
-        save_floor(donor_id, current, raw_current, manifest=manifest)
-        survey = files.get(SURVEY)
-        if (
-            survey is not None
-            and exists(root / SURVEY)
-            and not prior.get("owns_survey")
-            and not matches(root / SURVEY, survey["sha256"], survey["bytes"])
-        ):
-            # Preserve a donor-authored survey.md under _retained/ rather than overwriting it silently.
-            donor_survey = read(root / SURVEY)
-            put(root / retained_slot(root, SURVEY, sha(donor_survey), {}), donor_survey, mode=0o644)
-        if prior.get("active_manifest_sha256") != active_sha:
-            _unlink_root_copies(root, prior_state)
-        put(current_path(root), raw_current, mode=0o600)
-        _save_state(root, new_state)
-        _publish_root(root, manifest, target_dir, guide_text)
+        with floor_lock(donor_id):
+            save_floor(donor_id, current, raw_current, manifest=manifest)
+            survey = files.get(SURVEY)
+            if (
+                survey is not None
+                and exists(root / SURVEY)
+                and not prior.get("owns_survey")
+                and not matches(root / SURVEY, survey["sha256"], survey["bytes"])
+            ):
+                # Preserve a donor-authored survey.md under _retained/ rather than overwriting it silently.
+                donor_survey = read(root / SURVEY)
+                put(root / retained_slot(root, SURVEY, sha(donor_survey), {}), donor_survey, mode=0o644)
+            if prior.get("active_manifest_sha256") != active_sha:
+                _unlink_root_copies(root, prior_state)
+            put(current_path(root), raw_current, mode=0o600)
+            _save_state(root, new_state)
+            _publish_root(root, manifest, target_dir, guide_text)
 
     reclaim_generations(root)
     return load_local_state(root) or new_state
@@ -935,13 +1010,22 @@ def reclaim_generations(
                 if name.startswith(DOWNLOAD_PREFIX) and (keep is None or name != keep.name):
                     delete(f"{STATE_DIR}/{name}", remove_tree)
         if state is None:
-            return finish()
+            finish()
+            unknown = [f"{GENERATIONS_DIR}/{name}" for name in installed if _GEN_PREFIX_RE.fullmatch(name)]
+            unknown += [REPORT] if left(REPORT) else []
+            require(
+                not unknown,
+                f"{state_path(root)} is missing, so {', '.join(unknown)} may be withdrawn. Do not use them. "
+                "Run genome-sync sync --only results",
+            )
+            return removed
         active = state["status"] == "ACTIVE"
         keep_prefix = state.get("active_prefix") if active else None
         owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
         candidates = {*owned, *filter(_GEN_PREFIX_RE.fullmatch, installed)}
         matched_delivered_survey = False
         pending_survey_hashes: list[str] = list(state.get("pending_survey_sha256") or ())
+        proofs: set[str] = set()  # Releases whose survey.md may be the only proof of what the root copy is.
         unread_survey_prefixes: set[str] = set()
         if not active:
             for name in _root_copies(state):
@@ -955,6 +1039,7 @@ def reclaim_generations(
                     try:
                         if exists(gen_survey):
                             expected_hashes.add(sha(read(gen_survey)))
+                            proofs.add(prefix)
                     except OSError as exc:
                         failures.append((f"{GENERATIONS_DIR}/{prefix}/{SURVEY}", exc))
                         unread_survey_prefixes.add(prefix)
@@ -979,13 +1064,15 @@ def reclaim_generations(
             "pending_survey_sha256": pending_survey_hashes if survey_left else [],
         }
         # The generations can be the only proof that survey.md was delivered, so record it before they go.
-        # A full disk must not keep them. The commit at the end tries again and reports it.
-        with suppress(OSError):
+        try:
             commit(state, survey_claim)
+            claimed = True
+        except OSError:
+            claimed = False
         for prefix in sorted(candidates - {keep_prefix}):
-            # Delete all withdrawn genomic results immediately; if survey.md could not be read and
-            # root/survey.md is still present, keep only survey.md itself as ownership proof until settled.
-            if prefix in unread_survey_prefixes and left(SURVEY):
+            # Delete all withdrawn genomic results immediately, even on a full disk. If root/survey.md is still
+            # present and its owner is neither known nor on record, keep only survey.md itself as the proof.
+            if (prefix in unread_survey_prefixes or (prefix in proofs and not claimed)) and left(SURVEY):
                 gen_dir = root / GENERATIONS_DIR / prefix
                 if gen_dir.is_dir() and not gen_dir.is_symlink():
                     with suppress(OSError):
@@ -998,6 +1085,15 @@ def reclaim_generations(
                 continue
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)
+        if not claimed:  # The deletion can have made the space that the record needs.
+            try:
+                commit(state, survey_claim)
+            except OSError as exc:  # The proof stays, so the next run can still tell whose survey.md this is.
+                failures.append((f"{STATE_DIR}/{STATE_FILE}", exc))
+                return finish()
+            for prefix in sorted(proofs):
+                if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
+                    removed.append(prefix)
 
         updated_owned = [p for p in owned if p == keep_prefix or left(f"{GENERATIONS_DIR}/{p}")]
         retained = dict(state.get("retained_labs", {}))
@@ -1091,12 +1187,13 @@ def _check_control_and_manifest(
     if not exists(root / REPORT):  # An activation was interrupted after it deleted the old report.
         with control_lock(root):
             if load_local_state(root) == state:
-                # A withdrawal raises the floor first, and can have died before it changed anything else.
-                floor = load_floor(donor_id)
-                if floor is not None:
-                    wire.check_current_transition(current, raw_current, floor=floor)
-                    wire.check_manifest_withdrawal_floor(manifest, floor)
-                _publish_root(root, manifest, gen_dir, render_start_here(current, state))
+                # A withdrawal raises the floor first, from this folder or another one of the same donor.
+                with floor_lock(donor_id):
+                    floor = load_floor(donor_id)
+                    if floor is not None:
+                        wire.check_current_transition(current, raw_current, floor=floor)
+                        wire.check_manifest_withdrawal_floor(manifest, floor)
+                    _publish_root(root, manifest, gen_dir, render_start_here(current, state))
     return {
         "donor_id": donor_id,
         "status": state["status"],
