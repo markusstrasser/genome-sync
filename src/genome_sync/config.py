@@ -10,6 +10,7 @@ from . import storage
 from .storage import Refused, decode, encode, put, require
 
 SCHEMA = "genome-sync-config/v5"
+BASH_SCHEMA = "genome-sync-config/v4"  # Its access was in the credential store of the system.
 SECTIONS = ("", "results", "lab")
 
 
@@ -45,7 +46,12 @@ def load() -> Config | None:
         file.chmod(0o600)
     try:
         doc = decode(raw)
-        require(doc.pop("schema_version") == SCHEMA, "unsupported schema")
+        schema = doc.pop("schema_version")
+        if schema == BASH_SCHEMA:  # Without access, but a renewal keeps the donor, the folder and the choice.
+            skipped = doc.pop("exclude")
+            doc["only"] = doc["only"] or {"": "", "lab": "results", "results": "lab"}[skipped]
+        else:
+            require(schema == SCHEMA, "unsupported schema")
         saved = Config(**doc)
         require(
             all(isinstance(value, str) for value in asdict(saved).values())

@@ -401,6 +401,40 @@ def test_a_failed_check_saves_nothing_and_the_code_works_again(cloud, donor_env,
     assert activate(donor_env, "GS1.truncated").returncode == 1
 
 
+def write_v4(client, **changes) -> bytes:
+    """The setup file of the Bash client. Its access was in the credential store of the system."""
+    client.config_file.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"schema_version": "genome-sync-config/v4", "donor": "tester", "destination": str(client.destination),
+           "only": "", "exclude": ""}
+    client.config_file.write_text(json.dumps({**doc, **changes}, sort_keys=True, separators=(",", ":")) + "\n")
+    return client.config_file.read_bytes()
+
+
+@pytest.mark.parametrize("section, only", [
+    ({}, ""), ({"exclude": "lab"}, "results"), ({"exclude": "results"}, "lab"), ({"only": "lab"}, "lab")])
+def test_renewal_of_a_v4_setup_keeps_its_folder_and_choice(cloud, donor_env, section, only):
+    """Otherwise the next sync fills another folder, and the old one never hears of a withdrawal."""
+    client = donor_env
+    write_v4(client, **section)
+    blocked = run_cli(client, "sync")
+    assert blocked.returncode == 1 and "genome-sync activate" in blocked.stderr
+    code, _ = cloud.issue(PINNED)
+    done = activate(client, code)
+    assert done.returncode == 0, done.stderr
+    saved = config.load()
+    assert (saved.donor, saved.destination, saved.only) == ("tester", str(client.destination), only)
+    assert (saved.key_id, saved.application_key) == (GRANT.key_id, GRANT.application_key)
+    assert json.loads(client.config_file.read_bytes())["schema_version"] == config.SCHEMA
+
+
+def test_activation_never_changes_the_v4_setup_of_another_donor(cloud, donor_env):
+    before = write_v4(donor_env, donor="someone-else")
+    code, _ = cloud.issue(PINNED)
+    refused = activate(donor_env, code)
+    assert refused.returncode == 1 and "another profile" in refused.stderr
+    assert donor_env.config_file.read_bytes() == before
+
+
 def test_activation_replaces_an_unreadable_config(cloud, donor_env):
     client = donor_env
     client.config_file.parent.mkdir(parents=True)
