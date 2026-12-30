@@ -397,6 +397,79 @@ def test_gc_deletes_withdrawn_staged_results_or_fails(saved, monkeypatch, state_
     assert not stage.exists() and not partial.exists()
 
 
+def tree(folder: Path) -> list[tuple[str, bytes | None]]:
+    return sorted((str(p.relative_to(folder)), p.read_bytes() if p.is_file() else None) for p in folder.rglob("*"))
+
+
+UNRELATED = (".staging-family-photos", ".damaged-archive", ".install-notes", ".staging-g1-photos",
+             ".staging-g0-0123456789ab", ".staging-g1-0123456789ab-old", ".damaged-g1-0123456789ab")
+
+
+def test_gc_leaves_a_folder_without_genome_sync_state_untouched(saved, tmp_path):
+    """The prefixes alone once matched, before anything showed that the folder was ours."""
+    folder = tmp_path / "pictures"
+    for name in (*UNRELATED, ".staging-g1-0123456789ab"):
+        (folder / GENERATIONS_DIR / name).mkdir(parents=True)
+        (folder / GENERATIONS_DIR / name / "keep.jpg").write_bytes(b"photo")
+    before = tree(folder)
+    run = run_cli(saved, "local", "gc", str(folder))
+    assert run.returncode == 0 and json.loads(run.stdout) == {"removed_generations": []}, run.stderr
+    assert store.reclaim_generations(folder, partials=True) == []
+    assert tree(folder) == before  # Not even a lock file was added.
+
+
+def test_gc_deletes_only_complete_generated_names(saved, monkeypatch):
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    prefix = store.load_local_state(root)["active_prefix"]
+    folder = store.generation_dir(root, prefix)
+
+    # A crash in the middle of a repair leaves the real `.damaged-*` folder.
+    folder.chmod(0o700)
+    (folder / DB).chmod(0o600)
+    (folder / DB).write_bytes(b"damaged")
+
+    def killed(*_):
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_chmod_readonly_tree", killed)
+        with pytest.raises(Killed):
+            run_cli(saved, "sync", "--yes")
+    generations = root / GENERATIONS_DIR
+    [damaged] = generations.glob(".damaged-*")
+    abandoned = [damaged.name, ".staging-g1-0123456789ab", f".install-{prefix}-{os.getpid()}"]
+    for name in (*UNRELATED, *abandoned[1:]):
+        (generations / name).mkdir()
+        (generations / name / "file").write_bytes(b"data")
+
+    done = run_cli(saved, "local", "gc", str(root))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {"removed_generations": sorted(abandoned)}
+    assert sorted(path.name for path in generations.iterdir()) == sorted((*UNRELATED, prefix))
+    assert run_cli(saved, "sync", "--yes").returncode == 0  # The sweep of a sync spares them too.
+    assert all((generations / name / "file").read_bytes() == b"data" for name in UNRELATED)
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX folder permissions")
+def test_a_read_only_donor_folder_does_not_keep_withdrawn_results(saved):
+    """The guide cannot be written then. That once ended the call before it deleted the results."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    folder = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    raw = withdraw(saved)
+    root.chmod(0o555)
+    try:
+        with pytest.raises(PermissionError, match="Permission denied"):
+            store.accept_control(root, raw, pubkeys=TEST_PUBKEYS)
+        assert not folder.exists() and store.load_local_state(root)["status"] == "WITHDRAWN"
+        assert run_cli(saved, "sync", "--yes").returncode == 1  # It stays loud.
+    finally:
+        root.chmod(0o700)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert not (root / REPORT).exists() and "WITHDRAWN" in (root / GUIDE).read_text(encoding="utf-8")
+
+
 def test_the_sweep_keeps_the_download_folder_of_this_sync_behind_a_symlink(saved, tmp_path):
     assert run_cli(saved, "sync", "--yes").returncode == 0
     link = tmp_path / "link"
@@ -475,6 +548,38 @@ def test_a_withdrawal_does_not_change_how_a_lab_replacement_is_recovered(saved, 
     assert run_cli(saved, "sync", "--yes").returncode == 0
     assert live.read_bytes() == (new if committed else old)
     assert not list(staged.glob("*.old")) and not (staged / transaction.ROLLBACK_MARKER).exists()
+
+
+@pytest.mark.parametrize("only", ["all", "lab"])
+def test_a_repair_in_the_same_second_survives_a_crash_before_it_is_settled(saved, monkeypatch, only):
+    """Both commits write the same state. A digest of it took the repair for uncommitted and undid it."""
+    root = saved.destination
+    monkeypatch.setattr(store, "_now_utc", lambda: "2026-12-29T19:00:00Z")
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    first = store.load_local_state(root)
+    live = root / "labs/sr_1/reads.cram"
+    good = live.read_bytes()
+    live.chmod(0o600)
+    live.write_bytes(b"DAMAGED")
+
+    def killed(*_, **__):
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transaction, "_settle", killed)
+        with pytest.raises(Killed):
+            run_cli(saved, "sync", "--yes", "--only", only, "--prune")
+    second = store.load_local_state(root)
+    [backup] = transaction.staged_labs(root).glob("*.old")
+    assert live.read_bytes() == good and backup.read_bytes() == b"DAMAGED"
+    assert first.pop("lab_commit_id") != second.pop("lab_commit_id")
+    assert first == second  # The trap is set: only the ID tells the two commits apart.
+
+    # Neither gc nor accepting CURRENT.json again may change the ID before the recovery.
+    assert run_cli(saved, "local", "gc", str(root)).returncode == 0
+    store.accept_control(root, store.current_path(root).read_bytes(), pubkeys=TEST_PUBKEYS)
+    assert transaction.recover(root) is True
+    assert live.read_bytes() == good and not backup.exists()
 
 
 # --- disk space

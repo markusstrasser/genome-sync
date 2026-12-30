@@ -25,7 +25,7 @@ from .storage import (
 )
 
 ROLLBACK_MARKER = "rollback.json"
-ROLLBACK_SCHEMA = "genome-sync-rollback/v2"
+ROLLBACK_SCHEMA = "genome-sync-rollback/v3"
 
 # A closed terminal sends SIGHUP on POSIX and SIGBREAK on Windows.
 _TERMINATION_SIGNALS = tuple(
@@ -92,6 +92,11 @@ def _settle(root: Path, *, committed: bool) -> None:
     remove(marker)
 
 
+def _committed(root: Path, prior: str | None) -> bool:
+    """True if `state.json` records a lab commit after `prior`. A lost state proves none."""
+    return store.lab_commit(root) not in (None, prior)
+
+
 def recover(root: Path) -> bool:
     """Finish an interrupted lab replacement: keep it if `state.json` committed it, else undo it."""
     recovered = False
@@ -99,8 +104,11 @@ def recover(root: Path) -> bool:
     marker = staged / ROLLBACK_MARKER
     if exists(marker):
         record = load(marker)
-        require(isinstance(record, dict), f"unreadable lab rollback record {marker}")
-        _settle(root, committed=store.lab_commit(root) != record.get("prior_state_sha256"))
+        require(
+            isinstance(record, dict) and "prior_lab_commit" in record,
+            f"unreadable lab rollback record {marker}",
+        )
+        _settle(root, committed=_committed(root, record["prior_lab_commit"]))
         recovered = True
     require(not list(staged.glob("*.old")), f"unresolved lab backups in {staged}; move them away and sync again")
     return recovered
@@ -158,7 +166,7 @@ def replacing(root: Path, moves: list[tuple[str, Path]], *, retain_replaced: boo
     prior = store.lab_commit(root)
     put(
         staged / ROLLBACK_MARKER,
-        encode({"schema": ROLLBACK_SCHEMA, "prior_state_sha256": prior, "entries": entries}),
+        encode({"schema": ROLLBACK_SCHEMA, "prior_lab_commit": prior, "entries": entries}),
     )
     try:
         for entry in entries:
@@ -169,7 +177,7 @@ def replacing(root: Path, moves: list[tuple[str, Path]], *, retain_replaced: boo
         yield retained
     except BaseException:
         with _signals(signal.SIG_IGN, *_TERMINATION_SIGNALS, signal.SIGINT):
-            _settle(root, committed=store.lab_commit(root) != prior)
+            _settle(root, committed=_committed(root, prior))
         raise
     with _signals(signal.SIG_IGN, *_TERMINATION_SIGNALS, signal.SIGINT):
         _settle(root, committed=True)

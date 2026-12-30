@@ -161,8 +161,10 @@ def _local(arguments: list[str]) -> None:
     if args.operation == "verify":
         result = store.verify_local(root)
     elif args.operation == "gc":
-        with store.sync_lock(root):  # A running sync owns its staged results.
-            removed = store.reclaim_generations(root, prune_retained=args.prune, partials=True)
+        removed = []
+        if storage.exists(store.state_dir(root)):  # Otherwise nothing here is ours. A lock would create it.
+            with store.sync_lock(root):  # A running sync owns its staged results.
+                removed = store.reclaim_generations(root, prune_retained=args.prune, partials=True)
         result = {"removed_generations": removed}
     else:
         result = store.load_local_state(root) or {"status": "UNINITIALIZED"}

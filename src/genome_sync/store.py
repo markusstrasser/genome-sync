@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import secrets
 import shutil
 from collections.abc import Callable
 from contextlib import suppress
@@ -59,9 +60,12 @@ START_HERE_MAX_BYTES = 2048
 VALID_STATUSES = frozenset({"ACTIVE", "WAITING", "WITHDRAWN"})
 _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
 DOWNLOAD_PREFIX = "download-"
-# Folders in `generations/` that only a running sync may own.
-_PARTIAL_PREFIXES = (".staging-", ".install-", ".damaged-")
-_LAB_COMMIT = "lab_commit_sha256"
+# Folders in `generations/` that only a running sync may own, by their complete generated names:
+# `.staging-<prefix>` (sync.py), `.install-<prefix>-<pid>` and `.damaged-<prefix>-<pid>` (below).
+_PARTIAL_RE = re.compile(
+    rf"\.staging-{_GEN_PREFIX_RE.pattern}|\.(?:install|damaged)-{_GEN_PREFIX_RE.pattern}-[1-9][0-9]*"
+)
+_LAB_COMMIT = "lab_commit_id"
 
 # Client-only trust root configuration (kept out of pure shared `wire.py`).
 # Production release builds inject real pins; source checkouts ship empty (fail closed).
@@ -306,14 +310,20 @@ def load_local_state(root: Path) -> dict[str, Any] | None:
 
 
 def lab_commit(root: Path) -> str | None:
-    """Identify the last activation or lab-only sync. Every other change of `state.json` keeps it."""
+    """The random ID of the last sync that committed lab files. Every other change of `state.json` keeps it.
+
+    A digest of the state cannot replace it: a repair can commit the same state twice in one second.
+    """
     path = state_path(root)
     if not exists(path):
         return None
-    raw = read(path)
-    state = decode(raw)
+    state = load(path)
     require(isinstance(state, dict), "corrupt local state.json")
-    return state.get(_LAB_COMMIT, sha(raw))
+    return state.get(_LAB_COMMIT)
+
+
+def _new_lab_commit() -> str:
+    return secrets.token_hex(16)
 
 
 def _rewrite_state(root: Path, state: dict[str, Any]) -> None:
@@ -698,14 +708,22 @@ def accept_control(
         # 4. Persist verbatim CURRENT.json, local state.json, EVIDENCE.md, and START_HERE.md.
         put(current_path(root), raw_current, mode=0o600)
         _rewrite_state(root, new_state)
-        _ensure_evidence_md(root)
-        put(root / GUIDE, guide_text.encode("utf-8"), mode=0o644)
+        guide_error: OSError | None = None
+        try:
+            _ensure_evidence_md(root)
+            put(root / GUIDE, guide_text.encode("utf-8"), mode=0o644)
+        except OSError as exc:  # A read-only donor folder must not keep withdrawn results. Raised below.
+            guide_error = exc
 
     # At-rest withdrawal deletion (Decision #2): immediately delete withdrawn generations/g<N>-<sha>/
     # outside control_lock under gc_lock so direct DuckDB cannot read withdrawn rows.
-    if status == "WITHDRAWN" or (status != "ACTIVE" and exists(root / REPORT)):
-        reclaim_generations(root)
-        return load_local_state(root) or new_state
+    try:
+        if status == "WITHDRAWN" or (status != "ACTIVE" and exists(root / REPORT)):
+            reclaim_generations(root)
+            new_state = load_local_state(root) or new_state
+    finally:
+        if guide_error is not None:
+            raise guide_error
     return new_state
 
 
@@ -957,7 +975,7 @@ def record_labs(
         state["owned_labs"], state["retained_labs"], state["pending_lab_cleanup"] = _plan_lab_records(
             root, manifest, state, labs_synced=True, prune_labs=prune_labs, extra_retained=extra_retained
         )
-        state.pop(_LAB_COMMIT, None)
+        state[_LAB_COMMIT] = _new_lab_commit()
         put(state_path(root), encode(state, wire=True), mode=0o600)
     _apply_pending_lab_cleanup(root)
 
@@ -1095,6 +1113,7 @@ def activate_generation(
             "owned_labs": owned_labs,
             "retained_labs": retained_labs,
             "pending_lab_cleanup": pending_cleanup,
+            _LAB_COMMIT: _new_lab_commit() if labs_synced else lab_commit(root),
             "unresolved_control": None,
             "checked_at": now,
         }
@@ -1123,8 +1142,12 @@ def reclaim_generations(
 
     `partials` also deletes what an interrupted sync left, except `keep`: staged results, which can
     be withdrawn by now, and partial downloads. Only a caller that holds the sync lock may ask for it.
+
+    A folder that genome-sync never used stays untouched.
     """
     root = root.resolve()
+    if not exists(state_dir(root)):  # Taking a lock would create it.
+        return []
     removed: list[str] = []
     failures: list[tuple[str, OSError]] = []
 
@@ -1169,7 +1192,7 @@ def reclaim_generations(
         installed = names(GENERATIONS_DIR)
         if partials:
             for name in installed:
-                if name.startswith(_PARTIAL_PREFIXES) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
+                if _PARTIAL_RE.fullmatch(name) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
                     removed.append(name)
             for name in names(STATE_DIR):
                 if name.startswith(DOWNLOAD_PREFIX) and (keep is None or name != keep.name):
