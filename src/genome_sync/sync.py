@@ -597,11 +597,12 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     )
 
     def _clean_withdrawn_stage() -> None:
-        if stage.name.startswith(".staging-") and not stage.is_symlink():
+        if stage.name.startswith(".staging-") and _no_symlink_below(stage, root):
             try:
                 _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
             except Refused:
-                remove_tree(stage)
+                if _no_symlink_below(stage, root):
+                    remove_tree(stage)
 
     try:
         if plan.result_clones or plan.moves or plan.downloads or plan.resumed or retired or (options.prune and options.labs and state.get("retained_labs")):

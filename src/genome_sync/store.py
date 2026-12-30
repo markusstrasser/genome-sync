@@ -934,14 +934,22 @@ def activate_generation(
                 _save_state(root, new_state)
                 _publish_root(root, manifest, target_dir, guide_text)
         except Refused:
-            if staged_gen_dir.name.startswith(".staging-") and not staged_gen_dir.is_symlink() and exists(staged_gen_dir):
+            gen_root = root / GENERATIONS_DIR
+            if (
+                staged_gen_dir.name.startswith(".staging-")
+                and staged_gen_dir.parent == gen_root
+                and not gen_root.is_symlink()
+                and not staged_gen_dir.is_symlink()
+                and exists(staged_gen_dir)
+            ):
                 floor = load_floor(donor_id)
                 if floor is not None:
                     try:
                         wire.check_current_transition(current, raw_current, floor=floor)
                         wire.check_manifest_withdrawal_floor(manifest, floor)
                     except Refused:
-                        remove_tree(staged_gen_dir)
+                        if not gen_root.is_symlink() and not staged_gen_dir.is_symlink():
+                            remove_tree(staged_gen_dir)
             raise
 
     reclaim_generations(root)
