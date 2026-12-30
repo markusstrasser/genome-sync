@@ -161,7 +161,9 @@ def _local(arguments: list[str]) -> None:
     if args.operation == "verify":
         result = store.verify_local(root)
     elif args.operation == "gc":
-        result = {"removed_generations": store.reclaim_generations(root, prune_retained=args.prune)}
+        with store.sync_lock(root):  # A running sync owns its staged results.
+            removed = store.reclaim_generations(root, prune_retained=args.prune, partials=True)
+        result = {"removed_generations": removed}
     else:
         result = store.load_local_state(root) or {"status": "UNINITIALIZED"}
     print(json.dumps(result, sort_keys=True))

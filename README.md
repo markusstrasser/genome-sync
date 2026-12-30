@@ -25,7 +25,7 @@ Your access is a B2 key that can only read your own delivery. It is saved with t
   - Exit `0`: verified JSON `{"freshness": {...}, "rows": [...]}`.
   - Exit `2`: SQL syntax/binder/catalog/permission error (`Folder verification is intact; fix your SQL and retry.`).
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
-- `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection. `gc` and `sync` exit `1` and name the files if a withdrawn or replaced file cannot be deleted. The withdrawal is already recorded then, and the next run tries again. On Windows, close any program that has `genome.duckdb` open.
+- `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection. `gc` and `sync` exit `1` and name the files if a withdrawn or replaced file cannot be deleted. The withdrawal is already recorded then, and the next run tries again. `gc` also deletes the staged results and partial downloads of an interrupted sync, so it refuses to run during a sync. On Windows, close any program that has `genome.duckdb` open.
 - `genome-sync doctor` — offline check of the configuration, folder, DuckDB and B2 library.
 - `genome-sync invite --pubkeys @operator-keys.json [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation carrying pinned operator public keys.
 

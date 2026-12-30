@@ -13,7 +13,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -139,7 +139,7 @@ class Plan:
     downloads: list[tuple[Item, Path]] = field(default_factory=list)
     copies: list[tuple[Path, Path, str]] = field(default_factory=list)
     moves: list[tuple[str, Path]] = field(default_factory=list)
-    replaced_bytes: int = 0
+    replaced_bytes: int = 0  # copied to _retained/ before the replacement
     unchanged: int = 0
     resumed: int = 0
 
@@ -199,7 +199,9 @@ def lab_items(manifest: dict[str, Any]) -> list[Item]:
     ]
 
 
-def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan) -> None:
+def _plan_labs(
+    root: Path, items: list[Item], state: dict[str, Any], plan: Plan, *, retain_replaced: bool
+) -> None:
     owned = state.get("owned_labs", {})
     staged = transaction.staged_labs(root)
     seen: Counter[str] = Counter()
@@ -216,7 +218,8 @@ def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan)
                 f"{item.rel} is already in this folder with other contents and is not managed by genome-sync. "
                 "Move it away or choose an empty folder. No file was replaced",
             )
-            plan.replaced_bytes += live.stat().st_size
+            if retain_replaced:
+                plan.replaced_bytes += live.stat().st_size
         plan.moves.append((item.rel, slot))
         if matches(slot, item.sha256, item.bytes):
             plan.resumed += 1
@@ -373,17 +376,16 @@ def _recheck(remote: Remote, options: Options, raw_current: bytes, stage: Path) 
 def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     root, donor = options.root, options.donor
     pubkeys = store.resolve_pubkeys()
-    sizes = remote.sizes()
     raw_current = remote.read(CURRENT_FILE)
     _, current, _ = wire.verify_current(raw_current, pubkeys=pubkeys, expected_donor_id=donor)
     if options.dry_run:
         store.check_transition(root, raw_current, current, pubkeys=pubkeys)
     else:
-        # Even `--only lab` records a visible withdrawal at once.
-        store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
-        # Only then clean up, so that a file that cannot be deleted never delays a withdrawal.
+        # Even `--only lab` records a visible withdrawal at once. Only then clean up, so that neither
+        # a file that cannot be deleted nor a stuck lab backup ever delays a withdrawal.
+        with suppress(store.CleanupFailed):  # The sweep tries again and names everything that is left.
+            store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
         transaction.sweep(root, keep=work)
-        store.reclaim_generations(root)
 
     state = store.load_local_state(root) or {}
     generation = current["active_generation"]
@@ -421,7 +423,8 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     elif options.results:
         plan.downloads += [(item, stage / item.rel) for item in result_items(manifest, prefix)]
     if options.labs:
-        _plan_labs(root, lab_items(manifest), state, plan)
+        _plan_labs(root, lab_items(manifest), state, plan, retain_replaced=not options.prune)
+    sizes = remote.sizes()
     for item, _ in plan.downloads:
         require(sizes.get(item.remote) == item.stored_bytes, f"{item.rel} is missing or has another size in B2")
 
@@ -491,8 +494,7 @@ def run(options: Options, key_id: str, application_key: str) -> tuple[str, str]:
     remote = Remote(options.donor, key_id, application_key, jobs=options.jobs)
     mkdir(root)
     with store.sync_lock(root):
-        transaction.recover(root)
         with tempfile.TemporaryDirectory(
-            prefix=transaction.DOWNLOAD_PREFIX, dir=store.state_dir(root), ignore_cleanup_errors=True
+            prefix=store.DOWNLOAD_PREFIX, dir=store.state_dir(root), ignore_cleanup_errors=True
         ) as work:
             return _run(remote, options, Path(work))

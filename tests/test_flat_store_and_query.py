@@ -763,7 +763,7 @@ def test_s13_partial_download_and_sigkill_lab_rollback_recovery(
     (staged / transaction.ROLLBACK_MARKER).write_bytes(
         encode({
             "schema": transaction.ROLLBACK_SCHEMA,
-            "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
+            "prior_state_sha256": store.lab_commit(client.destination),
             "entries": [{"rel": "labs/sr_1/reads.cram", "staged": "new.1", "replaced": True}],
         })
     )
@@ -955,7 +955,7 @@ def test_s14b_floor_equal_seq_conflict_notice_withdrawal_changes_and_staged_roll
     (staged_dir / transaction.ROLLBACK_MARKER).write_bytes(
         encode({
             "schema": transaction.ROLLBACK_SCHEMA,
-            "prior_state_sha256": sha(store.state_path(client.destination).read_bytes()),
+            "prior_state_sha256": store.lab_commit(client.destination),
             "entries": [{"rel": "labs/lr_kill/reads.bam", "staged": "sigkill.2", "replaced": False}],
         })
     )

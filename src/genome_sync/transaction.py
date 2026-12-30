@@ -11,7 +11,6 @@ from typing import Any
 
 from . import store
 from .storage import (
-    GENERATIONS_DIR,
     STATE_DIR,
     canonical,
     copy,
@@ -20,17 +19,13 @@ from .storage import (
     load,
     prune_empty_parents,
     put,
-    read,
     remove,
-    remove_tree,
     rename,
     require,
-    sha,
 )
 
 ROLLBACK_MARKER = "rollback.json"
 ROLLBACK_SCHEMA = "genome-sync-rollback/v2"
-DOWNLOAD_PREFIX = "download-"
 
 # A closed terminal sends SIGHUP on POSIX and SIGBREAK on Windows.
 _TERMINATION_SIGNALS = tuple(
@@ -69,11 +64,6 @@ def staged_labs(root: Path) -> Path:
     return root / STATE_DIR / "staged-labs"
 
 
-def _state_digest(root: Path) -> str | None:
-    path = store.state_path(root)
-    return sha(read(path)) if exists(path) else None
-
-
 def _settle(root: Path, *, committed: bool) -> None:
     """Drop the backups of a committed replacement, or put every file back where it was."""
     staged = staged_labs(root)
@@ -103,32 +93,26 @@ def _settle(root: Path, *, committed: bool) -> None:
 
 
 def recover(root: Path) -> bool:
-    """Finish an interrupted lab replacement. It compares `state.json`, so run it before any change to that."""
+    """Finish an interrupted lab replacement: keep it if `state.json` committed it, else undo it."""
     recovered = False
     staged = staged_labs(root)
     marker = staged / ROLLBACK_MARKER
     if exists(marker):
         record = load(marker)
         require(isinstance(record, dict), f"unreadable lab rollback record {marker}")
-        _settle(root, committed=_state_digest(root) != record.get("prior_state_sha256"))
+        _settle(root, committed=store.lab_commit(root) != record.get("prior_state_sha256"))
         recovered = True
     require(not list(staged.glob("*.old")), f"unresolved lab backups in {staged}; move them away and sync again")
     return recovered
 
 
 def sweep(root: Path, *, keep: Path | None = None) -> bool:
-    """Recover, then delete partial downloads except `keep`. Needs the sync lock."""
-    recovered = recover(root)
-    leftovers = [
-        *(root / STATE_DIR).glob(f"{DOWNLOAD_PREFIX}*"),
-        *(root / GENERATIONS_DIR).glob(".staging-*"),
-        *(root / GENERATIONS_DIR).glob(".install-*"),
-        *(root / GENERATIONS_DIR).glob(".damaged-*"),
-    ]
-    leftovers = [path for path in leftovers if path != keep]
-    for leftover in leftovers:
-        remove_tree(leftover)
-    return recovered or bool(leftovers)
+    """Clean up after an interrupted sync, except `keep`. Needs the sync lock.
+
+    Deletes withdrawn and partial results first, so that a stuck lab backup never keeps them.
+    """
+    removed = store.reclaim_generations(root, partials=True, keep=keep)
+    return recover(root) or bool(removed)
 
 
 def _retain(root: Path, rel: str, state: dict[str, Any], retained: dict[str, dict[str, Any]]) -> None:
@@ -171,7 +155,7 @@ def replacing(root: Path, moves: list[tuple[str, Path]], *, retain_replaced: boo
             if entry["replaced"]:
                 _retain(root, entry["rel"], state, retained)
 
-    prior = _state_digest(root)
+    prior = store.lab_commit(root)
     put(
         staged / ROLLBACK_MARKER,
         encode({"schema": ROLLBACK_SCHEMA, "prior_state_sha256": prior, "entries": entries}),
@@ -185,7 +169,7 @@ def replacing(root: Path, moves: list[tuple[str, Path]], *, retain_replaced: boo
         yield retained
     except BaseException:
         with _signals(signal.SIG_IGN, *_TERMINATION_SIGNALS, signal.SIGINT):
-            _settle(root, committed=_state_digest(root) != prior)
+            _settle(root, committed=store.lab_commit(root) != prior)
         raise
     with _signals(signal.SIG_IGN, *_TERMINATION_SIGNALS, signal.SIGINT):
         _settle(root, committed=True)

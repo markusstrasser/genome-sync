@@ -177,8 +177,15 @@ def mkdir(path: Path) -> None:
 
 
 def exists(path: Path) -> bool:
-    """True for any entry, even a dangling link, so that withdrawal never overlooks one."""
-    return os.path.lexists(path)
+    """True for any entry, even a dangling link, so that withdrawal never overlooks one.
+
+    Only a missing entry is absent. An unreadable or locked one raises, unlike in `os.path.lexists`.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _acquire(fd: int, blocking: bool) -> None:

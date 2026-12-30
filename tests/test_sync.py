@@ -331,6 +331,180 @@ def test_gc_waits_for_another_cleanup_instead_of_skipping(saved):
     assert removed == [orphan.name] and not orphan.exists()
 
 
+def test_a_withdrawn_generation_that_cannot_be_read_is_never_taken_for_deleted(saved, monkeypatch):
+    """os.path.lexists() turns EACCES into "absent". Cleanup then forgot the withdrawn results and succeeded."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    folder = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    withdraw(saved)
+    lstat = os.lstat
+
+    def locked(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(path) == folder:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", locked)
+        assert not os.path.lexists(folder)  # the trap is set
+        with pytest.raises(PermissionError):
+            storage.exists(folder)
+        for command in (("sync", "--yes"), ("local", "gc", str(root))):
+            run = run_cli(saved, *command)
+            assert run.returncode == 1 and folder.name in run.stderr, (command, run.stdout, run.stderr)
+            state = store.load_local_state(root)
+            assert state["status"] == "WITHDRAWN" and state["owned_generations"] == [folder.name]
+    assert (folder / DB).is_file()
+    assert run_cli(saved, "local", "gc", str(root)).returncode == 0
+    assert not folder.exists() and store.load_local_state(root)["owned_generations"] == []
+
+
+def refuse_to_delete_staging(patch) -> None:
+    rmtree = shutil.rmtree
+
+    def refuse(path, *args, **kwargs):
+        if Path(path).name.startswith(".staging-"):
+            kwargs["onexc"](os.rmdir, str(path), PermissionError(errno.EACCES, "Permission denied", str(path)))
+        else:
+            rmtree(path, *args, **kwargs)
+
+    patch.setattr(shutil, "rmtree", refuse)
+
+
+@pytest.mark.parametrize("state_lost", [False, True])
+def test_gc_deletes_withdrawn_staged_results_or_fails(saved, monkeypatch, state_lost):
+    """The withdrawal arrives during the download, and the staged database cannot be deleted at first."""
+    root = saved.destination
+    with monkeypatch.context() as patch:
+        refuse_to_delete_staging(patch)
+        at_recheck(patch, lambda: withdraw(saved))
+        assert run_cli(saved, "sync", "--yes").returncode == 1
+        [stage] = (root / GENERATIONS_DIR).glob(".staging-*")
+        assert (stage / DB).is_file()
+        if state_lost:
+            store.state_path(root).unlink()
+        failed = run_cli(saved, "local", "gc", str(root))
+        assert failed.returncode == 1 and stage.name in failed.stderr and "removed_generations" not in failed.stdout
+        assert (stage / DB).is_file()
+
+    partial = root / ".genome-sync/download-killed"
+    partial.mkdir()
+    with store.sync_lock(root):  # The staged results of a running sync are not abandoned.
+        busy = run_cli(saved, "local", "gc", str(root))
+        assert busy.returncode == 1 and "already running" in busy.stderr and stage.is_dir()
+    done = run_cli(saved, "local", "gc", str(root))
+    assert done.returncode == 0 and json.loads(done.stdout) == {"removed_generations": [stage.name]}, done.stderr
+    assert not stage.exists() and not partial.exists()
+
+
+def test_the_sweep_keeps_the_download_folder_of_this_sync_behind_a_symlink(saved, tmp_path):
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    link = tmp_path / "link"
+    link.symlink_to(saved.destination)
+    mine, old = (link / ".genome-sync" / name for name in ("download-mine", "download-old"))
+    mine.mkdir()
+    old.mkdir()
+    transaction.sweep(link, keep=mine)
+    assert mine.is_dir() and not old.exists()
+
+
+@pytest.mark.parametrize("only", ["all", "results", "lab"])
+def test_a_stuck_lab_backup_never_delays_a_withdrawal(saved, only):
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    folder = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    stage = root / GENERATIONS_DIR / ".staging-g2-0123456789ab"
+    stage.mkdir()
+    staged = transaction.staged_labs(root)
+    staged.mkdir()
+    (staged / "stray.1.old").write_bytes(b"UNKNOWN")
+    withdraw(saved)
+
+    run = run_cli(saved, "sync", "--yes", "--only", only)
+    assert run.returncode == 1 and "unresolved lab backups" in run.stderr
+    assert store.load_floor("tester")["highest_control_seq"] == 2
+    assert store.load_local_state(root)["status"] == "WITHDRAWN"
+    assert not folder.exists() and not stage.exists() and not (root / REPORT).exists()
+    assert run_cli(saved, "query", str(root), stdin="SELECT 1").returncode == 3
+    assert (staged / "stray.1.old").read_bytes() == b"UNKNOWN"
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_withdrawal_does_not_change_how_a_lab_replacement_is_recovered(saved, monkeypatch, committed):
+    """Accepting it rewrites `state.json`, which also says whether the interrupted replacement was committed."""
+    root = saved.destination
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    live = root / "labs/sr_1/reads.cram"
+    old, new = live.read_bytes(), b"REPLACED-READS" * 50
+    published = publish_generation(
+        remote, generation=2, labs={"labs/sr_1/reads.cram": ("sr_1", new, b"INDEX-2")}
+    )
+
+    def killed(*_, **__):
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transaction, "_settle", killed)
+        if not committed:
+            patch.setattr(store, "activate_generation", killed)
+        with pytest.raises(Killed):
+            run_cli(saved, "sync", "--yes")
+    staged = transaction.staged_labs(root)
+    assert live.read_bytes() == new and list(staged.glob("*.old"))
+
+    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[{
+        "generation": 2,
+        "manifest_sha256": hashlib.sha256(published["raw_manifest"]).hexdigest(),
+        "reason": "recalled",
+        "withdrawn_at": "2026-12-29T13:00:00Z",
+    }])
+
+    def busy(*_, **__):
+        raise PermissionError(errno.EACCES, "sharing violation")
+
+    with monkeypatch.context() as patch:  # Recovery is blocked, the withdrawal is not.
+        patch.setattr(transaction, "rename", busy)
+        patch.setattr(transaction, "remove", busy)
+        assert run_cli(saved, "sync", "--yes", "--only", "lab").returncode == 1
+        assert store.load_local_state(root)["status"] == "WITHDRAWN"
+        assert store.load_floor("tester")["highest_control_seq"] == 3
+        assert not list((root / GENERATIONS_DIR).iterdir()) and list(staged.glob("*.old"))
+        assert run_cli(saved, "local", "gc", str(root)).returncode == 0  # rewrites state.json at most
+
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert live.read_bytes() == (new if committed else old)
+    assert not list(staged.glob("*.old")) and not (staged / transaction.ROLLBACK_MARKER).exists()
+
+
+# --- disk space
+
+
+def test_prune_needs_no_space_for_a_copy_of_the_replaced_reads(saved, monkeypatch):
+    """The new reads are staged and verified. Only an index is left to download."""
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    live, new, index = root / "labs/sr_1/reads.cram", b"REPLACED-READS" * 50, b"INDEX-2"
+    publish_generation(
+        Path(saved.environment["FAKE_B2_ROOT"]),
+        generation=2,
+        labs={"labs/sr_1/reads.cram": ("sr_1", new, index)},
+    )
+    slot = transaction.staged_labs(root) / f"{hashlib.sha256(new).hexdigest()}.1"
+    storage.put(slot, new)
+    margin = int(1.1 * len(index))
+    assert live.stat().st_size > margin
+    monkeypatch.setattr(sync, "free_bytes", lambda _: margin)
+
+    # Without --prune the old reads are copied to _retained/, which does not fit.
+    kept = run_cli(saved, "sync", "--yes", "--only", "lab")
+    assert kept.returncode == 1 and "Not enough free disk space" in kept.stderr and slot.is_file()
+    pruned = run_cli(saved, "sync", "--yes", "--only", "lab", "--prune")
+    assert pruned.returncode == 0, pruned.stderr
+    assert "1 from an interrupted sync" in pruned.stdout
+    assert live.read_bytes() == new and not (root / "_retained").exists()
+
+
 # --- the check just before activation
 
 

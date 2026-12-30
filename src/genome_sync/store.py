@@ -58,6 +58,10 @@ FLOOR_SCHEMA = "genome-sync-floor/v1"
 START_HERE_MAX_BYTES = 2048
 VALID_STATUSES = frozenset({"ACTIVE", "WAITING", "WITHDRAWN"})
 _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
+DOWNLOAD_PREFIX = "download-"
+# Folders in `generations/` that only a running sync may own.
+_PARTIAL_PREFIXES = (".staging-", ".install-", ".damaged-")
+_LAB_COMMIT = "lab_commit_sha256"
 
 # Client-only trust root configuration (kept out of pure shared `wire.py`).
 # Production release builds inject real pins; source checkouts ship empty (fail closed).
@@ -299,6 +303,23 @@ def load_local_state(root: Path) -> dict[str, Any] | None:
     )
     _validate_state_paths(doc)
     return doc
+
+
+def lab_commit(root: Path) -> str | None:
+    """Identify the last activation or lab-only sync. Every other change of `state.json` keeps it."""
+    path = state_path(root)
+    if not exists(path):
+        return None
+    raw = read(path)
+    state = decode(raw)
+    require(isinstance(state, dict), "corrupt local state.json")
+    return state.get(_LAB_COMMIT, sha(raw))
+
+
+def _rewrite_state(root: Path, state: dict[str, Any]) -> None:
+    """Replace `state.json` without committing lab files, so that `transaction.recover` still decides the same."""
+    state[_LAB_COMMIT] = lab_commit(root)
+    put(state_path(root), encode(state, wire=True), mode=0o600)
 
 
 def load_local_current(
@@ -676,7 +697,7 @@ def accept_control(
 
         # 4. Persist verbatim CURRENT.json, local state.json, EVIDENCE.md, and START_HERE.md.
         put(current_path(root), raw_current, mode=0o600)
-        put(state_path(root), encode(new_state, wire=True), mode=0o600)
+        _rewrite_state(root, new_state)
         _ensure_evidence_md(root)
         put(root / GUIDE, guide_text.encode("utf-8"), mode=0o644)
 
@@ -874,7 +895,7 @@ def _apply_pending_lab_cleanup(root: Path) -> None:
                 if (retire_map or (prune_labs and new_retained))
                 else None
             )
-            put(state_path(root), encode(state, wire=True), mode=0o600)
+            _rewrite_state(root, state)
 
         for rel in sorted(retire_map):
             rec = retire_map[rel]
@@ -918,7 +939,7 @@ def _apply_pending_lab_cleanup(root: Path) -> None:
         if state.get("pending_lab_cleanup") is not None:
             state["retained_labs"] = new_retained
             state["pending_lab_cleanup"] = None
-            put(state_path(root), encode(state, wire=True), mode=0o600)
+            _rewrite_state(root, state)
 
 
 def record_labs(
@@ -936,6 +957,7 @@ def record_labs(
         state["owned_labs"], state["retained_labs"], state["pending_lab_cleanup"] = _plan_lab_records(
             root, manifest, state, labs_synced=True, prune_labs=prune_labs, extra_retained=extra_retained
         )
+        state.pop(_LAB_COMMIT, None)
         put(state_path(root), encode(state, wire=True), mode=0o600)
     _apply_pending_lab_cleanup(root)
 
@@ -1090,68 +1112,97 @@ def activate_generation(
     return load_local_state(root) or new_state
 
 
-def reclaim_generations(root: Path, *, prune_retained: bool = False) -> list[str]:
+def reclaim_generations(
+    root: Path, *, prune_retained: bool = False, partials: bool = False, keep: Path | None = None
+) -> list[str]:
     """Retain only the single active generation under fixed lock order `gc.lock -> control.lock`.
 
     Lists real `generations/g<N>-<sha12>` directories (closing crash leaks between os.replace and
     state.json commit) and strictly validates every prefix before removal. Tries every file, then
     lab cleanup, and raises CleanupFailed if anything is left.
+
+    `partials` also deletes what an interrupted sync left, except `keep`: staged results, which can
+    be withdrawn by now, and partial downloads. Only a caller that holds the sync lock may ask for it.
     """
     root = root.resolve()
     removed: list[str] = []
     failures: list[tuple[str, OSError]] = []
 
     def delete(rel: str, action: Callable[[Path], None]) -> bool:
-        if not exists(root / rel):
-            return False
         try:
+            if not exists(root / rel):
+                return False
             action(root / rel)
         except OSError as exc:
             failures.append((rel, exc))
             return False
         return True
 
+    def names(rel: str) -> list[str]:
+        try:
+            return sorted(os.listdir(root / rel))
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            failures.append((rel, exc))
+            return []
+
+    def left(rel: str) -> bool:
+        """An entry that cannot be read is still there."""
+        try:
+            return exists(root / rel)
+        except OSError:
+            return True
+
+    def finish() -> list[str]:
+        if failures:
+            listed = ", ".join(rel for rel, _ in failures)
+            hint = next(filter(None, (advice(exc) for _, exc in failures)), "")
+            raise CleanupFailed(
+                f"withdrawn or replaced files could not be deleted from {root}: {listed} ({failures[0][1]}). "
+                f"Do not use them.{hint} The next genome-sync or genome-sync local gc tries again"
+            )
+        return removed
+
     with gc_lock(root), control_lock(root):
         state = load_local_state(root)
+        installed = names(GENERATIONS_DIR)
+        if partials:
+            for name in installed:
+                if name.startswith(_PARTIAL_PREFIXES) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
+                    removed.append(name)
+            for name in names(STATE_DIR):
+                if name.startswith(DOWNLOAD_PREFIX) and (keep is None or name != keep.name):
+                    delete(f"{STATE_DIR}/{name}", remove_tree)
         if state is None:
-            return []
+            return finish()
         active = state["status"] == "ACTIVE"
         keep_prefix = state.get("active_prefix") if active else None
         owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
-        gens_root = root / GENERATIONS_DIR
-        candidates: set[str] = set(owned)
-        if gens_root.is_dir():
-            candidates.update(name for name in os.listdir(gens_root) if _GEN_PREFIX_RE.fullmatch(name))
+        candidates = {*owned, *filter(_GEN_PREFIX_RE.fullmatch, installed)}
         if not active:
             delete(REPORT, remove)
         for prefix in sorted(candidates - {keep_prefix}):
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)
 
-        updated_owned = [p for p in owned if p == keep_prefix or exists(gens_root / p)]
+        updated_owned = [p for p in owned if p == keep_prefix or left(f"{GENERATIONS_DIR}/{p}")]
         retained = dict(state.get("retained_labs", {}))
         if prune_retained:
             for rel in sorted(retained):
                 delete(rel, lambda path: remove(path, prune_to=root))
-            retained = {rel: record for rel, record in retained.items() if exists(root / rel)}
+            retained = {rel: record for rel, record in retained.items() if left(rel)}
         if updated_owned != state.get("owned_generations") or retained != state.get("retained_labs"):
             state["owned_generations"] = updated_owned
             state["retained_labs"] = retained
-            put(state_path(root), encode(state, wire=True), mode=0o600)
+            _rewrite_state(root, state)
     try:
         _apply_pending_lab_cleanup(root)
     except OSError as exc:
         if not failures:
             raise
         failures.append(("original reads", exc))
-    if failures:
-        names = ", ".join(rel for rel, _ in failures)
-        hint = next(filter(None, (advice(exc) for _, exc in failures)), "")
-        raise CleanupFailed(
-            f"withdrawn or replaced files could not be deleted from {root}: {names} ({failures[0][1]}). "
-            f"Do not use them.{hint} The next genome-sync or genome-sync local gc tries again"
-        )
-    return removed
+    return finish()
 
 
 def _check_control_and_manifest(
