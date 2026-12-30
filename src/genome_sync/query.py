@@ -216,8 +216,11 @@ def run_query(
         if raw_remote != local_raw:
             store.accept_control(root, raw_remote, pubkeys=pubkeys)
 
-    def _control_bytes() -> list[bytes | None]:
-        return [read(path) if exists(path) else None for path in (store.current_path(root), store.state_path(root))]
+    def _control_bytes(donor_id: str | None = None) -> list[bytes | None]:
+        paths = [store.current_path(root), store.state_path(root)]
+        if donor_id is not None:
+            paths.append(store.floor_path(donor_id))
+        return [read(path) if exists(path) else None for path in paths]
 
     def _check_currency(*, full_file_verify: bool) -> dict[str, Any]:
         info = (
@@ -243,7 +246,9 @@ def run_query(
     # 1. Pre-SQL currency, anti-rollback floor, and active generation check (O(1) by default; full hash under strict_open).
     try:
         _refresh_control()
-        before_control = _control_bytes()  # Read before the check, so that no change in between is missed.
+        hint_state = store.load_local_state(root)
+        hint_donor = hint_state.get("donor_id") if isinstance(hint_state, dict) else None
+        before_control = _control_bytes(hint_donor)  # Read before the check, so that no change in between is missed.
         before = _check_currency(full_file_verify=strict)
         db_path = Path(before["db_path"])
         before_stamp = _snapshot_stamp(db_path)
@@ -297,11 +302,17 @@ def run_query(
     except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
         raise QueryWithheld(str(exc)) from None
 
-    # 3. A withdrawal or an update during the SQL changes CURRENT.json or state.json. Compare them even after
-    # failed SQL, and verify again only then.
+    # 3. A withdrawal or an update during the SQL changes CURRENT.json, state.json, or the shared floor.
+    # Always recheck when --max-age-hours is active or the donor floor was not captured beforehand.
     try:
         _refresh_control()
-        after = before if _control_bytes() == before_control else _check_currency(full_file_verify=False)
+        can_reuse = (
+            hint_donor is not None
+            and before["donor_id"] == hint_donor
+            and not (offline and max_age_hours is not None)
+            and _control_bytes(hint_donor) == before_control
+        )
+        after = before if can_reuse else _check_currency(full_file_verify=False)
         after_stamp = _snapshot_stamp(Path(after["db_path"]))
         require(
             after["donor_id"] == before["donor_id"]

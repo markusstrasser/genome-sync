@@ -1067,6 +1067,15 @@ def activate_generation(
             _chmod_readonly_tree(target_dir)
             sync_dir(gens_root)
 
+        owned_labs, retained_labs, pending_cleanup = _plan_lab_records(
+            root,
+            manifest,
+            prior_state,
+            labs_synced=labs_synced,
+            prune_labs=prune_labs,
+            extra_retained=extra_retained,
+        )
+
         if exists(target_dir):
             if staged_gen_dir.resolve() == target_dir.resolve():
                 # Already-installed immutable (0o555) generation: verify manifest in place, do not write.
@@ -1088,15 +1097,6 @@ def activate_generation(
                 remove_tree(damaged_backup)
         else:
             _install_from_staged()
-
-        owned_labs, retained_labs, pending_cleanup = _plan_lab_records(
-            root,
-            manifest,
-            prior_state,
-            labs_synced=labs_synced,
-            prune_labs=prune_labs,
-            extra_retained=extra_retained,
-        )
 
         owned_gens = list(prior_state.get("owned_generations", [])) if prior_state else []
         if prefix not in owned_gens:
@@ -1131,6 +1131,17 @@ def activate_generation(
 
         # Commit external floor -> CURRENT.json -> state.json, then refresh the donor's root files.
         save_floor(donor_id, current, raw_current, manifest=manifest)
+        survey_entry = next((e for e in manifest["files"] if e["logical_path"] == SURVEY), None)
+        if (
+            survey_entry is not None
+            and exists(root / SURVEY)
+            and not (prior_state and prior_state.get("owns_survey"))
+            and not matches(root / SURVEY, survey_entry["sha256"], survey_entry["bytes"])
+        ):
+            # Preserve a donor-authored survey.md under _retained/ rather than overwriting it silently.
+            donor_survey = read(root / SURVEY)
+            backup_rel = retained_slot(root, SURVEY, sha(donor_survey), {})
+            put(root / backup_rel, donor_survey, mode=0o644)
         if prior_state is None or prior_state["active_manifest_sha256"] != active_sha:
             _unlink_root_copies(root, prior_state)
         put(current_path(root), raw_current, mode=0o600)
@@ -1206,6 +1217,9 @@ def reclaim_generations(
     with gc_lock(root), control_lock(root):
         state = load_local_state(root)
         installed = names(GENERATIONS_DIR)
+        for name in names("."):
+            if name.startswith(".genome-temp-"):
+                delete(name, remove)
         if partials:
             for name in installed:
                 if name == f".staging-{resume}":
@@ -1224,6 +1238,16 @@ def reclaim_generations(
         if not active:
             for name in _root_copies(state):
                 delete(name, remove)
+            # If state.json was lost (owns_survey defaulted False), still remove a root survey.md that matches a
+            # withdrawn generation's delivered survey without touching a donor-authored survey.
+            if not state.get("owns_survey") and exists(root / SURVEY):
+                root_survey_bytes = read(root / SURVEY)
+                if any(
+                    exists(root / GENERATIONS_DIR / prefix / SURVEY)
+                    and read(root / GENERATIONS_DIR / prefix / SURVEY) == root_survey_bytes
+                    for prefix in sorted(candidates - {keep_prefix})
+                ):
+                    delete(SURVEY, remove)
         for prefix in sorted(candidates - {keep_prefix}):
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)

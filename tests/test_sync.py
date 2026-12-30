@@ -818,6 +818,29 @@ def test_a_survey_that_the_donor_wrote_is_never_deleted(saved):
     assert (root / "survey.md").read_text() == "my own notes"
 
 
+def test_donor_survey_preserved_on_release_survey_and_lost_state_withdrawal_cleans_up(saved):
+    """Opus+Astra review regressions: preserve donor-authored survey.md in _retained/ when a release ships
+    a different survey, clean up delivered survey.md even if state.json was lost, and sweep .genome-temp-*."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    root.mkdir()
+    (root / "survey.md").write_text("donor personal answers")
+    publish_generation(remote, generation=2, extra_files={"survey.md": b"# Shipped survey\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert (root / "survey.md").read_bytes() == b"# Shipped survey\n"
+    assert (root / "_retained" / "survey.md").read_text() == "donor personal answers"
+
+    # Simulate lost state.json + an abandoned root .genome-temp-* file before withdrawal.
+    gen2 = store.load_local_state(root)["active_manifest_sha256"]
+    store.state_path(root).unlink()
+    (root / ".genome-temp-orphan").write_bytes(b"half written")
+    publish_withdrawal(remote, control_seq=3, minimum_generation=3, withdrawn_generations=[
+        {"generation": 2, "manifest_sha256": gen2, "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert not (root / "survey.md").exists()
+    assert not (root / ".genome-temp-orphan").exists()
+    assert (root / "_retained" / "survey.md").read_text() == "donor personal answers"
+
+
 def test_an_interrupt_while_downloads_are_queued_is_seen(monkeypatch):
     """The first download may block before the last one is queued. Its thread must still be noticed."""
     release = threading.Event()
