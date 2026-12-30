@@ -263,6 +263,14 @@ def test_strict_schema_rejects_unknown_fields_enums_and_traversal() -> None:
     with pytest.raises(Refused, match="duplicate calls_sha256"):
         wire.validate_manifest(man_dup_calls)
 
+    # Reserved assay_id including case-insensitive "all" -> REFUSED
+    assert "all" in wire.RESERVED_ASSAY_IDS
+    for reserved in ("all", "ALL", "All"):
+        man_reserved = copy.deepcopy(gv["manifest_gen1"]["payload"])
+        man_reserved["assays"][0]["assay_id"] = reserved
+        with pytest.raises(Refused, match="assay_id"):
+            wire.validate_manifest(man_reserved)
+
     # Case-insensitive & Unicode NFD/NFC files[] collision (macOS APFS hazard, Astra §4.1) -> REFUSED
     man4 = copy.deepcopy(gv["manifest_gen1"]["payload"])
     dup_file = copy.deepcopy(man4["files"][0])
@@ -644,22 +652,82 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
         with pytest.raises(Refused, match="DDL mismatch"):
             wire.verify_signed_database(manifest, db, scratch_db=scratch)
 
-    # _assay_roster pin parity (Astra §3.2 D): matching table passes, mismatched calls_sha256 REFUSED!
+    # _assay_roster pin parity & #29B hardening: mandatory when require_all_core_views=True,
+    # refuses views, noncanonical casing, missing columns, NULL/non-string rows, and mismatched pins!
     d_roster = _copy_db("assay_roster_parity")
     with duckdb.connect(str(d_roster), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
-        db.execute(
-            "CREATE TABLE _assay_roster "
-            "(assay_id VARCHAR, platform VARCHAR, calls_sha256 VARCHAR, evidence_tier VARCHAR)"
-        )
-        a0 = manifest["assays"][0]
-        db.execute(
-            "INSERT INTO _assay_roster VALUES (?, ?, ?, 'provenance')",
-            [a0["assay_id"], a0["platform"], a0["calls_sha256"]],
-        )
         wire.verify_signed_database(manifest, db)
         db.execute("UPDATE _assay_roster SET calls_sha256 = ?", ["f" * 64])
         with pytest.raises(Refused, match="_assay_roster"):
             wire.verify_signed_database(manifest, db)
+
+    d_missing_roster = _copy_db("assay_roster_missing")
+    with duckdb.connect(str(d_missing_roster), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+        db.execute("DROP TABLE _assay_roster")
+        with pytest.raises(Refused, match="missing required _assay_roster"):
+            wire.verify_signed_database(manifest, db)
+        wire.verify_signed_database(manifest, db, require_all_core_views=False)
+
+    a0 = manifest["assays"][0]
+    for label, ddl, match in (
+        (
+            "view",
+            (
+                f"CREATE VIEW _assay_roster AS SELECT '{a0['assay_id']}' AS assay_id, '{a0['platform']}' AS platform, "
+                f"'{a0['calls_sha256']}' AS calls_sha256, 'provenance' AS evidence_tier"
+            ),
+            "_assay_roster cannot be a view",
+        ),
+        (
+            "mixed_view",
+            (
+                f'CREATE VIEW "_ASSAY_ROSTER" AS SELECT \'{a0["assay_id"]}\' AS assay_id, \'{a0["platform"]}\' AS platform, '
+                f"'{a0['calls_sha256']}' AS calls_sha256, 'provenance' AS evidence_tier"
+            ),
+            "_assay_roster cannot be a view",
+        ),
+        (
+            "mixed_table",
+            (
+                'CREATE TABLE "_Assay_Roster" (assay_id VARCHAR, platform VARCHAR, calls_sha256 VARCHAR, evidence_tier VARCHAR); '
+                f"INSERT INTO \"_Assay_Roster\" VALUES ('{a0['assay_id']}', '{a0['platform']}', '{a0['calls_sha256']}', 'provenance')"
+            ),
+            "noncanonical _assay_roster",
+        ),
+        (
+            "missing_col",
+            (
+                "CREATE TABLE _assay_roster (assay_id VARCHAR, evidence_tier VARCHAR); "
+                f"INSERT INTO _assay_roster VALUES ('{a0['assay_id']}', 'provenance')"
+            ),
+            "missing required columns",
+        ),
+        (
+            "null_row",
+            (
+                "CREATE TABLE _assay_roster (assay_id VARCHAR, platform VARCHAR, calls_sha256 VARCHAR, evidence_tier VARCHAR); "
+                f"INSERT INTO _assay_roster VALUES ('{a0['assay_id']}', '{a0['platform']}', '{a0['calls_sha256']}', 'provenance'), "
+                f"(NULL, '{a0['platform']}', '{a0['calls_sha256']}', 'provenance')"
+            ),
+            "non-string or NULL",
+        ),
+        (
+            "int_row",
+            (
+                "CREATE TABLE _assay_roster (assay_id INTEGER, platform VARCHAR, calls_sha256 VARCHAR, evidence_tier VARCHAR); "
+                f"INSERT INTO _assay_roster VALUES (1, '{a0['platform']}', '{a0['calls_sha256']}', 'provenance')"
+            ),
+            "non-string or NULL",
+        ),
+    ):
+        d_bad = _copy_db(f"assay_roster_{label}")
+        with duckdb.connect(str(d_bad), config={"disabled_optimizers": "statistics_propagation,common_subplan"}) as db:
+            db.execute("DROP TABLE _assay_roster")
+            db.execute(ddl)
+            with pytest.raises(Refused, match=match):
+                wire.verify_signed_database(manifest, db)
+            with pytest.raises(Refused, match=match):
+                wire.verify_signed_database(manifest, db, require_all_core_views=False)
 
     # Rogue LEFT / RIGHT / FULL JOIN with _guard on preserved side -> REFUSED
     d = _copy_db("rogue_left_join_guard")

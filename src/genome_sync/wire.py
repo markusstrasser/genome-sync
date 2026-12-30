@@ -61,7 +61,7 @@ DATABASE = DB = "genome.duckdb"
 REPORT = "donor_report.txt"
 REQUIRED_DELIVERY_FILES: frozenset[str] = frozenset({DATABASE, "report_items.json", REPORT})
 RESERVED_ASSAY_IDS: frozenset[str] = frozenset({
-    "_retained", "activations", "combined", "current", "generations", "labs", "results", "sources",
+    "_retained", "activations", "all", "combined", "current", "generations", "labs", "results", "sources",
 })
 _RESERVED_ROOTS: frozenset[str] = frozenset({".genome-sync", "generations", "_retained", "labs"})
 _GLOB_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]", "{", "}"})
@@ -978,8 +978,23 @@ def verify_signed_database(
             observed_digests[tbl] = canonical_table_digest(cols, db.execute(f"SELECT * FROM {prefix}.{_ident(tbl)}").fetchall())
     verify_signed_tables(validated, observed_digests, observed_tiers)
 
-    if "_assay_roster" in base_tables and {"assay_id", "platform", "calls_sha256"} <= {c for c, _ in col_map.get("_assay_roster", ())}:
-        db_assays = sorted(tuple(r) for r in db.execute(f'SELECT assay_id, platform, calls_sha256 FROM {prefix}."_assay_roster"').fetchall())
+    _require("_assay_roster" not in {v.casefold() for v in views_sql}, "DB _assay_roster cannot be a view")
+    roster_tables = [t for t in base_tables if t.casefold() == "_assay_roster"]
+    _require(not roster_tables or roster_tables == ["_assay_roster"], f"noncanonical _assay_roster table name: {roster_tables!r}")
+    if require_all_core_views:
+        _require("_assay_roster" in base_tables, "missing required _assay_roster table in genome.duckdb")
+    if "_assay_roster" in base_tables:
+        roster_cols = {c for c, _ in col_map.get("_assay_roster", ())}
+        _require({"assay_id", "platform", "calls_sha256"} <= roster_cols, "DB _assay_roster missing required columns")
+        raw_roster = db.execute(f'SELECT assay_id, platform, calls_sha256 FROM {prefix}."_assay_roster"').fetchall()
+        db_assays: list[tuple[str, str, str]] = []
+        for row in raw_roster:
+            _require(
+                len(row) == 3 and type(row[0]) is str and type(row[1]) is str and type(row[2]) is str,
+                "invalid non-string or NULL value in DB _assay_roster",
+            )
+            db_assays.append((row[0], row[1], row[2]))
+        db_assays.sort()
         exp_assays = sorted((a["assay_id"], a["platform"], a["calls_sha256"]) for a in validated["assays"])
         _require(db_assays == exp_assays, "DB _assay_roster does not match manifest assays pins")
 

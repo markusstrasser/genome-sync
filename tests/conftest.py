@@ -247,6 +247,7 @@ def build_valid_duckdb(
     *,
     claim_rows: list[tuple[str, str, bool, float, str]] | None = None,
     withdrawal_rows: list[tuple[str, bool, str, str]] | None = None,
+    assays: list[dict[str, str]] | None = None,
     extra_sql: str = "",
     include_all_core_views: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -257,6 +258,8 @@ def build_valid_duckdb(
         claim_rows = [("acmg/sf/BRCA1", "value", False, 0.99, "signed_claim")]
     if withdrawal_rows is None:
         withdrawal_rows = []
+    if assays is None:
+        assays = [{"assay_id": "sr_1", "platform": "illumina_sr", "calls_sha256": "3" * 64}]
 
     with duckdb.connect(
         str(dest_path),
@@ -273,6 +276,10 @@ def build_valid_duckdb(
             "claim_id VARCHAR, is_withdrawn BOOLEAN, reason VARCHAR, evidence_tier VARCHAR)"
         )
         con.execute("CREATE TABLE donor_notes (note_id VARCHAR, text VARCHAR, evidence_tier VARCHAR)")
+        con.execute(
+            "CREATE TABLE _assay_roster ("
+            "assay_id VARCHAR, platform VARCHAR, calls_sha256 VARCHAR, evidence_tier VARCHAR)"
+        )
 
         if claim_rows:
             con.executemany("INSERT INTO _internal_claims VALUES (?, ?, ?, ?, ?)", claim_rows)
@@ -281,6 +288,11 @@ def build_valid_duckdb(
         if withdrawal_rows:
             con.executemany("INSERT INTO _internal_withdrawals VALUES (?, ?, ?, ?)", withdrawal_rows)
         con.execute("INSERT INTO donor_notes VALUES ('n1', 'unsigned observation', 'donor_observation')")
+        if assays:
+            con.executemany(
+                "INSERT INTO _assay_roster VALUES (?, ?, ?, 'provenance')",
+                [(a["assay_id"], a["platform"], a["calls_sha256"]) for a in assays],
+            )
 
         con.execute(
             f"CREATE VIEW claims AS {GUARD_CTE}"
@@ -464,7 +476,7 @@ def publish_generation(
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             db_path = tmp / DB
-            signed_tables, signed_views = build_valid_duckdb(db_path, claim_rows=claim_rows)
+            signed_tables, signed_views = build_valid_duckdb(db_path, claim_rows=claim_rows, assays=assays)
             db_raw = db_path.read_bytes()
 
     db_sha = sha(db_raw)
