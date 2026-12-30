@@ -919,6 +919,42 @@ def test_failed_survey_unlink_with_lost_state_preserves_ownership_for_retry_gc(s
     assert store.load_local_state(root)["owns_survey"] is False
 
 
+@pytest.mark.parametrize("shipped_survey", [True, False], ids=["shipped_survey", "donor_authored_survey"])
+def test_unreadable_generation_survey_with_lost_state_keeps_generation_until_settled(saved, shipped_survey):
+    """Astra 04:20 BLOCK #2: when state.json was lost and generations/<prefix>/survey.md is transiently
+    unreadable, GC must not delete the generation before proving whether root survey.md was delivered."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1, extra_files={"survey.md": b"# Shipped survey\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    gen1_state = store.load_local_state(root)
+    folder = store.generation_dir(root, gen1_state["active_prefix"])
+    if not shipped_survey:
+        (root / "survey.md").write_text("donor edited notes", encoding="utf-8")
+    store.state_path(root).unlink()
+    publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[
+        {"generation": 1, "manifest_sha256": gen1_state["active_manifest_sha256"],
+         "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+
+    gen_survey = folder / "survey.md"
+    gen_survey.chmod(0o000)
+    try:
+        failed = run_cli(saved, "sync", "--yes")
+        assert failed.returncode == 1 and "survey.md" in failed.stderr
+        assert folder.is_dir() and (root / "survey.md").is_file()
+        assert not (root / REPORT).exists()
+        assert store.load_local_state(root)["status"] == "WITHDRAWN"
+    finally:
+        gen_survey.chmod(0o600)
+
+    retry = run_cli(saved, "local", "gc", str(root))
+    assert retry.returncode == 0, retry.stderr
+    assert not folder.exists()
+    if shipped_survey:
+        assert not (root / "survey.md").exists()
+    else:
+        assert (root / "survey.md").read_text(encoding="utf-8") == "donor edited notes"
+
+
 def test_an_interrupt_while_downloads_are_queued_is_seen(monkeypatch):
     """The first download may block before the last one is queued. Its thread must still be noticed."""
     release = threading.Event()

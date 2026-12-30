@@ -1239,6 +1239,7 @@ def reclaim_generations(
         candidates = {*owned, *filter(_GEN_PREFIX_RE.fullmatch, installed)}
         matched_delivered_survey = False
         pending_survey_hashes: list[str] = list(state.get("pending_survey_sha256") or ())
+        unread_survey_prefixes: set[str] = set()
         if not active:
             for name in _root_copies(state):
                 delete(name, remove)
@@ -1246,13 +1247,14 @@ def reclaim_generations(
             # withdrawn generation's delivered survey without touching a donor-authored survey.
             if not state.get("owns_survey") and left(SURVEY):
                 expected_hashes = set(pending_survey_hashes)
-                try:
-                    for prefix in sorted(candidates - {keep_prefix}):
-                        gen_survey = root / GENERATIONS_DIR / prefix / SURVEY
+                for prefix in sorted(candidates - {keep_prefix}):
+                    gen_survey = root / GENERATIONS_DIR / prefix / SURVEY
+                    try:
                         if exists(gen_survey):
                             expected_hashes.add(sha(read(gen_survey)))
-                except OSError as exc:
-                    failures.append((SURVEY, exc))
+                    except OSError as exc:
+                        failures.append((f"{GENERATIONS_DIR}/{prefix}/{SURVEY}", exc))
+                        unread_survey_prefixes.add(prefix)
                 if expected_hashes:
                     try:
                         root_survey_sha = sha(read(root / SURVEY))
@@ -1269,6 +1271,10 @@ def reclaim_generations(
         else:
             pending_survey_hashes = []
         for prefix in sorted(candidates - {keep_prefix}):
+            # Keep any generation whose survey.md could not be read until root/survey.md is settled,
+            # so a transient read failure never deletes the last proof of survey ownership.
+            if prefix in unread_survey_prefixes and left(SURVEY):
+                continue
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)
 
