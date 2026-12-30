@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -1159,3 +1160,197 @@ def test_interactive_results_reuses_plan(saved, tmp_path, monkeypatch):
     assert fetched.count("CURRENT.json") == 1
     assert sum(name.endswith("manifest.json") for name in fetched) == 1
     assert not any(name.startswith("labs/") for name in fetched)
+
+
+@pytest.mark.parametrize("stage_timing", ["during_confirm", "during_confirm_with_resumed_stage", "during_download"])
+def test_cross_folder_withdrawal_never_leaves_withdrawn_db_in_staging(saved, tmp_path, monkeypatch, stage_timing):
+    """Astra R1 #1: a withdrawal recorded in another folder during confirmation or download (followed by a failed
+    download) must never clone or leave a withdrawn database in `.staging-*`."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    other = tmp_path / "other-destination"
+    first = publish_generation(remote, generation=1)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert store.load_local_state(root)["active_generation"] == 1
+
+    # Gen 2 reuses the exact same genome.duckdb bytes as Gen 1, with an updated report.
+    publish_generation(remote, generation=2, report_text="Donor Report Gen 2\n")
+    if stage_timing == "during_confirm_with_resumed_stage":
+        # Interrupted prior attempt leaves genome.duckdb already staged before the withdrawal arrives.
+        interrupted = run_cli(
+            saved, "sync", "--yes", "--only", "results", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": REPORT}
+        )
+        assert interrupted.returncode == 1
+        assert list((root / GENERATIONS_DIR).glob(f".staging-*/{DB}"))
+
+    def record_other_folder_withdrawal() -> None:
+        raw_wd = publish_withdrawal(
+            remote,
+            control_seq=3,
+            minimum_generation=2,
+            withdrawn_generations=[withdrawn(1, first["manifest_sha256"])],
+        )
+        store.accept_control(other, raw_wd, pubkeys=TEST_PUBKEYS)
+
+    clones: list[Path] = []
+    real_cow_clone = storage.cow_clone
+
+    def spy_cow_clone(src, *args, **kwargs):
+        clones.append(src)
+        return real_cow_clone(src, *args, **kwargs)
+
+    for name, value in saved.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("FAKE_B2_FAIL_DOWNLOAD_SUFFIX", REPORT)
+    monkeypatch.setattr(sync, "Remote", FakeRemote)
+    monkeypatch.setattr(storage, "cow_clone", spy_cow_clone)
+
+    if stage_timing in ("during_confirm", "during_confirm_with_resumed_stage"):
+        monkeypatch.setattr(sync, "interactive", lambda: True)
+
+        def confirm_after_withdrawal(_question: str) -> str:
+            record_other_folder_withdrawal()
+            return "y"
+
+        monkeypatch.setattr(sync, "_ask", confirm_after_withdrawal)
+        options = sync.Options("tester", root, only="results", yes=False)
+    else:
+        real_download = sync._download
+
+        def download_after_withdrawal(remote_obj, plan, work, jobs):
+            record_other_folder_withdrawal()
+            return real_download(remote_obj, plan, work, jobs)
+
+        monkeypatch.setattr(sync, "_download", download_after_withdrawal)
+        options = sync.Options("tester", root, only="results", yes=True)
+
+    with pytest.raises(Refused):
+        sync.run(options, "id", "key")
+
+    if stage_timing == "during_confirm":
+        assert clones == [], "must refuse before cloning any file after cross-folder withdrawal"
+    assert not list((root / GENERATIONS_DIR).glob(".staging-*")), "no staging folder may remain after withdrawal"
+    assert not list((root / GENERATIONS_DIR).glob(f".staging-*/{DB}")), "no withdrawn DB may remain in staging"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks and modes")
+def test_symlink_in_active_generation_is_redownloaded_not_cloned(saved, tmp_path):
+    """Astra R1 #2 + Opus #1: APFS CLONE_NOFOLLOW must never clone a symlink into the next generation or chmod outside."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    pos_rel, paper_rel = "sources/documents/abc/positions.f32", "sources/papers/a.pdf"
+    sources = {pos_rel: b"p" * (64 << 10), paper_rel: b"paper-bytes"}
+    first = publish_generation(remote, generation=1, extra_files=sources, cas=True)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+
+    old = root / GENERATIONS_DIR / first["manifest_prefix"]
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(sources[pos_rel])
+    outside.chmod(0o600)
+
+    # Plant both an outside symlink and an intra-generation symlink in the old generation.
+    for path in (old, old / "sources", old / "sources/documents", old / "sources/documents/abc", old / "sources/papers"):
+        path.chmod(0o700)
+    (old / pos_rel).unlink()
+    (old / pos_rel).symlink_to(outside)
+    sibling = old / "sources/papers/real.pdf"
+    (old / paper_rel).rename(sibling)
+    (old / paper_rel).symlink_to("real.pdf")
+
+    second = publish_generation(remote, generation=2, extra_files=sources, cas=True)
+    log = tmp_path / "download.log"
+    done = run_cli(saved, "sync", "--yes", env={"FAKE_B2_DOWNLOAD_LOG": str(log)})
+    assert done.returncode == 0, done.stderr
+
+    fetched = set(log.read_text().splitlines())
+    for data in sources.values():
+        assert f"sources/cas/{storage.sha(data)}" in fetched, "symlinked source must be re-downloaded, not cloned"
+
+    new = root / GENERATIONS_DIR / second["manifest_prefix"]
+    for rel, data in sources.items():
+        installed = new / rel
+        assert not installed.is_symlink() and stat.S_ISREG(os.lstat(installed).st_mode)
+        assert installed.read_bytes() == data
+    assert outside.stat().st_mode & 0o777 == 0o600, "activation must never chmod outside symlink targets"
+    assert run_cli(saved, "local", "verify", str(root)).returncode == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks and modes")
+def test_cow_clone_and_activate_reject_symlinks(tmp_path, monkeypatch):
+    """Astra R1 #2 unit control: cow_clone rejects symlink sources and symlink clone outputs; activate refuses symlinks."""
+    outside = tmp_path / "outside.bin"
+    payload = b"verified-bytes"
+    outside.write_bytes(payload)
+    outside.chmod(0o600)
+
+    link = tmp_path / "src-link"
+    link.symlink_to(outside)
+    dst = tmp_path / "out" / "target"
+    with pytest.raises(Refused, match="non-regular"):
+        storage.cow_clone(link, dst, storage.sha(payload), len(payload))
+    assert not storage.exists(dst) and outside.stat().st_mode & 0o777 == 0o600
+
+    # Simulate a TOCTOU race where _clone produces a symlink at tmp (as APFS CLONE_NOFOLLOW does).
+    regular = tmp_path / "regular"
+    regular.write_bytes(payload)
+
+    def clone_to_symlink(_src: Path, tmp: Path) -> str:
+        tmp.symlink_to(outside)
+        return "clonefile"
+
+    monkeypatch.setattr(storage, "_clone", clone_to_symlink)
+    with pytest.raises(Refused, match="non-regular"):
+        storage.cow_clone(regular, dst, storage.sha(payload), len(payload))
+    assert not storage.exists(dst) and list(dst.parent.iterdir()) == []
+    assert outside.exists() and outside.stat().st_mode & 0o777 == 0o600
+
+    # Defense in depth: activate_generation also rejects any symlink planted inside staging.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    pub = publish_generation(tmp_path / "remote", generation=1, extra_files={"sources/doc.txt": payload}, compress_db=False)
+    staged = tmp_path / "staged"
+    shutil.copytree(pub["folder"], staged)
+    (staged / "sources/doc.txt").unlink()
+    (staged / "sources/doc.txt").symlink_to(outside)
+    with pytest.raises(Refused, match="symlink"):
+        store.activate_generation(tmp_path / "dest", pub["raw_current"], pub["raw_manifest"], staged, pubkeys=TEST_PUBKEYS)
+    assert outside.stat().st_mode & 0o777 == 0o600
+
+
+def test_copy_fallback_refuses_when_disk_space_is_insufficient(saved, tmp_path, monkeypatch):
+    """Astra R1 #3: when supports_cow probes True but a per-file clone falls back to copy, refuse before writing."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    old = store.generation_dir(root, store.load_local_state(root)["active_prefix"])
+    db_size = (old / DB).stat().st_size
+    assert db_size > 100_000
+
+    publish_generation(remote, generation=2, report_text="Donor Report Gen 2\n")
+
+    # Let the filesystem probe report CoW support, but fail cloning specifically on genome.duckdb.
+    real_clone = storage._clone
+    if not storage.supports_cow(root / GENERATIONS_DIR):
+        monkeypatch.setattr(storage, "supports_cow", lambda _: True)
+
+    def fail_db_clone(src: Path, dst: Path) -> str:
+        if src.name == DB:
+            raise OSError(errno.ENOTSUP, "clone unsupported for this file")
+        return real_clone(src, dst)
+
+    monkeypatch.setattr(storage, "_clone", fail_db_clone)
+    monkeypatch.setattr(sync, "free_bytes", lambda _: 4096)
+
+    failed = run_cli(saved, "sync", "--yes", "--only", "results")
+    assert failed.returncode == 1 and "Not enough free disk space" in failed.stderr, failed.stdout + failed.stderr
+    assert "Traceback" not in failed.stderr
+    assert not list((root / GENERATIONS_DIR).glob(f".staging-*/{DB}")), "DB must not be copied past free-space check"
+    assert store.load_local_state(root)["active_generation"] == 1
+    assert run_cli(saved, "local", "verify", str(root)).returncode == 0
+
+    # Direct unit control on storage.cow_clone copy fallback.
+    src, dst = tmp_path / "big.db", tmp_path / "stage" / "big.db"
+    blob = b"D" * (32 << 10)
+    src.write_bytes(blob)
+    monkeypatch.setattr(storage, "_clone", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOTSUP, "no clone")))
+    monkeypatch.setattr(storage, "free_bytes", lambda _: 4096)
+    with pytest.raises(Refused, match="Not enough free disk space"):
+        storage.cow_clone(src, dst, storage.sha(blob), len(blob))
+    assert not storage.exists(dst) and list(dst.parent.iterdir()) == []

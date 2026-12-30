@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -365,28 +366,73 @@ def supports_cow(directory: Path) -> bool:
     return _cow_devices[device]
 
 
-def cow_clone(source: Path, target: Path, expected: str, size: int, *, allow_hardlink: bool = False) -> str:
-    """Install only verified bytes. Only immutable source documents may share an inode."""
+def is_regular(path: Path) -> bool:
+    """True iff `path` itself (without following symlinks) is a regular file."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def human(count: int) -> str:
+    for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if count >= size:
+            return f"{count / size:.{0 if unit == 'KB' else 2}f} {unit}"
+    return f"{count} B"
+
+
+def free_bytes(path: Path) -> int:
+    return shutil.disk_usage(next(p for p in (path, *path.parents) if p.is_dir())).free
+
+
+def cow_clone(
+    source: Path,
+    target: Path,
+    expected: str,
+    size: int,
+    *,
+    allow_hardlink: bool = False,
+    reserve_bytes: int = 0,
+    free_space: Callable[[Path], int] | None = None,
+) -> str:
+    """Install only verified regular files. Only immutable source documents may share an inode."""
     mkdir(target.parent)
     tmp = target.parent / f".genome-temp-{secrets.token_hex(8)}"
     try:
+        src_stat = os.lstat(source)
+        require(stat.S_ISREG(src_stat.st_mode), f"cannot reuse non-regular file {source.name}")
+        require(src_stat.st_size == size, f"size mismatch {source}")
         try:
             method = _clone(source, tmp)
         except OSError:
             tmp.unlink(missing_ok=True)
             method = "copy"
-            if allow_hardlink and not WINDOWS and stat.S_IMODE(source.stat().st_mode) == 0o444:
+            link_stat = os.lstat(source)
+            if (
+                allow_hardlink
+                and not WINDOWS
+                and stat.S_ISREG(link_stat.st_mode)
+                and stat.S_IMODE(link_stat.st_mode) == 0o444
+            ):
                 try:
                     os.link(source, tmp)
                     method = "hardlink"
                 except OSError:
                     pass
             if method == "copy":
+                available = (free_space or free_bytes)(target.parent)
+                needed = size + size // 10 + reserve_bytes
+                require(
+                    available >= needed,
+                    f"Not enough free disk space to copy {source.name}. "
+                    f"This needs {human(needed)} and {human(available)} is free",
+                )
                 with source.open("rb") as src, tmp.open("xb") as dst:
                     os.chmod(tmp, 0o600)
                     shutil.copyfileobj(src, dst, 1 << 20)
                     dst.flush()
                     sync(dst.fileno())
+        require(stat.S_ISREG(os.lstat(tmp).st_mode), f"refused non-regular staged file {source.name}")
         check(tmp, expected, size)
         rename(tmp, target)
         return method

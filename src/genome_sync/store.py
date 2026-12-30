@@ -338,7 +338,9 @@ def _chmod_readonly_tree(folder: Path) -> None:
     """Set generation files to 0o444 and directories to 0o555."""
     for dirpath, _, filenames in os.walk(folder, topdown=False):
         for name in filenames:
-            os.chmod(Path(dirpath) / name, 0o444)
+            path = Path(dirpath) / name
+            if not path.is_symlink():
+                os.chmod(path, 0o444)
         os.chmod(dirpath, 0o555)
 
 
@@ -854,6 +856,9 @@ def activate_generation(
             require(prior_state["donor_id"] == donor_id, "local state donor_id mismatch")
 
         files = {entry["logical_path"]: entry for entry in manifest["files"]}
+        require(not staged_gen_dir.is_symlink(), "staged generation directory cannot be a symlink")
+        for path in staged_gen_dir.rglob("*"):
+            require(not path.is_symlink(), f"staged generation contains symlink {path.name}")
         staged = {path.relative_to(staged_gen_dir).as_posix() for path in staged_gen_dir.rglob("*") if not path.is_dir()}
         require(staged - {"manifest.json"} == set(files), "staged generation file set mismatch")
         changes = _verify_generation_files(staged_gen_dir, manifest)

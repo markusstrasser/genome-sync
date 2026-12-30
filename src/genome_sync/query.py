@@ -61,13 +61,27 @@ class QueryResult:
     freshness: dict[str, Any]
 
 
+def validate_allowed_directories(allowed_directories: Sequence[Path | str]) -> list[Path]:
+    """Validate and resolve `--allow-dir` paths. Raises ValueError on invalid arguments."""
+    allowed: list[Path] = []
+    for folder in allowed_directories:
+        raw = Path(folder).expanduser()
+        if ".." in raw.parts:
+            raise ValueError("--allow-dir cannot contain '..'")
+        try:
+            resolved = raw.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"--allow-dir {folder} cannot be opened: {exc}") from None
+        if not resolved.is_dir():
+            raise ValueError(f"--allow-dir needs a folder: {folder}")
+        allowed.append(resolved)
+    return allowed
+
+
 @contextmanager
 def _connect_readonly(path: Path, *, allowed_directories: Sequence[Path | str] = ()):
     """Open one read-only DuckDB file with a private spill folder, optimizer guards and a locked configuration."""
-    raw = [Path(folder).expanduser() for folder in allowed_directories]
-    require(all(".." not in folder.parts for folder in raw), "--allow-dir cannot contain '..'")
-    allowed = [folder.resolve(strict=True) for folder in raw]
-    require(all(folder.is_dir() for folder in allowed), "--allow-dir needs a folder")
+    allowed = validate_allowed_directories(allowed_directories)
     with tempfile.TemporaryDirectory(prefix="genome-sync-spill-") as spill:  # 0700
         config = {**_BASE_CONFIG, "temp_directory": spill, "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE}
         with duckdb.connect(str(path), read_only=True, config=config) as db:
@@ -214,6 +228,7 @@ def run_query(
     must still be the same file, and `max_age_hours` must hold at the end as well.
     """
     root = Path(destination).resolve()
+    allowed = validate_allowed_directories(allowed_directories)
     if max_age_hours is not None and not (math.isfinite(max_age_hours) and max_age_hours >= 0):
         raise QueryWithheld("invalid max_age_hours")
 
@@ -226,7 +241,7 @@ def run_query(
             _check_age(before["checked_at"], max_age_hours)
         database = Path(before["db_path"])
         opened = _file_identity(database)
-        with _connect_readonly(database, allowed_directories=allowed_directories) as db:
+        with _connect_readonly(database, allowed_directories=allowed) as db:
             try:
                 rows = _fetch_rows(db, sql, parameters)
             except SQLQueryError as exc:  # Reported only if the results are still current.

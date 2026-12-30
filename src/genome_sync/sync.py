@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import os
-import shutil
 import signal
 import sys
 import tempfile
@@ -29,6 +28,8 @@ from .storage import (
     atomic,
     copy,
     exists,
+    human,
+    is_regular,
     matches,
     mkdir,
     remove,
@@ -199,15 +200,8 @@ class Plan:
         return int(1.1 * (installed + copied + sum(encoded[:jobs])))
 
 
-def human(count: int) -> str:
-    for unit, size in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
-        if count >= size:
-            return f"{count / size:.{0 if unit == 'KB' else 2}f} {unit}"
-    return f"{count} B"
-
-
 def free_bytes(root: Path) -> int:
-    return shutil.disk_usage(next(p for p in (root, *root.parents) if p.is_dir())).free
+    return storage.free_bytes(root)
 
 
 def interactive() -> bool:
@@ -270,10 +264,30 @@ def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan)
             plan.downloads.append((item, slot))
 
 
+def _no_symlink_below(path: Path, base: Path) -> bool:
+    if not path.is_relative_to(base):
+        return False
+    cur = path
+    while cur != base:
+        if cur.is_symlink():
+            return False
+        cur = cur.parent
+    return True
+
+
 def _active_result_index(root: Path, state: dict[str, Any]) -> dict[tuple[str, int], Path]:
     if state.get("status") != "ACTIVE" or not all(state.get(k) for k in (
         "active_prefix", "active_manifest_sha256", "donor_id", "active_generation"
     )):
+        return {}
+    floor = store.load_floor(state["donor_id"])
+    if floor is not None and (
+        state["active_generation"] < floor["minimum_generation"]
+        or any(
+            e["generation"] == state["active_generation"] or e["manifest_sha256"] == state["active_manifest_sha256"]
+            for e in floor.get("withdrawn_generations", ())
+        )
+    ):
         return {}
     try:
         folder = store.generation_dir(root, state["active_prefix"])
@@ -284,7 +298,11 @@ def _active_result_index(root: Path, state: dict[str, Any]) -> dict[tuple[str, i
         )
     except (OSError, Refused):
         return {}  # Repair a damaged installation from the signed remote generation.
-    return {(e["sha256"], e["bytes"]): folder / e["logical_path"] for e in manifest["files"]}
+    return {
+        (e["sha256"], e["bytes"]): path
+        for e in manifest["files"]
+        if _no_symlink_below(path := folder / e["logical_path"], folder) and is_regular(path)
+    }
 
 
 def _plan_results(stage: Path, items: list[Item], plan: Plan, *, dry_run: bool,
@@ -293,17 +311,18 @@ def _plan_results(stage: Path, items: list[Item], plan: Plan, *, dry_run: bool,
     expected = {item.rel for item in items}
     if exists(stage) and not dry_run:  # A killed process can leave a half-written temporary file.
         for path in [p for p in stage.rglob("*") if p.is_symlink() or not p.is_dir()]:
-            if path.relative_to(stage).as_posix() not in expected:
+            if path.is_symlink() or path.relative_to(stage).as_posix() not in expected:
                 remove(path)
     for item in items:
+        target = stage / item.rel
         source = active_index.get((item.sha256, item.bytes))
-        if matches(stage / item.rel, item.sha256, item.bytes):
+        if _no_symlink_below(target, stage) and is_regular(target) and matches(target, item.sha256, item.bytes):
             plan.resumed += 1
-        elif source is not None and matches(source, item.sha256, item.bytes):
+        elif source is not None and not source.is_symlink() and is_regular(source) and matches(source, item.sha256, item.bytes):
             link = item.rel.startswith("sources/") and source.relative_to(stage.parent).parts[1] == "sources"
-            plan.result_clones.append((source, stage / item.rel, item.sha256, item.bytes, link))
+            plan.result_clones.append((source, target, item.sha256, item.bytes, link))
         else:
-            plan.downloads.append((item, stage / item.rel))
+            plan.downloads.append((item, target))
 
 
 def _fetch(remote: Remote, item: Item, target: Path, work: Path, progress: Callable[[int], None]) -> None:
@@ -437,6 +456,46 @@ def _describe(options: Options, plan: Plan, manifest: dict[str, Any], state: dic
     return retired
 
 
+def _check_staging_currency(
+    root: Path,
+    donor: str,
+    raw_current: bytes,
+    current: dict[str, Any],
+    manifest: dict[str, Any],
+    planned_source: tuple[int, str, str] | None,
+) -> None:
+    """Refuse to stage or reuse files if the shared floor or local state advanced or withdrew a release."""
+    floor = store.load_floor(donor)
+    if floor is not None:
+        wire.check_current_transition(current, raw_current, floor=floor)
+        wire.check_manifest_withdrawal_floor(manifest, floor)
+    live_state = store.load_local_state(root)
+    require(live_state is not None, "local state was removed during sync; run genome-sync again")
+    assert live_state is not None
+    require(
+        live_state.get("current_sha256") == storage.sha(raw_current),
+        "the release changed or was withdrawn during sync; run genome-sync again",
+    )
+    if planned_source is not None:
+        src_gen, src_prefix, src_sha = planned_source
+        require(
+            live_state.get("status") == "ACTIVE"
+            and live_state.get("active_generation") == src_gen
+            and live_state.get("active_prefix") == src_prefix
+            and live_state.get("active_manifest_sha256") == src_sha,
+            "the active generation changed or was withdrawn before reuse; run genome-sync again",
+        )
+        if floor is not None:
+            require(
+                src_gen >= floor["minimum_generation"]
+                and not any(
+                    e["generation"] == src_gen or e["manifest_sha256"] == src_sha
+                    for e in floor.get("withdrawn_generations", ())
+                ),
+                "the active generation was withdrawn; run genome-sync again",
+            )
+
+
 def _recheck(remote: Remote, options: Options, raw_current: bytes, stage: Path) -> None:
     """Activate only what B2 still names as current. Otherwise delete the staged results and refuse."""
     try:
@@ -534,12 +593,31 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
             plan = results
             require(_space(options, plan) <= free_bytes(root), "Not enough free disk space for results")
 
-    for src, dst, digest, size, link in plan.result_clones:
-        storage.cow_clone(src, dst, digest, size, allow_hardlink=link)
-
-    for source, slot, digest in plan.copies:
-        copy(source, slot, digest, mode=0o600)
-    _download(remote, plan, work, options.jobs)
+    planned_source = (
+        (state["active_generation"], state["active_prefix"], state["active_manifest_sha256"])
+        if plan.result_clones
+        else None
+    )
+    reserve = plan.needed_bytes(options.jobs, cow=True)
+    try:
+        _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
+        for src, dst, digest, size, link in plan.result_clones:
+            _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
+            storage.cow_clone(
+                src, dst, digest, size, allow_hardlink=link, reserve_bytes=reserve, free_space=free_bytes
+            )
+        if plan.result_clones:
+            _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
+        for source, slot, digest in plan.copies:
+            copy(source, slot, digest, mode=0o600)
+        _download(remote, plan, work, options.jobs)
+    except BaseException:
+        if stage.name.startswith(".staging-"):
+            try:
+                _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
+            except Refused:
+                remove_tree(stage)
+        raise
     _recheck(remote, options, raw_current, stage)
 
     if options.results:

@@ -180,7 +180,12 @@ def _query(arguments: list[str]) -> None:
       2: SQL syntax/binder/catalog/value error (folder verification is intact).
       3: Cryptographic, anti-rollback, integrity, or withdrawal hold.
     """
-    from .query import QueryWithheld, SQLQueryError, run_query
+    from .query import (
+        QueryWithheld,
+        SQLQueryError,
+        run_query,
+        validate_allowed_directories,
+    )
 
     parser = argparse.ArgumentParser(
         prog="genome-sync query",
@@ -211,6 +216,7 @@ def _query(arguments: list[str]) -> None:
     args = parser.parse_args(arguments)
 
     try:
+        validate_allowed_directories(args.allowed_dirs)
         sql = sys.stdin.read()
         result = run_query(
             args.destination,
@@ -221,6 +227,8 @@ def _query(arguments: list[str]) -> None:
         )
         print(f"genome-sync: {result.freshness['warning']}.", file=sys.stderr, flush=True)
         print(json.dumps({"freshness": result.freshness, "rows": result.rows}, allow_nan=False), flush=True)
+    except ValueError as exc:
+        parser.error(str(exc))
     except SQLQueryError as exc:
         parser.exit(2, f"genome-sync: {exc}\n")
     except QueryWithheld as exc:

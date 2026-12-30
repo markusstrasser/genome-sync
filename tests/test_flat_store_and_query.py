@@ -927,8 +927,12 @@ def test_allow_dir_opens_one_folder_for_reading_only(client, tmp_path):
     for path in (outside, f"{folder}/../outside.csv", folder / "leak.csv"):
         blocked = _query(client, f"SELECT * FROM read_csv('{path}')", "--allow-dir", str(folder))
         assert blocked.returncode == 2 and "Permission Error" in blocked.stderr and "777" not in blocked.stderr
-    refused = _query(client, "SELECT 1", "--allow-dir", str(folder / ".." / folder.name))
-    assert refused.returncode != 0 and "--allow-dir" in refused.stderr
+    for bad_dir in (str(folder / ".." / folder.name), str(tmp_path / "missing-dir"), str(outside)):
+        refused = _query(client, "SELECT 1", "--allow-dir", bad_dir)
+        assert refused.returncode == 2 and "--allow-dir" in refused.stderr, refused.stderr
+        assert "QUERY WITHHELD" not in refused.stderr and "genome-sync sync" not in refused.stderr
+    with pytest.raises(ValueError, match="--allow-dir"):
+        query.run_query(client.destination, "SELECT 1", pubkeys=TEST_PUBKEYS, allowed_directories=["../refs"])
     written = _query(client, f"EXPLAIN ANALYZE COPY (SELECT 1) TO '{folder}/new.txt'", "--allow-dir", str(folder))
     assert written.returncode == 2 and not (folder / "new.txt").exists()
 
