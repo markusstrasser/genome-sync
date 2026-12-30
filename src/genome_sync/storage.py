@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -227,8 +228,33 @@ def _writable(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
+def _distinct_hard_links(source: Path, target: Path) -> bool:
+    """True iff `source` and `target` are distinct directory entries for the same non-directory inode."""
+    try:
+        src = os.lstat(source)
+        dst = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    if not (
+        src.st_ino != 0
+        and src.st_nlink > 1
+        and not stat.S_ISDIR(src.st_mode)
+        and os.path.samestat(src, dst)
+    ):
+        return False
+    if not os.path.samestat(os.stat(source.parent), os.stat(target.parent)):
+        return True
+    return source.name != target.name and {source.name, target.name} <= set(os.listdir(source.parent))
+
+
 def rename(source: Path, target: Path) -> None:
+    """Move `source` to `target`. Unlinks `source` when both are distinct hard links to the same inode,
+    because POSIX `rename(2)` is a no-op on hard links to the same file."""
     mkdir(target.parent)
+    if _distinct_hard_links(source, target):
+        sync_dir(target.parent)
+        remove(source)
+        return
     _writable(target)
     os.replace(source, target)
     sync_dir(target.parent)

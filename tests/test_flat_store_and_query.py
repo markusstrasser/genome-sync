@@ -715,6 +715,108 @@ def test_reads_behind_a_relative_link_stay_readable_when_they_are_kept(client, r
     assert not storage.exists(kept) and disk.read_bytes() == client.payloads[CRAM]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX hard links and symlinks")
+@pytest.mark.parametrize("how", ["symlink_then_move_back", "hard_link_from_retained", "hashed_slot_hard_link"])
+def test_retiring_live_reads_that_share_an_inode_with_their_retained_slot(client, remote, tmp_path, how):
+    """POSIX rename(2) is a no-op when live and _retained/ paths are hard links to the same inode."""
+    root = client.destination
+    reads = client.payloads[CRAM]
+    publish_generation(remote, generation=1, labs={CRAM: ("sr_1", reads, None)})
+    _run_sync(client)
+    live = root / CRAM
+
+    if how == "symlink_then_move_back":
+        archive = tmp_path / "archive" / "reads.cram"
+        archive.parent.mkdir()
+        live.rename(archive)
+        live.symlink_to(archive)
+        publish_generation(remote, generation=2, labs={})
+        _run_sync(client, "--only", "lab")
+        kept = root / RETAINED_DIR / CRAM
+        live.parent.mkdir(parents=True, exist_ok=True)
+        archive.rename(live)
+    elif how == "hard_link_from_retained":
+        publish_generation(remote, generation=2, labs={})
+        _run_sync(client, "--only", "lab")
+        kept = root / RETAINED_DIR / CRAM
+        live.parent.mkdir(parents=True, exist_ok=True)
+        os.link(kept, live)
+    else:
+        live.write_bytes(b"DAMAGED")
+        _run_sync(client, "--only", "lab")
+        publish_generation(remote, generation=2, labs={})
+        _run_sync(client, "--only", "lab")
+        kept = root / f"{RETAINED_DIR}/{CRAM}.{storage.sha(reads)[:8]}"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        os.link(kept, live)
+
+    assert os.path.samestat(os.lstat(live), os.lstat(kept))
+
+    # Restore/re-adopt the CRAM sharing the retained inode, then retire it again.
+    publish_generation(remote, generation=3, labs={CRAM: ("sr_1", reads, None)})
+    _run_sync(client, "--only", "lab")
+    assert CRAM in _state(client)["owned_labs"] and os.path.samestat(os.lstat(live), os.lstat(kept))
+
+    publish_generation(remote, generation=4, labs={})
+    _run_sync(client, "--only", "lab")
+    assert not storage.exists(live) and not (root / "labs").exists()
+    assert kept.read_bytes() == reads and _state(client)["owned_labs"] == {}
+
+    assert run_cli(client, "local", "gc", "--prune", str(root)).returncode == 0
+    assert not storage.exists(live) and not (root / RETAINED_DIR).exists()
+    assert _state(client)["retained_labs"] == {}
+
+    # A subsequent replacement sync must succeed instead of refusing an orphaned live CRAM.
+    publish_generation(remote, generation=5, labs={CRAM: ("sr_1", b"REPLACEMENT-READS", None)})
+    _run_sync(client, "--only", "lab")
+    assert live.read_bytes() == b"REPLACEMENT-READS"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX hard links and symlinks")
+def test_rename_handles_hard_links_without_deleting_same_entry_or_symlink_targets(tmp_path):
+    """storage.rename unlinks distinct hard links to the same inode, never the sole entry or symlink target."""
+    a, b, extra = tmp_path / "a", tmp_path / "b", tmp_path / "extra"
+    for folder in (a, b, extra):
+        folder.mkdir()
+
+    # 1. Distinct hard links in different directories.
+    src, dst = a / "reads.cram", b / "reads.cram"
+    src.write_bytes(b"READS-1")
+    os.link(src, dst)
+    storage.rename(src, dst)
+    assert not storage.exists(src) and dst.read_bytes() == b"READS-1"
+
+    # 2. Distinct hard links in the same directory.
+    same_src, same_dst = a / "one.cram", a / "two.cram"
+    same_src.write_bytes(b"READS-2")
+    os.link(same_src, same_dst)
+    storage.rename(same_src, same_dst)
+    assert not storage.exists(same_src) and same_dst.read_bytes() == b"READS-2"
+
+    # 3. Same path, symlinked parent, and case-only alias (even with st_nlink > 1) must never delete the entry.
+    keep = a / "keep.cram"
+    keep.write_bytes(b"KEEP")
+    os.link(keep, extra / "keep.cram")
+    storage.rename(keep, keep)
+    assert keep.read_bytes() == b"KEEP"
+
+    link_dir = tmp_path / "a_link"
+    link_dir.symlink_to(a)
+    storage.rename(keep, link_dir / "keep.cram")
+    assert keep.read_bytes() == b"KEEP"
+
+    if (a / "KEEP.CRAM").exists():  # case-insensitive disk (e.g. default macOS APFS)
+        storage.rename(keep, a / "KEEP.CRAM")
+        assert (a / "KEEP.CRAM").read_bytes() == b"KEEP" and "KEEP.CRAM" in os.listdir(a)
+
+    # 4. Target is a symlink pointing to source: os.replace must replace the symlink with the real file.
+    real, sym = a / "real.cram", b / "real.cram"
+    real.write_bytes(b"REAL")
+    sym.symlink_to(real)
+    storage.rename(real, sym)
+    assert not storage.exists(real) and not sym.is_symlink() and sym.read_bytes() == b"REAL"
+
+
 # --- the query
 
 
