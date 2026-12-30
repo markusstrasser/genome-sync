@@ -291,6 +291,8 @@ def _active_result_index(root: Path, state: dict[str, Any]) -> dict[tuple[str, i
         return {}
     try:
         folder = store.generation_dir(root, state["active_prefix"])
+        if not _no_symlink_below(folder, root) or not folder.is_dir():
+            return {}
         _, manifest, _ = wire.verify_manifest(
             storage.read(folder / "manifest.json"), pubkeys=store.resolve_pubkeys(),
             expected_donor_id=state["donor_id"], expected_generation=state["active_generation"],
@@ -308,6 +310,10 @@ def _active_result_index(root: Path, state: dict[str, Any]) -> dict[tuple[str, i
 def _plan_results(stage: Path, items: list[Item], plan: Plan, *, dry_run: bool,
                   active_index: dict[tuple[str, int], Path]) -> None:
     """Prefer verified interrupted downloads, then verified files in the active generation."""
+    require(not stage.parent.is_symlink(), f"generations directory cannot be a symlink: {stage.parent.name}")
+    require(not stage.is_symlink(), f"staging directory cannot be a symlink: {stage.name}")
+    if exists(stage):
+        require(stage.is_dir(), f"staging path is not a directory: {stage.name}")
     expected = {item.rel for item in items}
     if exists(stage) and not dry_run:  # A killed process can leave a half-written temporary file.
         for path in [p for p in stage.rglob("*") if p.is_symlink() or not p.is_dir()]:
@@ -561,6 +567,7 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     )
     generations = root / GENERATIONS_DIR
     stage = generations / (prefix if installed else f".staging-{prefix}")
+    require(_no_symlink_below(stage, root), f"staging path cannot traverse a symlink: {stage.name}")
 
     plan = Plan()
     if options.results and installed:
@@ -583,23 +590,32 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
             print(f"    would download {item.rel}")
         print("\n  (dry run, no files changed)")
         return "DRY RUN", options.only
-    if plan.result_clones or plan.moves or plan.downloads or plan.resumed or retired or (options.prune and options.labs and state.get("retained_labs")):
-        choice = _confirm(options, plan, free)
-        if choice == "cancel":
-            print("  Cancelled. Run genome-sync to continue later.")
-            return "CANCELLED", options.only
-        if choice != options.only:
-            options = replace(options, only=choice)
-            plan = results
-            require(_space(options, plan) <= free_bytes(root), "Not enough free disk space for results")
-
     planned_source = (
         (state["active_generation"], state["active_prefix"], state["active_manifest_sha256"])
         if plan.result_clones
         else None
     )
-    reserve = plan.needed_bytes(options.jobs, cow=True)
+
+    def _clean_withdrawn_stage() -> None:
+        if stage.name.startswith(".staging-") and not stage.is_symlink():
+            try:
+                _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
+            except Refused:
+                remove_tree(stage)
+
     try:
+        if plan.result_clones or plan.moves or plan.downloads or plan.resumed or retired or (options.prune and options.labs and state.get("retained_labs")):
+            choice = _confirm(options, plan, free)
+            if choice == "cancel":
+                _clean_withdrawn_stage()
+                print("  Cancelled. Run genome-sync to continue later.")
+                return "CANCELLED", options.only
+            if choice != options.only:
+                options = replace(options, only=choice)
+                plan = results
+                require(_space(options, plan) <= free_bytes(root), "Not enough free disk space for results")
+
+        reserve = plan.needed_bytes(options.jobs, cow=True)
         _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
         for src, dst, digest, size, link in plan.result_clones:
             _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
@@ -612,11 +628,7 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
             copy(source, slot, digest, mode=0o600)
         _download(remote, plan, work, options.jobs)
     except BaseException:
-        if stage.name.startswith(".staging-"):
-            try:
-                _check_staging_currency(root, donor, raw_current, current, manifest, planned_source)
-            except Refused:
-                remove_tree(stage)
+        _clean_withdrawn_stage()
         raise
     _recheck(remote, options, raw_current, stage)
 

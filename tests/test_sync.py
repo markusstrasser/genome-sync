@@ -1232,6 +1232,96 @@ def test_cross_folder_withdrawal_never_leaves_withdrawn_db_in_staging(saved, tmp
     assert not list((root / GENERATIONS_DIR).glob(f".staging-*/{DB}")), "no withdrawn DB may remain in staging"
 
 
+@pytest.mark.parametrize("when", ["cancel_after_withdrawal", "after_recheck", "mid_activate"])
+def test_r2_withdrawal_on_cancel_and_before_activation_leaves_no_db(saved, tmp_path, monkeypatch, when):
+    """Astra R2 #1: cancelling after a cross-folder withdrawal cleans `.staging-*`, and a withdrawal right
+    after `_recheck` or mid-`activate_generation` never installs or leaves the withdrawn DB on disk."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    other = tmp_path / "other-destination"
+    first = publish_generation(remote, generation=1)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    second = publish_generation(remote, generation=2, report_text="Donor Report Gen 2\n")
+    gen2_dir = root / GENERATIONS_DIR / second["manifest_prefix"]
+
+    def withdraw_elsewhere() -> None:
+        raw_wd = publish_withdrawal(
+            remote,
+            control_seq=3,
+            minimum_generation=3,
+            withdrawn_generations=[withdrawn(1, first["manifest_sha256"]), withdrawn(2, second["manifest_sha256"])],
+        )
+        store.accept_control(other, raw_wd, pubkeys=TEST_PUBKEYS)
+
+    for name, value in saved.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sync, "Remote", FakeRemote)
+
+    if when == "cancel_after_withdrawal":
+        # Interrupted prior attempt leaves the 1.5 MB DB in .staging-g2-*.
+        assert run_cli(saved, "sync", "--yes", "--only", "results", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": REPORT}).returncode == 1
+        assert list((root / GENERATIONS_DIR).glob(f".staging-*/{DB}"))
+        monkeypatch.setattr(sync, "interactive", lambda: True)
+        monkeypatch.setattr(sync, "_ask", lambda _: (withdraw_elsewhere(), "n")[1])
+        assert sync.run(sync.Options("tester", root, only="results", yes=False), "id", "key") == ("CANCELLED", "results")
+    elif when == "after_recheck":
+        real_recheck = sync._recheck
+
+        def withdraw_after_recheck(*args, **kwargs):
+            real_recheck(*args, **kwargs)
+            withdraw_elsewhere()
+
+        monkeypatch.setattr(sync, "_recheck", withdraw_after_recheck)
+        with pytest.raises(Refused, match="anti-rollback floor"):
+            sync.run(sync.Options("tester", root, only="results", yes=True), "id", "key")
+    else:
+        # Withdrawal happens after initial check_transition, right before floor_lock / os.replace.
+        real_verify_db = store.wire.verify_signed_database
+
+        def withdraw_during_db_verify(*args, **kwargs):
+            result = real_verify_db(*args, **kwargs)
+            withdraw_elsewhere()
+            return result
+
+        monkeypatch.setattr(store.wire, "verify_signed_database", withdraw_during_db_verify)
+        with pytest.raises(Refused, match="anti-rollback floor"):
+            sync.run(sync.Options("tester", root, only="results", yes=True), "id", "key")
+
+    assert not gen2_dir.exists(), "withdrawn generation must never be renamed into generations/"
+    assert not list((root / GENERATIONS_DIR).glob(".staging-*")), "no staging folder may remain after withdrawal"
+    assert not list((root / GENERATIONS_DIR).glob(f".staging-*/{DB}")), "no withdrawn DB may remain in staging"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks")
+@pytest.mark.parametrize("target_kind", ["staging_dir", "generations_dir"])
+def test_symlinked_staging_root_refuses_without_unlinking_outside_files(saved, tmp_path, target_kind):
+    """Astra R2 #2: planning must refuse a symlinked `.staging-*` or `generations/` before traversing or unlinking."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    first = publish_generation(remote, generation=1)
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    victim_file = outside / "precious.txt"
+    victim_file.write_text("do not delete")
+    victim_link = outside / REPORT
+    victim_link.symlink_to(victim_file)
+    victim_partial = outside / ".staging-g9-0123456789ab"
+    victim_partial.mkdir()
+    (victim_partial / "keep.txt").write_text("keep")
+
+    generations = root / GENERATIONS_DIR
+    if target_kind == "staging_dir":
+        generations.mkdir(parents=True)
+        (generations / f".staging-{first['manifest_prefix']}").symlink_to(outside)
+    else:
+        root.mkdir(parents=True)
+        generations.symlink_to(outside)
+
+    failed = run_cli(saved, "sync", "--yes", "--only", "results")
+    assert failed.returncode == 1 and "symlink" in failed.stderr, failed.stdout + failed.stderr
+    assert victim_file.read_text() == "do not delete"
+    assert victim_link.is_symlink() and victim_link.readlink() == victim_file
+    assert (victim_partial / "keep.txt").read_text() == "keep"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks and modes")
 def test_symlink_in_active_generation_is_redownloaded_not_cloned(saved, tmp_path):
     """Astra R1 #2 + Opus #1: APFS CLONE_NOFOLLOW must never clone a symlink into the next generation or chmod outside."""

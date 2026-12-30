@@ -320,6 +320,8 @@ def check_transition(
     wire.check_current_transition(
         current, raw_current, prior_current=prior_current, prior_raw=prior_raw, floor=floor
     )
+    if floor is not None:
+        wire.check_current_transition(current, raw_current, floor=floor)
     return floor
 
 
@@ -849,81 +851,98 @@ def activate_generation(
     )
 
     with control_lock(root):
-        floor = check_transition(root, raw_current, current, pubkeys=resolved)
-        wire.check_manifest_withdrawal_floor(manifest, floor)
-        prior_state = load_local_state(root)
-        if prior_state is not None:
-            require(prior_state["donor_id"] == donor_id, "local state donor_id mismatch")
+        try:
+            floor = check_transition(root, raw_current, current, pubkeys=resolved)
+            wire.check_manifest_withdrawal_floor(manifest, floor)
+            prior_state = load_local_state(root)
+            if prior_state is not None:
+                require(prior_state["donor_id"] == donor_id, "local state donor_id mismatch")
 
-        files = {entry["logical_path"]: entry for entry in manifest["files"]}
-        require(not staged_gen_dir.is_symlink(), "staged generation directory cannot be a symlink")
-        for path in staged_gen_dir.rglob("*"):
-            require(not path.is_symlink(), f"staged generation contains symlink {path.name}")
-        staged = {path.relative_to(staged_gen_dir).as_posix() for path in staged_gen_dir.rglob("*") if not path.is_dir()}
-        require(staged - {"manifest.json"} == set(files), "staged generation file set mismatch")
-        changes = _verify_generation_files(staged_gen_dir, manifest)
-        if changes is not None:
-            _check_interval(changes, active_gen, current, prior_state)
+            files = {entry["logical_path"]: entry for entry in manifest["files"]}
+            require(not (root / GENERATIONS_DIR).is_symlink(), "generations directory cannot be a symlink")
+            require(not staged_gen_dir.is_symlink(), "staged generation directory cannot be a symlink")
+            for path in staged_gen_dir.rglob("*"):
+                require(not path.is_symlink(), f"staged generation contains symlink {path.name}")
+            staged = {path.relative_to(staged_gen_dir).as_posix() for path in staged_gen_dir.rglob("*") if not path.is_dir()}
+            require(staged - {"manifest.json"} == set(files), "staged generation file set mismatch")
+            changes = _verify_generation_files(staged_gen_dir, manifest)
+            if changes is not None:
+                _check_interval(changes, active_gen, current, prior_state)
 
-        # Verify signed tables, signed views (D12 scratch fallback), _guard CTEs, and flat main schema BEFORE activation!
-        with _connect_readonly(staged_gen_dir / DB) as db, _connect_scratch() as scratch:
-            wire.verify_signed_database(manifest, db, scratch_db=scratch)
+            # Verify signed tables, signed views (D12 scratch fallback), _guard CTEs, and flat main schema BEFORE activation!
+            with _connect_readonly(staged_gen_dir / DB) as db, _connect_scratch() as scratch:
+                wire.verify_signed_database(manifest, db, scratch_db=scratch)
 
-        target_dir = generation_dir(root, prefix)
-        mkdir(target_dir.parent)
-        if staged_gen_dir.resolve() == target_dir.resolve():
-            check(target_dir / "manifest.json", active_sha)  # Installed already, and read-only.
-        else:
-            put(staged_gen_dir / "manifest.json", raw_manifest)
-            remove_tree(target_dir)  # Damaged or never committed. The verified copy is staged.
-            os.replace(staged_gen_dir, target_dir)
-            _chmod_readonly_tree(target_dir)
-            sync_dir(target_dir.parent)
+            target_dir = generation_dir(root, prefix)
+            mkdir(target_dir.parent)
 
-        prior = prior_state or {}
-        db_sha, plan_sha = files[DB]["sha256"], manifest["plan_sha256"]
-        new_state: dict[str, Any] = {
-            "schema_version": STATE_SCHEMA,
-            "donor_id": donor_id,
-            "status": "ACTIVE",
-            "control_seq": current["control_seq"],
-            "current_sha256": sha(raw_current),
-            "active_generation": active_gen,
-            "active_manifest_sha256": active_sha,
-            "active_prefix": prefix,
-            "active_plan_sha256": plan_sha,
-            "active_db_sha256": db_sha,
-            "last_active_generation": active_gen,
-            "last_active_plan_sha256": plan_sha,
-            "last_active_db_sha256": db_sha,
-            "assays": [assay["assay_id"] for assay in manifest["assays"]],
-            "owned_generations": list(dict.fromkeys((*prior.get("owned_generations", []), prefix))),
-            "owned_labs": prior.get("owned_labs", {}),
-            "retained_labs": prior.get("retained_labs", {}),
-            "owns_survey": SURVEY in files,
-            "unresolved_control": None,
-            "checked_at": _now_utc(),
-        }
-        guide_text = render_start_here(current, new_state)  # A budget error must come before the commit.
+            prior = prior_state or {}
+            db_sha, plan_sha = files[DB]["sha256"], manifest["plan_sha256"]
+            new_state: dict[str, Any] = {
+                "schema_version": STATE_SCHEMA,
+                "donor_id": donor_id,
+                "status": "ACTIVE",
+                "control_seq": current["control_seq"],
+                "current_sha256": sha(raw_current),
+                "active_generation": active_gen,
+                "active_manifest_sha256": active_sha,
+                "active_prefix": prefix,
+                "active_plan_sha256": plan_sha,
+                "active_db_sha256": db_sha,
+                "last_active_generation": active_gen,
+                "last_active_plan_sha256": plan_sha,
+                "last_active_db_sha256": db_sha,
+                "assays": [assay["assay_id"] for assay in manifest["assays"]],
+                "owned_generations": list(dict.fromkeys((*prior.get("owned_generations", []), prefix))),
+                "owned_labs": prior.get("owned_labs", {}),
+                "retained_labs": prior.get("retained_labs", {}),
+                "owns_survey": SURVEY in files,
+                "unresolved_control": None,
+                "checked_at": _now_utc(),
+            }
+            guide_text = render_start_here(current, new_state)  # A budget error must come before the commit.
 
-        # Commit external floor -> CURRENT.json -> state.json, then refresh the donor's root files.
-        with floor_lock(donor_id):
-            save_floor(donor_id, current, raw_current, manifest=manifest)
-            survey = files.get(SURVEY)
-            if (
-                survey is not None
-                and exists(root / SURVEY)
-                and not prior.get("owns_survey")
-                and not matches(root / SURVEY, survey["sha256"], survey["bytes"])
-            ):
-                # Preserve a donor-authored survey.md under _retained/ rather than overwriting it silently.
-                donor_survey = read(root / SURVEY)
-                put(root / retained_slot(root, SURVEY, sha(donor_survey), {}), donor_survey, mode=0o644)
-            if prior.get("active_manifest_sha256") != active_sha:
-                _unlink_root_copies(root, prior_state)
-            put(current_path(root), raw_current, mode=0o600)
-            _save_state(root, new_state)
-            _publish_root(root, manifest, target_dir, guide_text)
+            # Verify the shared floor under floor_lock BEFORE renaming staging into generations/<prefix>,
+            # then commit floor -> CURRENT.json -> state.json and publish root files atomically under floor_lock.
+            with floor_lock(donor_id):
+                floor = load_floor(donor_id)
+                if floor is not None:
+                    wire.check_current_transition(current, raw_current, floor=floor)
+                    wire.check_manifest_withdrawal_floor(manifest, floor)
+                if staged_gen_dir.resolve() == target_dir.resolve():
+                    check(target_dir / "manifest.json", active_sha)  # Installed already, and read-only.
+                else:
+                    put(staged_gen_dir / "manifest.json", raw_manifest)
+                    remove_tree(target_dir)  # Damaged or never committed. The verified copy is staged.
+                    os.replace(staged_gen_dir, target_dir)
+                    _chmod_readonly_tree(target_dir)
+                    sync_dir(target_dir.parent)
+                save_floor(donor_id, current, raw_current, manifest=manifest)
+                survey = files.get(SURVEY)
+                if (
+                    survey is not None
+                    and exists(root / SURVEY)
+                    and not prior.get("owns_survey")
+                    and not matches(root / SURVEY, survey["sha256"], survey["bytes"])
+                ):
+                    # Preserve a donor-authored survey.md under _retained/ rather than overwriting it silently.
+                    donor_survey = read(root / SURVEY)
+                    put(root / retained_slot(root, SURVEY, sha(donor_survey), {}), donor_survey, mode=0o644)
+                if prior.get("active_manifest_sha256") != active_sha:
+                    _unlink_root_copies(root, prior_state)
+                put(current_path(root), raw_current, mode=0o600)
+                _save_state(root, new_state)
+                _publish_root(root, manifest, target_dir, guide_text)
+        except Refused:
+            if staged_gen_dir.name.startswith(".staging-") and not staged_gen_dir.is_symlink() and exists(staged_gen_dir):
+                floor = load_floor(donor_id)
+                if floor is not None:
+                    try:
+                        wire.check_current_transition(current, raw_current, floor=floor)
+                        wire.check_manifest_withdrawal_floor(manifest, floor)
+                    except Refused:
+                        remove_tree(staged_gen_dir)
+            raise
 
     reclaim_generations(root)
     return load_local_state(root) or new_state
@@ -1001,6 +1020,7 @@ def reclaim_generations(
 
     with control_lock(root):
         state = load_local_state(root)
+        require(not (root / GENERATIONS_DIR).is_symlink(), "generations directory cannot be a symlink")
         installed = names(GENERATIONS_DIR)
         for name in names("."):
             if name.startswith(".genome-temp-"):
