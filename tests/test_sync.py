@@ -841,6 +841,84 @@ def test_donor_survey_preserved_on_release_survey_and_lost_state_withdrawal_clea
     assert (root / "_retained" / "survey.md").read_text() == "donor personal answers"
 
 
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX file permissions")
+@pytest.mark.parametrize("shipped_survey", [False, True])
+def test_unreadable_survey_never_blocks_withdrawn_generation_deletion(saved, shipped_survey):
+    """Astra XHigh BLOCK #1a: an unreadable unowned survey.md must never prevent deleting withdrawn genome.duckdb."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    if shipped_survey:
+        publish_generation(remote, generation=1, extra_files={"survey.md": b"# Shipped survey\n"})
+    else:
+        root.mkdir()
+        (root / "survey.md").write_text("private unreadable notes")
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    gen1_state = store.load_local_state(root)
+    folder = store.generation_dir(root, gen1_state["active_prefix"])
+    assert (folder / DB).is_file()
+    if shipped_survey:
+        store.state_path(root).unlink()
+        publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[
+            {"generation": 1, "manifest_sha256": gen1_state["active_manifest_sha256"],
+             "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    else:
+        withdraw(saved)
+
+    survey = root / "survey.md"
+    survey.chmod(0o000)
+    try:
+        res = run_cli(saved, "sync", "--yes")
+        if shipped_survey:
+            assert res.returncode == 1 and "survey.md" in res.stderr
+        else:
+            assert res.returncode == 0, res.stderr
+        assert not folder.exists() and not (root / REPORT).exists()
+        assert store.load_local_state(root)["status"] == "WITHDRAWN"
+    finally:
+        survey.chmod(0o600)
+    if shipped_survey:
+        # Generation dir is already gone; once permissions are restored, gc still identifies and deletes survey.md.
+        retry = run_cli(saved, "local", "gc", str(root))
+        assert retry.returncode == 0, retry.stderr
+        assert not survey.exists()
+        assert "pending_survey_sha256" not in store.load_local_state(root)
+    else:
+        assert survey.read_text() == "private unreadable notes"
+
+
+def test_failed_survey_unlink_with_lost_state_preserves_ownership_for_retry_gc(saved, monkeypatch):
+    """Astra XHigh BLOCK #1b: if state.json was lost and survey.md unlink fails before generation deletion,
+    reclaim_generations must persist owns_survey=True so the next gc still deletes survey.md."""
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    publish_generation(remote, generation=1, extra_files={"survey.md": b"# Shipped survey\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    gen1_state = store.load_local_state(root)
+    folder = store.generation_dir(root, gen1_state["active_prefix"])
+    store.state_path(root).unlink()
+    publish_withdrawal(remote, control_seq=2, minimum_generation=2, withdrawn_generations=[
+        {"generation": 1, "manifest_sha256": gen1_state["active_manifest_sha256"],
+         "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+
+    real_unlink = os.unlink
+
+    def block_survey(path, *args, **kwargs):
+        if Path(path) == root / "survey.md":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", block_survey)
+        failed = run_cli(saved, "sync", "--yes")
+        assert failed.returncode == 1 and "survey.md" in failed.stderr
+        assert not folder.exists() and (root / "survey.md").is_file()
+        assert store.load_local_state(root)["owns_survey"] is True
+
+    # Generation dir is already gone; the next gc must still remove the delivered survey.md.
+    retry = run_cli(saved, "local", "gc", str(root))
+    assert retry.returncode == 0, retry.stderr
+    assert not (root / "survey.md").exists()
+    assert store.load_local_state(root)["owns_survey"] is False
+
+
 def test_an_interrupt_while_downloads_are_queued_is_seen(monkeypatch):
     """The first download may block before the last one is queued. Its thread must still be noticed."""
     release = threading.Event()

@@ -703,6 +703,8 @@ def accept_control(
         }
         if prior_state and prior_state.get("pending_lab_cleanup") is not None:
             new_state["pending_lab_cleanup"] = prior_state["pending_lab_cleanup"]
+        if status != "ACTIVE" and prior_state and prior_state.get("pending_survey_sha256"):
+            new_state["pending_survey_sha256"] = list(prior_state["pending_survey_sha256"])
         guide_text = _guide(current, new_state)
 
         # 2. Advance external anti-rollback floor FIRST so a crash can never lose floor progress.
@@ -727,7 +729,7 @@ def accept_control(
     # At-rest withdrawal deletion (Decision #2): immediately delete withdrawn generations/g<N>-<sha>/
     # outside control_lock under gc_lock so direct DuckDB cannot read withdrawn rows.
     try:
-        if status == "WITHDRAWN" or (status != "ACTIVE" and exists(root / REPORT)):
+        if status == "WITHDRAWN" or (status != "ACTIVE" and (exists(root / REPORT) or exists(root / SURVEY))):
             reclaim_generations(root)
             new_state = load_local_state(root) or new_state
     finally:
@@ -1235,19 +1237,37 @@ def reclaim_generations(
         keep_prefix = state.get("active_prefix") if active else None
         owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
         candidates = {*owned, *filter(_GEN_PREFIX_RE.fullmatch, installed)}
+        matched_delivered_survey = False
+        pending_survey_hashes: list[str] = list(state.get("pending_survey_sha256") or ())
         if not active:
             for name in _root_copies(state):
                 delete(name, remove)
             # If state.json was lost (owns_survey defaulted False), still remove a root survey.md that matches a
             # withdrawn generation's delivered survey without touching a donor-authored survey.
-            if not state.get("owns_survey") and exists(root / SURVEY):
-                root_survey_bytes = read(root / SURVEY)
-                if any(
-                    exists(root / GENERATIONS_DIR / prefix / SURVEY)
-                    and read(root / GENERATIONS_DIR / prefix / SURVEY) == root_survey_bytes
-                    for prefix in sorted(candidates - {keep_prefix})
-                ):
-                    delete(SURVEY, remove)
+            if not state.get("owns_survey") and left(SURVEY):
+                expected_hashes = set(pending_survey_hashes)
+                try:
+                    for prefix in sorted(candidates - {keep_prefix}):
+                        gen_survey = root / GENERATIONS_DIR / prefix / SURVEY
+                        if exists(gen_survey):
+                            expected_hashes.add(sha(read(gen_survey)))
+                except OSError as exc:
+                    failures.append((SURVEY, exc))
+                if expected_hashes:
+                    try:
+                        root_survey_sha = sha(read(root / SURVEY))
+                    except OSError as exc:
+                        failures.append((SURVEY, exc))
+                        pending_survey_hashes = sorted(expected_hashes)
+                    else:
+                        pending_survey_hashes = []
+                        if root_survey_sha in expected_hashes:
+                            matched_delivered_survey = True
+                            delete(SURVEY, remove)
+            else:
+                pending_survey_hashes = []
+        else:
+            pending_survey_hashes = []
         for prefix in sorted(candidates - {keep_prefix}):
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)
@@ -1258,10 +1278,21 @@ def reclaim_generations(
             for rel in sorted(retained):
                 delete(rel, lambda path: remove(path, prune_to=root))
             retained = {rel: record for rel, record in retained.items() if left(rel)}
-        owns_survey = bool(state.get("owns_survey")) and (active or left(SURVEY))
-        updates = {"owned_generations": updated_owned, "retained_labs": retained, "owns_survey": owns_survey}
-        if any(state.get(name) != value for name, value in updates.items()):
+        owns_survey = (bool(state.get("owns_survey")) or matched_delivered_survey) and (active or left(SURVEY))
+        pending_value = pending_survey_hashes if (not active and left(SURVEY)) else []
+        updates = {
+            "owned_generations": updated_owned,
+            "retained_labs": retained,
+            "owns_survey": owns_survey,
+        }
+        if any(state.get(name) != value for name, value in updates.items()) or (
+            list(state.get("pending_survey_sha256") or ()) != pending_value
+        ):
             state.update(updates)
+            if pending_value:
+                state["pending_survey_sha256"] = pending_value
+            else:
+                state.pop("pending_survey_sha256", None)
             _rewrite_state(root, state)
     try:
         _apply_pending_lab_cleanup(root)
