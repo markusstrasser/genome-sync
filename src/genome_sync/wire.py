@@ -22,23 +22,81 @@ from types import MappingProxyType
 from typing import Any
 
 __all__ = (
-    "COMPRESSIONS", "CONTROL_LIMIT", "CORE_SIGNED_VIEWS", "CURRENT_DOMAIN", "CURRENT_SCHEMA",
-    "DATABASE", "DB", "DOMAIN_CURRENT", "DOMAIN_MANIFEST", "ENVELOPE_SCHEMA", "EVIDENCE_TIERS",
-    "FAULTY_DUCKDB_OPTIMIZERS", "LEGACY_KIND_TO_PLATFORM", "MANIFEST_DOMAIN", "MANIFEST_SCHEMA",
-    "NOTICE_SEVERITIES", "PLATFORMS", "REPORT", "REPORT_ITEMS_SCHEMA", "REQUIRED_DELIVERY_FILES",
-    "REQUIRED_DISABLED_OPTIMIZERS", "REQUIRED_SIGNED_TABLES", "RESERVED_ASSAY_IDS",
-    "SIGNED_EVIDENCE_TIERS", "VALID_DOMAINS", "Platform", "Refused", "SyncRefused", "WireRefused",
-    "assays_by_id", "canonical_json", "canonical_table_digest", "check_current_transition",
-    "check_manifest_withdrawal_floor", "decode_json", "ed25519_public_key", "ed25519_sign",
-    "ed25519_verify", "generation_remote_key", "guard_view_sql", "has_blocking_withdrawn_notice",
-    "has_canonical_guard_cte", "is_valid_ed25519_pubkey", "make_signed_view_entry",
-    "normalize_view_sql", "notice_blocks_generation", "open_current", "open_manifest",
-    "sha256_hex", "sign_current", "sign_envelope", "sign_manifest", "validate_current",
-    "validate_current_transition", "validate_ed25519_pubkey", "validate_manifest",
-    "validate_manifest_transition", "validate_pubkeys", "validate_signed_tables",
-    "validate_signed_views", "validate_trusted_keys", "verify_current", "verify_envelope",
-    "verify_manifest", "verify_optimizer_guard", "verify_report_items", "verify_signed_database",
-    "verify_signed_tables", "verify_signed_view_explain_plan", "verify_signed_view_plan",
+    "CAS_PREFIX",
+    "COMPRESSIONS",
+    "CONTROL_LIMIT",
+    "CORE_SIGNED_VIEWS",
+    "CURRENT_DOMAIN",
+    "CURRENT_SCHEMA",
+    "DATABASE",
+    "DB",
+    "DOMAIN_CURRENT",
+    "DOMAIN_MANIFEST",
+    "ENVELOPE_SCHEMA",
+    "EVIDENCE_TIERS",
+    "FAULTY_DUCKDB_OPTIMIZERS",
+    "LEGACY_KIND_TO_PLATFORM",
+    "MANIFEST_DOMAIN",
+    "MANIFEST_SCHEMA",
+    "NOTICE_SEVERITIES",
+    "PLATFORMS",
+    "REPORT",
+    "REPORT_ITEMS_SCHEMA",
+    "REQUIRED_DELIVERY_FILES",
+    "REQUIRED_DISABLED_OPTIMIZERS",
+    "REQUIRED_SIGNED_TABLES",
+    "RESERVED_ASSAY_IDS",
+    "SIGNED_EVIDENCE_TIERS",
+    "VALID_DOMAINS",
+    "Platform",
+    "Refused",
+    "SyncRefused",
+    "WireRefused",
+    "assays_by_id",
+    "canonical_json",
+    "canonical_table_digest",
+    "check_current_transition",
+    "check_manifest_withdrawal_floor",
+    "decode_json",
+    "ed25519_public_key",
+    "ed25519_sign",
+    "ed25519_verify",
+    "file_remote_path",
+    "generation_remote_key",
+    "guard_view_sql",
+    "has_blocking_withdrawn_notice",
+    "has_canonical_guard_cte",
+    "integer",
+    "is_cas_remote_path",
+    "is_valid_ed25519_pubkey",
+    "make_signed_view_entry",
+    "normalize_view_sql",
+    "notice_blocks_generation",
+    "open_current",
+    "open_manifest",
+    "require",
+    "sha256_hex",
+    "sign_current",
+    "sign_envelope",
+    "sign_manifest",
+    "validate_current",
+    "validate_current_transition",
+    "validate_ed25519_pubkey",
+    "validate_manifest",
+    "validate_manifest_transition",
+    "validate_pubkeys",
+    "validate_signed_tables",
+    "validate_signed_views",
+    "validate_trusted_keys",
+    "verify_current",
+    "verify_envelope",
+    "verify_manifest",
+    "verify_optimizer_guard",
+    "verify_report_items",
+    "verify_signed_database",
+    "verify_signed_tables",
+    "verify_signed_view_explain_plan",
+    "verify_signed_view_plan",
 )
 
 
@@ -67,6 +125,7 @@ _RESERVED_ROOTS: frozenset[str] = frozenset({".genome-sync", "generations", "_re
 _GLOB_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]", "{", "}"})
 FAULTY_DUCKDB_OPTIMIZERS = "statistics_propagation,common_subplan"
 REQUIRED_DISABLED_OPTIMIZERS: frozenset[str] = frozenset({"statistics_propagation", "common_subplan"})
+CAS_PREFIX = "sources/cas/"
 CONTROL_LIMIT = 4 * 1024 * 1024
 
 
@@ -131,6 +190,13 @@ def _require(condition: object, message: str) -> None:
         raise WireRefused(message)
 
 
+require = _require
+
+
+def integer(value: object, minimum: int = 0) -> bool:
+    return type(value) is int and value >= minimum
+
+
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -173,7 +239,7 @@ def decode_json(raw: bytes | str) -> Any:
         return parsed
     except WireRefused:
         raise
-    except (UnicodeError, ValueError) as exc:
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise WireRefused("invalid JSON") from exc
 
 
@@ -182,7 +248,7 @@ def _closed(obj: object, keys: frozenset[str], label: str) -> None:
 
 
 def _int_min(value: object, minimum: int = 0, label: str = "integer") -> int:
-    _require(type(value) is int and value >= minimum, f"invalid {label}")
+    _require(integer(value, minimum), f"invalid {label}")
     assert isinstance(value, int)
     return value
 
@@ -1085,6 +1151,7 @@ def validate_manifest(
     raw_files = payload["files"]
     _require(type(raw_files) is list and len(raw_files) > 0, "files must be non-empty")
     logical_paths, remote_paths, file_shas = [], [], {}
+    cas_pins = {}
     for entry in raw_files:
         _closed(entry, _FILE_FIELDS, "file entry")
         lpath, rpath, comp = entry["logical_path"], entry["remote_path"], entry["compression"]
@@ -1093,9 +1160,20 @@ def validate_manifest(
         _require(comp in COMPRESSIONS, f"unsupported compression {comp!r}")
         csha, lsha = _hex64(entry["compressed_sha256"], "compressed_sha256"), _hex64(entry["sha256"], "sha256")
         cbytes, lbytes = _int_min(entry["compressed_bytes"], 1, "compressed_bytes"), _int_min(entry["bytes"], 1, "bytes")
-        _require((rpath == lpath and csha == lsha and cbytes == lbytes) if comp == "none" else (rpath == f"{lpath}.zst"), "file compression pin mismatch")
+        _require(not lpath.casefold().startswith(CAS_PREFIX), "reserved CAS logical_path")
+        if comp == "none":
+            _require(csha == lsha and cbytes == lbytes, "file compression pin mismatch")
+        suffix = ".zst" if comp == "zstd" else ""
+        if is_cas_remote_path(rpath):
+            _require(lpath.startswith("sources/"), "CAS requires sources/ logical_path")
+            _require(lpath.rsplit("/", 1)[-1].casefold() != "survey.md", "survey.md must be generation-scoped")
+            _require(rpath == f"{CAS_PREFIX}{csha}{suffix}", "file compression pin mismatch")
+            pin = (comp, csha, cbytes, lsha, lbytes)
+            _require(cas_pins.setdefault(rpath, pin) == pin, "conflicting CAS pins")
+        else:
+            _require(rpath == lpath + suffix, "file compression pin mismatch")
+            remote_paths.append(rpath)
         logical_paths.append(lpath)
-        remote_paths.append(rpath)
         file_shas[lpath] = lsha
     _require(logical_paths == sorted(logical_paths) and REQUIRED_DELIVERY_FILES <= set(logical_paths), "unsorted or incomplete files")
     _check_distinct_paths(logical_paths, "logical_path")
@@ -1190,12 +1268,22 @@ def assays_by_id(manifest: Mapping[str, Any]) -> dict[str, dict[str, str]]:
     return {item["assay_id"]: dict(item) for item in validate_manifest(manifest)["assays"]}
 
 
+def is_cas_remote_path(remote_path: object) -> bool:
+    return type(remote_path) is str and remote_path.startswith(CAS_PREFIX)
+
+
 def generation_remote_key(donor_id: str, manifest_prefix: str, file_entry: Mapping[str, Any]) -> str:
     _require(_text(donor_id) and "/" not in donor_id and donor_id not in (".", ".."), "unsafe donor_id")
+    return f"{donor_id}/{file_remote_path(manifest_prefix, file_entry)}"
+
+
+def file_remote_path(manifest_prefix: str, file_entry: Mapping[str, Any]) -> str:
+    """Resolve a validated file entry within the donor prefix."""
     _require(_safe_rel_path(manifest_prefix) and "/" not in manifest_prefix, "unsafe manifest_prefix")
     rpath = file_entry.get("remote_path")
     _require(_safe_rel_path(rpath), "unsafe remote_path")
-    return f"{donor_id}/{manifest_prefix}/{rpath}"
+    assert isinstance(rpath, str)
+    return rpath if is_cas_remote_path(rpath) else f"{manifest_prefix}/{rpath}"
 
 
 def _nested_dicts(value: Any):

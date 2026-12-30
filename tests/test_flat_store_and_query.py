@@ -154,7 +154,7 @@ def test_a_routine_upgrade_keeps_the_installed_release_until_the_next_one_is_com
     old = _state(client)
     report = (root / REPORT).read_bytes()
     publish_generation(remote, generation=2, report_text="Donor Report Gen 2\n")
-    _run_sync(client, "--only", "results", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "genome.duckdb.zst"}, ok=False)
+    _run_sync(client, "--only", "results", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "donor_report.txt"}, ok=False)
 
     state = _state(client)
     assert (state["status"], state["active_prefix"]) == ("ACTIVE", old["active_prefix"])
@@ -927,6 +927,8 @@ def test_allow_dir_opens_one_folder_for_reading_only(client, tmp_path):
     for path in (outside, f"{folder}/../outside.csv", folder / "leak.csv"):
         blocked = _query(client, f"SELECT * FROM read_csv('{path}')", "--allow-dir", str(folder))
         assert blocked.returncode == 2 and "Permission Error" in blocked.stderr and "777" not in blocked.stderr
+    refused = _query(client, "SELECT 1", "--allow-dir", str(folder / ".." / folder.name))
+    assert refused.returncode != 0 and "--allow-dir" in refused.stderr
     written = _query(client, f"EXPLAIN ANALYZE COPY (SELECT 1) TO '{folder}/new.txt'", "--allow-dir", str(folder))
     assert written.returncode == 2 and not (folder / "new.txt").exists()
 

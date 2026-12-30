@@ -316,3 +316,13 @@ def test_no_bash_or_credential_store_is_left() -> None:
     assert not list(package.glob("*.sh"))
     source = "".join(path.read_text(encoding="utf-8") for path in package.glob("*.py")).lower()
     assert not [word for word in ("import keyring", "secretstorage", "o_nofollow", "dir_fd", "uvx") if word in source]
+
+
+def test_unexpected_error_reports_exception_class(fake_genome_sync, monkeypatch):
+    def fail(_args):
+        raise RuntimeError("test error")
+
+    monkeypatch.setitem(cli.COMMANDS, "doctor", fail)
+    result = run_cli(fake_genome_sync, "doctor")
+    assert result.returncode == 1 and "unexpected RuntimeError: test error" in result.stderr
+    assert "Traceback" not in result.stderr

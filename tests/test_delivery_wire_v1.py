@@ -970,3 +970,27 @@ def test_b8_b10_canonical_json_view_sql_and_aware_datetime_utc_parity() -> None:
     dt_utc = datetime(2026, 12, 29, 20, 30, 0, tzinfo=UTC)
     dt_pst = dt_utc.astimezone(timezone(timedelta(hours=-8)))
     assert wire.canonical_table_digest(["ts"], [(dt_utc,)]) == wire.canonical_table_digest(["ts"], [(dt_pst,)])
+
+
+def test_cas_pins_and_scope():
+    m = json.loads(GOLDEN_PATH.read_bytes())["manifest_gen1"]["payload"]
+    path = "sources/cas/" + "a" * 64 + ".zst"
+    entry = {"logical_path": "sources/documents/abc/positions.f32", "remote_path": path, "compression": "zstd",
+                 "compressed_sha256": "a" * 64, "compressed_bytes": 5, "sha256": "b" * 64, "bytes": 19}
+    pdf = dict(entry, logical_path="sources/papers/abc.pdf")
+    m["files"].extend([entry, pdf])
+    m["files"].sort(key=lambda e: e["logical_path"])
+    wire.validate_manifest(m)
+    assert wire.generation_remote_key("demo", "g1-test", pdf) == "demo/" + path
+    for change in (
+        {"logical_path": "genome.duckdb"}, {"logical_path": "survey.md"},
+        {"logical_path": "sources/documents/abc/Survey.md"}, {"logical_path": path},
+        {"compressed_sha256": "c" * 64}, {"sha256": "c" * 64}, {"bytes": 20}, {"compressed_bytes": 6},
+    ):
+        files = [e for e in m["files"] if e is not pdf and e["logical_path"] != change.get("logical_path")]
+        files.append(pdf | change)
+        with pytest.raises(wire.Refused):
+            wire.validate_manifest(dict(m, files=sorted(files, key=lambda e: e["logical_path"])))
+    pdf.update(compression="none", compressed_bytes=19, compressed_sha256=pdf["sha256"],
+               remote_path=wire.CAS_PREFIX + pdf["sha256"])
+    wire.validate_manifest(m)

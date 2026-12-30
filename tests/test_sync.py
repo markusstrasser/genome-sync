@@ -82,6 +82,9 @@ def test_remote_reads_only_its_own_prefix(b2, tmp_path):
     remote = sync.Remote("tester", *access, jobs=2)
     assert remote.sizes() == {"CURRENT.json": 4, "labs/x/r.cram": 5000, "large.json": 17 << 20}
     assert remote.read("CURRENT.json") == b"mine"
+    assert remote.current_unchanged()
+    remote.current_id = "different"
+    assert not remote.current_unchanged()
     seen: list[int] = []
     remote.fetch("labs/x/r.cram", tmp_path / "r", seen.append)
     assert (tmp_path / "r").read_bytes() == b"R" * 5000 and seen[-1] == 5000
@@ -499,17 +502,14 @@ def test_replaced_reads_need_no_space_for_a_copy(saved, monkeypatch, prune):
 
 
 def at_recheck(monkeypatch, action) -> None:
-    """Run `action` when the client reads CURRENT.json for the second time in one sync."""
-    read = FakeRemote.read
+    """Inject a failure or withdrawal at the final B2 version check."""
+    check = FakeRemote.current_unchanged
 
-    def spy(self, name):
-        if name == "CURRENT.json":
-            self.current_reads = getattr(self, "current_reads", 0) + 1
-            if self.current_reads == 2:
-                action()
-        return read(self, name)
+    def spy(self):
+        action()
+        return check(self)
 
-    monkeypatch.setattr(FakeRemote, "read", spy)
+    monkeypatch.setattr(FakeRemote, "current_unchanged", spy)
 
 
 def offline() -> None:
@@ -1088,3 +1088,74 @@ def test_a_signal_stops_a_blocked_download_at_once(saved, sig, code):
     # A blocked thread can leave one partial file behind. The next sync removes it.
     assert run_cli(saved, "sync", "--yes").returncode == 0
     assert not list((saved.destination / ".genome-sync").glob("download-*"))
+
+
+@pytest.mark.parametrize("event", ["routine", "corrupt", "withdrawal"])
+def test_verified_cas_upgrade(saved, tmp_path, monkeypatch, event):
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    name = "sources/documents/abc/positions.f32"
+    sources = {name: b"p" * (4 << 20), "sources/papers/a.pdf": b"paper"}
+    first = publish_generation(remote, extra_files=sources, cas=True)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    old = root / GENERATIONS_DIR / first["manifest_prefix"]
+    inode = (old / name).stat().st_ino
+    removed = []
+    if event == "withdrawal":
+        removed = [withdrawn(1, first["manifest_sha256"])]
+        monkeypatch.setattr(storage, "cow_clone", lambda *a, **k: pytest.fail("cloned withdrawn data"))
+    elif event == "corrupt":
+        (old / name).chmod(0o600)
+        (old / name).write_bytes(b"x" * len(sources[name]))
+    elif storage.supports_cow(old.parent):
+        monkeypatch.setattr(sync, "free_bytes", lambda _: 1 << 20)
+    second = publish_generation(remote, generation=2, extra_files=sources, cas=True, withdrawn_generations=removed)
+    if removed:
+        failed = run_cli(saved, "sync", "--yes", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "manifest.json"})
+        assert failed.returncode == 1 and not old.exists()
+        assert store.load_local_state(root)["status"] == "WITHDRAWN"
+    log = tmp_path / "download.log"
+    done = run_cli(saved, "sync", "--yes", env={"FAKE_B2_DOWNLOAD_LOG": str(log)})
+    assert done.returncode == 0, done.stderr
+    received = {key for key in log.read_text().splitlines() if key.startswith("sources/cas/")}
+    expected = sources if removed else {name: sources[name]} if event == "corrupt" else {}
+    assert received == {"sources/cas/" + storage.sha(data) for data in expected.values()}
+    new = root / GENERATIONS_DIR / second["manifest_prefix"]
+    assert not old.exists() and not list(root.rglob("cas"))
+    assert all((new / rel).read_bytes() == data for rel, data in sources.items())
+    if event == "routine" and sys.platform == "darwin" and storage.supports_cow(new.parent):
+        assert (new / name).stat().st_ino != inode
+    assert run_cli(saved, "local", "verify", str(root)).returncode == 0
+
+
+def test_clone_fallback_rejects_wrong_bytes(tmp_path, monkeypatch):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_bytes(b"data")
+    src.chmod(0o444)
+    def unsupported(*_):
+        raise OSError(errno.ENOTSUP, "not supported")
+
+    monkeypatch.setattr(storage, "_clone", unsupported)
+    with pytest.raises(Refused, match="SHA-256"):
+        storage.cow_clone(src, dst, storage.sha(b"oops"), 4, allow_hardlink=True)
+    assert list(tmp_path.iterdir()) == [src]
+    assert storage.cow_clone(src, dst, storage.sha(b"data"), 4) == "copy"
+    assert not src.samefile(dst)
+    if os.name == "posix":
+        assert storage.cow_clone(src, dst, storage.sha(b"data"), 4, allow_hardlink=True) == "hardlink"
+        assert src.samefile(dst)
+
+
+def test_interactive_results_reuses_plan(saved, tmp_path, monkeypatch):
+    log = tmp_path / "download.log"
+    for name, value in saved.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("FAKE_B2_DOWNLOAD_LOG", str(log))
+    monkeypatch.setattr(sync, "Remote", FakeRemote)
+    monkeypatch.setattr(sync, "interactive", lambda: True)
+    monkeypatch.setattr(sync, "_ask", lambda _: "r")
+    options = sync.Options("tester", saved.destination, choose=True)
+    assert sync.run(options, "id", "key") == ("ACTIVE", "results")
+    fetched = log.read_text().splitlines()
+    assert fetched.count("CURRENT.json") == 1
+    assert sum(name.endswith("manifest.json") for name in fetched) == 1
+    assert not any(name.startswith("labs/") for name in fetched)

@@ -64,7 +64,9 @@ class QueryResult:
 @contextmanager
 def _connect_readonly(path: Path, *, allowed_directories: Sequence[Path | str] = ()):
     """Open one read-only DuckDB file with a private spill folder, optimizer guards and a locked configuration."""
-    allowed = [Path(folder).expanduser().resolve(strict=True) for folder in allowed_directories]
+    raw = [Path(folder).expanduser() for folder in allowed_directories]
+    require(all(".." not in folder.parts for folder in raw), "--allow-dir cannot contain '..'")
+    allowed = [folder.resolve(strict=True) for folder in raw]
     require(all(folder.is_dir() for folder in allowed), "--allow-dir needs a folder")
     with tempfile.TemporaryDirectory(prefix="genome-sync-spill-") as spill:  # 0700
         config = {**_BASE_CONFIG, "temp_directory": spill, "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE}

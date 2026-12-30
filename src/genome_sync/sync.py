@@ -90,6 +90,7 @@ class Remote:
         from b2sdk.v3 import B2Api, InMemoryAccountInfo
 
         self.prefix = f"{donor}/"
+        self.current_id: str | None = None
         api = B2Api(
             InMemoryAccountInfo(),
             max_download_workers=jobs * STREAMS_PER_FILE,
@@ -115,7 +116,15 @@ class Remote:
             require(0 < download.download_version.content_length <= wire.CONTROL_LIMIT, f"invalid {name} size")
             buffer = io.BytesIO()
             download.save(buffer)
+            if name == CURRENT_FILE:
+                self.current_id = download.download_version.id_
         return buffer.getvalue()
+
+    def current_unchanged(self) -> bool:
+        """Confirm the immutable version of the verified CURRENT without a second download."""
+        with _b2_errors("checking the current release"):
+            version = self.bucket.get_file_info_by_name(self.prefix + CURRENT_FILE)
+            return bool(self.current_id) and version.id_ == self.current_id
 
     def fetch(self, name: str, path: Path, progress: Callable[[int], None]) -> None:
         from b2sdk.v3 import AbstractProgressListener
@@ -169,6 +178,7 @@ class Plan:
     downloads: list[tuple[Item, Path]] = field(default_factory=list)
     copies: list[tuple[Path, Path, str]] = field(default_factory=list)
     moves: list[tuple[str, Path]] = field(default_factory=list)
+    result_clones: list[tuple[Path, Path, str, int, bool]] = field(default_factory=list)
     unchanged: int = 0
     resumed: int = 0
 
@@ -179,9 +189,11 @@ class Plan:
             if labs is None or item.rel.startswith("labs/") == labs
         )
 
-    def needed_bytes(self, jobs: int) -> int:
+    def needed_bytes(self, jobs: int, *, cow: bool = False) -> int:
         installed = sum(item.bytes for item, _ in self.downloads)
         copied = sum(source.stat().st_size for source, _, _ in self.copies)
+        if not cow:
+            copied += sum(size for _, _, _, size, _ in self.result_clones)
         # A stored zstd object sits beside its decoded output while a worker handles it.
         encoded = sorted((item.stored_bytes for item, _ in self.downloads if item.zstd), reverse=True)
         return int(1.1 * (installed + copied + sum(encoded[:jobs])))
@@ -209,7 +221,7 @@ def _ask(question: str) -> str:
 def result_items(manifest: dict[str, Any], prefix: str) -> list[Item]:
     return [
         Item(
-            remote=f"{prefix}/{entry['remote_path']}",
+            remote=wire.file_remote_path(prefix, entry),
             rel=entry["logical_path"],
             stored_bytes=entry["compressed_bytes"],
             stored_sha256=entry["compressed_sha256"],
@@ -258,16 +270,38 @@ def _plan_labs(root: Path, items: list[Item], state: dict[str, Any], plan: Plan)
             plan.downloads.append((item, slot))
 
 
-def _plan_results(stage: Path, items: list[Item], plan: Plan, *, dry_run: bool) -> None:
-    """Reuse the verified files of an interrupted download of this release and fetch the others."""
+def _active_result_index(root: Path, state: dict[str, Any]) -> dict[tuple[str, int], Path]:
+    if state.get("status") != "ACTIVE" or not all(state.get(k) for k in (
+        "active_prefix", "active_manifest_sha256", "donor_id", "active_generation"
+    )):
+        return {}
+    try:
+        folder = store.generation_dir(root, state["active_prefix"])
+        _, manifest, _ = wire.verify_manifest(
+            storage.read(folder / "manifest.json"), pubkeys=store.resolve_pubkeys(),
+            expected_donor_id=state["donor_id"], expected_generation=state["active_generation"],
+            expected_manifest_sha256=state["active_manifest_sha256"],
+        )
+    except (OSError, Refused):
+        return {}  # Repair a damaged installation from the signed remote generation.
+    return {(e["sha256"], e["bytes"]): folder / e["logical_path"] for e in manifest["files"]}
+
+
+def _plan_results(stage: Path, items: list[Item], plan: Plan, *, dry_run: bool,
+                  active_index: dict[tuple[str, int], Path]) -> None:
+    """Prefer verified interrupted downloads, then verified files in the active generation."""
     expected = {item.rel for item in items}
     if exists(stage) and not dry_run:  # A killed process can leave a half-written temporary file.
         for path in [p for p in stage.rglob("*") if p.is_symlink() or not p.is_dir()]:
             if path.relative_to(stage).as_posix() not in expected:
                 remove(path)
     for item in items:
+        source = active_index.get((item.sha256, item.bytes))
         if matches(stage / item.rel, item.sha256, item.bytes):
             plan.resumed += 1
+        elif source is not None and matches(source, item.sha256, item.bytes):
+            link = item.rel.startswith("sources/") and source.relative_to(stage.parent).parts[1] == "sources"
+            plan.result_clones.append((source, stage / item.rel, item.sha256, item.bytes, link))
         else:
             plan.downloads.append((item, stage / item.rel))
 
@@ -346,9 +380,14 @@ def _download(remote: Remote, plan: Plan, work: Path, jobs: int) -> None:
     pool.shutdown()
 
 
+def _space(options: Options, plan: Plan) -> int:
+    cow = bool(plan.result_clones) and not options.dry_run and storage.supports_cow(options.root / GENERATIONS_DIR)
+    return plan.needed_bytes(options.jobs, cow=cow)
+
+
 def _confirm(options: Options, plan: Plan, free: int) -> str:
     """Return what to sync: the chosen section filter, or "cancel"."""
-    needed = plan.needed_bytes(options.jobs)
+    needed = _space(options, plan)
     fits = needed <= free
     lab_bytes = plan.transfer_bytes(labs=True)
     if options.choose and lab_bytes and options.results and interactive() and not options.yes:
@@ -372,8 +411,10 @@ def _confirm(options: Options, plan: Plan, free: int) -> str:
 def _describe(options: Options, plan: Plan, manifest: dict[str, Any], state: dict[str, Any], free: int) -> int:
     """Print what will change. Return the number of lab files that leave the live folder."""
     replaced = sum(exists(options.root / rel) for rel, _ in plan.moves)
-    new = len(plan.downloads) + len(plan.copies) + plan.resumed - replaced
+    new = len(plan.downloads) + len(plan.copies) + len(plan.result_clones) + plan.resumed - replaced
     print(f"  Changes: {new} new, {replaced} replaced, {plan.unchanged} unchanged")
+    if plan.result_clones:
+        print(f"  Reused: {len(plan.result_clones)} from the active generation")
     if plan.resumed or plan.copies:
         print(f"  Reused: {plan.resumed} from an interrupted sync, {len(plan.copies)} from _retained/")
     if options.results:
@@ -392,7 +433,7 @@ def _describe(options: Options, plan: Plan, manifest: dict[str, Any], state: dic
             print(f"  Original reads to move to _retained/: {retired} (--prune deletes them instead)")
     else:
         print("  Original reads: skipped (--only all includes them)")
-    print(f"  Disk space: {human(plan.needed_bytes(options.jobs))} needed, {human(free)} free")
+    print(f"  Disk space: {human(_space(options, plan))} needed, {human(free)} free")
     return retired
 
 
@@ -400,6 +441,8 @@ def _recheck(remote: Remote, options: Options, raw_current: bytes, stage: Path) 
     """Activate only what B2 still names as current. Otherwise delete the staged results and refuse."""
     try:
         try:
+            if remote.current_unchanged():
+                return
             latest = remote.read(CURRENT_FILE)
         except Refused as exc:
             raise Refused(f"could not confirm that this release is still current, so it was not activated: {exc}") from exc
@@ -464,8 +507,11 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     if options.results and installed:
         plan.unchanged += len(manifest["files"])
     elif options.results:
-        _plan_results(stage, result_items(manifest, prefix), plan, dry_run=options.dry_run)
+        active = _active_result_index(root, state) if store._effective_status(current, state)[0] == "ACTIVE" else {}
+        _plan_results(stage, result_items(manifest, prefix), plan, dry_run=options.dry_run, active_index=active)
+    results = plan
     if options.labs:
+        plan = replace(results, downloads=results.downloads.copy(), copies=[], moves=[])
         _plan_labs(root, lab_items(manifest), state, plan)
     sizes = remote.sizes() if plan.downloads else {}
     for item, _ in plan.downloads:
@@ -478,13 +524,18 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
             print(f"    would download {item.rel}")
         print("\n  (dry run, no files changed)")
         return "DRY RUN", options.only
-    if plan.moves or plan.downloads or plan.resumed or retired or (options.prune and options.labs and state.get("retained_labs")):
+    if plan.result_clones or plan.moves or plan.downloads or plan.resumed or retired or (options.prune and options.labs and state.get("retained_labs")):
         choice = _confirm(options, plan, free)
         if choice == "cancel":
             print("  Cancelled. Run genome-sync to continue later.")
             return "CANCELLED", options.only
         if choice != options.only:
-            return _run(remote, replace(options, only=choice, yes=True), work)
+            options = replace(options, only=choice)
+            plan = results
+            require(_space(options, plan) <= free_bytes(root), "Not enough free disk space for results")
+
+    for src, dst, digest, size, link in plan.result_clones:
+        storage.cow_clone(src, dst, digest, size, allow_hardlink=link)
 
     for source, slot, digest in plan.copies:
         copy(source, slot, digest, mode=0o600)

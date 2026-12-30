@@ -6,6 +6,7 @@ import errno
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -15,7 +16,13 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from . import wire
 from .wire import Refused, canonical_json, decode_json, sha256_hex
+
+require = wire.require
+encode = canonical_json
+decode = decode_json
+sha = sha256_hex
 
 # fcntl exists only on POSIX and msvcrt only on Windows, so each is imported where it is used.
 WINDOWS = os.name == "nt"
@@ -62,16 +69,6 @@ def sync(fd: int) -> None:
             }:
                 raise
     os.fsync(fd)
-
-
-def require(ok: object, message: str) -> None:
-    if not ok:
-        raise Refused(message)
-
-
-encode = canonical_json
-decode = decode_json
-sha = sha256_hex
 
 
 def integer(n: object, minimum: int = 0) -> int:
@@ -332,3 +329,68 @@ def copy(source: Path, target: Path, expected: str, mode: int = 0o400) -> None:
             out.write(chunk)
             digest.update(chunk)
         require(digest.hexdigest() == expected, f"SHA-256 mismatch {source.name}")
+
+_cow_devices: dict[int, bool] = {}
+
+
+def _clone(source: Path, target: Path) -> str:
+    if sys.platform == "darwin":
+        import ctypes
+
+        clone = ctypes.CDLL(None, use_errno=True).clonefile
+        if clone(os.fsencode(source), os.fsencode(target), 0x0003):  # NOFOLLOW | NOOWNERCOPY
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+        return "clonefile"
+    if sys.platform == "linux":
+        import fcntl
+
+        with source.open("rb") as src, target.open("xb") as dst:
+            fcntl.ioctl(dst.fileno(), 0x40049409, src.fileno())  # FICLONE
+        return "ficlone"
+    raise OSError(errno.ENOTSUP, "no clone support")
+
+
+def supports_cow(directory: Path) -> bool:
+    device = directory.stat().st_dev
+    if device not in _cow_devices:
+        try:
+            with tempfile.TemporaryDirectory(dir=directory) as sub:
+                probe = Path(sub) / "probe"
+                probe.write_bytes(b"x")
+                _clone(probe, probe.with_suffix(".clone"))
+            _cow_devices[device] = True
+        except OSError:
+            _cow_devices[device] = False
+    return _cow_devices[device]
+
+
+def cow_clone(source: Path, target: Path, expected: str, size: int, *, allow_hardlink: bool = False) -> str:
+    """Install only verified bytes. Only immutable source documents may share an inode."""
+    mkdir(target.parent)
+    tmp = target.parent / f".genome-temp-{secrets.token_hex(8)}"
+    try:
+        try:
+            method = _clone(source, tmp)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            method = "copy"
+            if allow_hardlink and not WINDOWS and stat.S_IMODE(source.stat().st_mode) == 0o444:
+                try:
+                    os.link(source, tmp)
+                    method = "hardlink"
+                except OSError:
+                    pass
+            if method == "copy":
+                with source.open("rb") as src, tmp.open("xb") as dst:
+                    os.chmod(tmp, 0o600)
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                    dst.flush()
+                    sync(dst.fileno())
+        check(tmp, expected, size)
+        rename(tmp, target)
+        return method
+    except OSError as exc:
+        raise Refused(f"cannot reuse {source.name}: {exc}") from exc
+    finally:
+        tmp.unlink(missing_ok=True)

@@ -89,7 +89,13 @@ class FakeRemote:
         return self.root / self.donor / name
 
     def read(self, name: str) -> bytes:
-        return self._object(name).read_bytes()
+        data = self._object(name).read_bytes()
+        if name == "CURRENT.json":
+            self.current_id = sha(data)
+        return data
+
+    def current_unchanged(self) -> bool:
+        return sha((self.root / self.donor / "CURRENT.json").read_bytes()) == self.current_id
 
     def fetch(self, name: str, path: Path, progress) -> None:
         shutil.copyfile(self._object(name), path)
@@ -348,6 +354,7 @@ def publish_generation(
     report_text: str | None = None,
     changes_from: tuple[int, str, str] | None = None,
     extra_files: dict[str, bytes] | None = None,
+    cas: bool = False,
     key_id: str = TEST_ACTIVE_KEY_ID,
     seed: bytes = TEST_ACTIVE_SEED,
     compress_db: bool = True,
@@ -418,13 +425,18 @@ def publish_generation(
             "k_ref_sha256": "b" * 64,
         },
     }
+    if cas:
+        for entry, _ in entries:
+            if entry["logical_path"].startswith("sources/"):
+                entry["remote_path"] = wire.CAS_PREFIX + entry["compressed_sha256"]
     raw_manifest = wire.sign_envelope(manifest, domain=wire.MANIFEST_DOMAIN, key_id=key_id, private_key=seed)
     manifest_sha = sha(raw_manifest)
     prefix = f"g{generation}-{manifest_sha[:12]}"
     folder = donor_root / prefix
     for name, blob in (("manifest.json", raw_manifest), *((entry["remote_path"], blob) for entry, blob in entries)):
-        (folder / name).parent.mkdir(parents=True, exist_ok=True)
-        (folder / name).write_bytes(blob)
+        path = (donor_root if wire.is_cas_remote_path(name) else folder) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blob)
     raw_current = sign_current(
         donor,
         control_seq=control_seq,
