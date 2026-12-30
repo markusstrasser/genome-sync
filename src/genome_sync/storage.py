@@ -33,6 +33,7 @@ DB = "genome.duckdb"
 GUIDE = "START_HERE.md"
 REPORT = "donor_report.txt"
 EVIDENCE_GUIDE = "EVIDENCE.md"
+SURVEY = "survey.md"
 
 
 class SnapshotStaleWithdrawn(Refused):

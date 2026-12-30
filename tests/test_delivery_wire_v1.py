@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
+import shutil
 import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -889,6 +891,34 @@ def test_b1_no_weak_builtin_keys_and_trivial_pubkey_rejected(tmp_path: Path, mon
     newer_pins = {"op-ed25519-2027-new": TEST_PUBKEYS[TEST_ACTIVE_KEY_ID]}
     monkeypatch.setattr(store, "PINNED_OPERATOR_KEYS", newer_pins)
     assert store.resolve_pubkeys() == newer_pins
+
+
+def test_the_package_builder_pins_valid_operator_keys(tmp_path: Path) -> None:
+    """A release without pins could verify no delivery. The packaged module must load the pins it was given."""
+    root = Path(__file__).resolve().parents[1]
+    keys, weak = tmp_path / "keys.json", tmp_path / "weak.json"
+    keys.write_text(json.dumps(TEST_PUBKEYS))
+    weak.write_text(json.dumps({"weak": "00" * 32}))
+
+    def python(*args, path=root / "src"):
+        env = {**os.environ, "PYTHONPATH": str(path), "XDG_CONFIG_HOME": str(tmp_path / "none")}
+        env.pop(store.OPERATOR_KEYS_ENV, None)
+        return subprocess.run([sys.executable, *args], env=env, cwd=root, text=True, capture_output=True, check=False)
+
+    builder = str(root / "scripts/build_package.py")
+    release = ["--application", "A", "--installer", "I"] if sys.platform == "darwin" else ["--release"]
+    refused = python(builder, *release)
+    assert refused.returncode == 2 and ("require --pubkeys" in refused.stderr or "Requires Apple" in refused.stderr)
+    if "Requires Apple" not in refused.stderr:
+        bad = python(builder, "--pubkeys", str(weak))
+        assert bad.returncode == 1 and "weak" in bad.stderr
+
+    package = tmp_path / "site/genome_sync"
+    shutil.copytree(root / "src/genome_sync", package, ignore=shutil.ignore_patterns("__pycache__"))
+    code = "import json; from genome_sync import store; print(json.dumps(store.resolve_pubkeys(), sort_keys=True))"
+    assert python("-c", code, path=tmp_path / "site").returncode != 0
+    shutil.copy(keys, package / store.OPERATOR_KEYS_FILE)
+    assert json.loads(python("-c", code, path=tmp_path / "site").stdout) == TEST_PUBKEYS
 
 
 def test_b5_manifest_withdrawal_epoch_and_ledger_floor() -> None:

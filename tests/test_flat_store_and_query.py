@@ -679,7 +679,7 @@ def test_s11_allowed_directories_and_clean_private_spill(
             str(csv_dir),
         )
         assert esc.returncode == 2
-        assert str(tmp_path) not in esc.stderr
+        assert "Permission Error" in esc.stderr and "777" not in esc.stderr
 
     # Symlink --allow-dir is refused fail-closed!
     sym_dir = tmp_path / "sym_csvs"
@@ -1066,10 +1066,10 @@ def test_s16_lab_only_sync_still_records_visible_withdrawal(
     assert store.load_local_state(client.destination)["status"] == "WITHDRAWN"
 
 
-def test_s17_query_rich_types_duplicate_columns_scrubbing_and_intermediate_symlink(
+def test_s17_query_rich_types_duplicate_columns_duckdb_hints_and_intermediate_symlink(
     fake_genome_sync: FakeGenomeSync, tmp_path: Path, monkeypatch
 ) -> None:
-    """R2 regressions (#148 #1-2, #150 #7): Decimal/date/bytes, dup columns, error scrubbing, intermediate symlinks."""
+    """R2 regressions (#148 #1-2, #150 #7): Decimal/date/bytes, dup columns, DuckDB hints, intermediate symlinks."""
     client = fake_genome_sync
     monkeypatch.setenv("XDG_STATE_HOME", client.environment["XDG_STATE_HOME"])
     _run_sync(client)
@@ -1094,11 +1094,16 @@ def test_s17_query_rich_types_duplicate_columns_scrubbing_and_intermediate_symli
     assert dup.returncode == 0, dup.stderr
     assert json.loads(dup.stdout)["rows"] == [{"id": 1, "id_3": 2, "id_2": 3}]
 
-    # Non-finite float & conversion error -> exit 2 with literal row values scrubbed!
+    # Non-finite float & conversion error -> exit 2
     nan_res = _run_query_cli(client, "SELECT 'nan'::DOUBLE AS bad")
     assert nan_res.returncode == 2 and "Folder verification is intact" in nan_res.stderr
-    conv_res = _run_query_cli(client, "SELECT CAST('SECRET_PATIENT_VALUE' AS INTEGER)")
-    assert conv_res.returncode == 2 and "SECRET_PATIENT_VALUE" not in conv_res.stderr
+    conv_res = _run_query_cli(client, "SELECT CAST('not a number' AS INTEGER)")
+    assert conv_res.returncode == 2 and "Could not convert string 'not a number'" in conv_res.stderr
+
+    # DuckDB's own hints reach the caller whole: an agent repairs its SQL from them.
+    typo = _run_query_cli(client, "SELECT * FROM clinical_finding")
+    assert typo.returncode == 2, typo.stderr
+    assert 'Did you mean "clinical_findings"?' in typo.stderr and "LINE 1: SELECT * FROM clinical_finding" in typo.stderr
 
     # Intermediate symlink in `--allow-dir` is REFUSED fail-closed!
     real_parent = tmp_path / "real_parent"

@@ -728,13 +728,94 @@ def test_a_crash_during_activation_never_pairs_a_report_with_another_release(sav
     assert seen == sorted(seen) and set(seen) == {1, 2}, seen  # crashes on both sides of the commit
 
 
-def test_a_report_of_another_release_with_the_same_size_is_refused(saved):
+def test_a_changed_report_fails_verify_and_a_query_never_reads_it(saved, monkeypatch):
     root = saved.destination
     assert run_cli(saved, "sync", "--yes").returncode == 0
     report = root / REPORT
     report.write_bytes(report.read_bytes()[::-1])
-    run = run_cli(saved, "query", str(root), stdin="SELECT 1")
-    assert run.returncode == 3 and "SHA-256 mismatch" in run.stderr
+    verify = run_cli(saved, "local", "verify", str(root))
+    assert verify.returncode == 1 and "SHA-256 mismatch" in verify.stderr
+
+    checks = []
+    check_currency = store.check_currency
+    monkeypatch.setattr(store, "check_currency", lambda *a, **k: checks.append(a) or check_currency(*a, **k))
+    assert run_cli(saved, "query", str(root), stdin="SELECT 1").returncode == 0
+    assert len(checks) == 1  # One currency check for each query while nothing changes.
+
+
+# --- resuming the results
+
+
+def test_an_interrupted_results_sync_downloads_only_the_rest(saved, monkeypatch, tmp_path):
+    root, log = saved.destination, tmp_path / "downloads.log"
+    failed = run_cli(saved, "sync", "--yes", "--jobs", "1", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "report_items.json"})
+    assert failed.returncode == 1
+    [stage] = (root / GENERATIONS_DIR).glob(".staging-*")
+    assert (stage / DB).is_file() and (stage / REPORT).is_file() and not (stage / "report_items.json").exists()
+    (stage / ".genome-temp-killed").write_bytes(b"half")  # A killed process cannot remove its temporary file.
+    (stage / REPORT).write_bytes(b"damaged since")
+
+    done = run_cli(saved, "sync", "--yes", env={"FAKE_B2_DOWNLOAD_LOG": str(log)})
+    assert done.returncode == 0, done.stderr
+    fetched = [name.rsplit("/", 1)[-1] for name in log.read_text().splitlines()]
+    assert "genome.duckdb.zst" not in fetched and {REPORT, "report_items.json"} <= set(fetched)
+    assert not stage.exists() and run_cli(saved, "local", "verify", str(root)).returncode == 0
+
+    monkeypatch.setattr(FakeRemote, "sizes", lambda self: pytest.fail("listed B2 with nothing to download"))
+    monkeypatch.setattr(FakeRemote, "_object", lambda self, name: self.root / self.donor / name)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+
+
+@pytest.mark.parametrize("event", ["withdrawal", "new release"])
+def test_staged_results_of_another_or_withdrawn_release_are_never_resumed(saved, event):
+    root = saved.destination
+    assert run_cli(saved, "sync", "--yes", "--jobs", "1", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "report_items.json"}).returncode == 1
+    [stage] = (root / GENERATIONS_DIR).glob(".staging-*")
+    remote = Path(saved.environment["FAKE_B2_ROOT"])
+    if event == "withdrawal":
+        withdraw(saved)
+    else:
+        publish_generation(remote, generation=2)
+    assert run_cli(saved, "sync", "--yes", "--only", "lab").returncode == 0  # No results are read in this run.
+    assert not stage.exists()
+
+
+# --- the files at the top of the folder
+
+
+def test_evidence_and_survey_follow_the_release(saved):
+    root, remote = saved.destination, Path(saved.environment["FAKE_B2_ROOT"])
+    first = {"EVIDENCE.md": b"# Guide 1\n", "survey.md": b"# My answers\n"}
+    publish_generation(remote, generation=1, extra_files=first)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert {name: (root / name).read_bytes() for name in first} == first
+    (root / "survey.md").write_bytes(b"# Damaged\n!!")
+    assert run_cli(saved, "local", "verify", str(root)).returncode == 1
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert (root / "survey.md").read_bytes() == first["survey.md"]
+
+    publish_generation(remote, generation=2, extra_files={"EVIDENCE.md": b"# Guide 2\n"})
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert (root / "EVIDENCE.md").read_bytes() == b"# Guide 2\n" and not (root / "survey.md").exists()
+
+    publish_generation(remote, generation=3, extra_files=first)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert (root / "survey.md").is_file()
+    gen3 = store.load_local_state(root)["active_manifest_sha256"]
+    publish_withdrawal(remote, control_seq=4, minimum_generation=4, withdrawn_generations=[
+        {"generation": 3, "manifest_sha256": gen3, "reason": "recall", "withdrawn_at": "2026-12-29T13:00:00Z"}])
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert not (root / "survey.md").exists() and not (root / REPORT).exists() and (root / "EVIDENCE.md").is_file()
+
+
+def test_a_survey_that_the_donor_wrote_is_never_deleted(saved):
+    root = saved.destination
+    root.mkdir()
+    (root / "survey.md").write_text("my own notes")
+    assert run_cli(saved, "sync", "--yes").returncode == 0  # This release has no survey.
+    withdraw(saved)
+    assert run_cli(saved, "sync", "--yes").returncode == 0
+    assert (root / "survey.md").read_text() == "my own notes"
 
 
 def test_an_interrupt_while_downloads_are_queued_is_seen(monkeypatch):

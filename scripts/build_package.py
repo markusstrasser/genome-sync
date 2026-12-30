@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -11,6 +12,8 @@ import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
+
+from genome_sync import store, wire
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = "3.13.15"
@@ -42,7 +45,17 @@ def launcher(path, command):
     path.chmod(0o755)
 
 
-def stage(work, revision):
+def operator_keys(path):
+    """The operator's public keys, {key_id: hex}, exactly as the client checks them."""
+    try:
+        keys = json.loads(path.read_bytes())
+        wire.validate_pubkeys(keys)
+    except (OSError, ValueError, wire.Refused) as exc:
+        raise SystemExit(f"--pubkeys {path}: {exc}") from None
+    return keys
+
+
+def stage(work, revision, pubkeys=None):
     payload = work / "root"
     runtime = payload / runtime_path(revision)
     python = runtime / "bin/python3"
@@ -62,13 +75,15 @@ def stage(work, revision):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "direct_url.json", "_virtualenv.*"))
     module = site / "genome_sync"
     (module / "revision").write_text(revision + "\n")
+    if pubkeys:
+        (module / store.OPERATOR_KEYS_FILE).write_text(json.dumps(pubkeys, sort_keys=True))
     interpreter = os.path.relpath(python, (payload / BIN).parent)
     launcher(payload / BIN, f'"$here/{interpreter}" -I -c '
              "'from genome_sync.cli import main; main()'")
     return payload, runtime
 
 
-def smoke(work, archive, revision):
+def smoke(work, archive, revision, pubkeys=None):
     expanded = work / "unpacked"
     if MAC:
         run("/usr/sbin/pkgutil", "--expand-full", archive, expanded)
@@ -98,6 +113,9 @@ def smoke(work, archive, revision):
     check("72", runtime / "bin/python3", "-I", "-c",
           "import duckdb, b2sdk.v3, backports.zstd, genome_sync.wire, genome_sync.sync, genome_sync.query; "
           "from genome_sync.invites import DEFAULT_HOURS; print(DEFAULT_HOURS)")
+    if pubkeys:
+        check(json.dumps(pubkeys, sort_keys=True), runtime / "bin/python3", "-I", "-c",
+              "import json; from genome_sync import store; print(json.dumps(store.resolve_pubkeys(), sort_keys=True))")
 
 
 def main():
@@ -105,6 +123,8 @@ def main():
     parser.add_argument("--application", help="Developer ID Application identity")
     parser.add_argument("--installer", help="Developer ID Installer identity")
     parser.add_argument("--release", action="store_true", help="Linux archive for an immutable GitHub release")
+    parser.add_argument("--pubkeys", type=Path, metavar="JSON",
+                        help="operator public keys {key_id: hex} to pin in the package, required for a release")
     args = parser.parse_args()
     if not ((MAC and ARCH == "arm64") or (sys.platform == "linux" and ARCH in ("x86_64", "aarch64"))):
         parser.error("Requires Apple silicon macOS or GNU/Linux x86_64 or aarch64.")
@@ -114,6 +134,9 @@ def main():
     if signing and not (args.application and args.installer):
         parser.error("Supply both signing identities together.")
     release = signing or args.release
+    if release and not args.pubkeys:
+        parser.error("Release builds require --pubkeys, or the client cannot verify any delivery.")
+    pubkeys = operator_keys(args.pubkeys) if args.pubkeys else None
     if release and run("git", "status", "--porcelain", capture_output=True).stdout:
         parser.error("Release builds require a clean checkout.")
     commit = "local"
@@ -128,7 +151,7 @@ def main():
         parser.error("A release build for this revision already exists.")
     with tempfile.TemporaryDirectory(dir=target.parent) as folder:
         work = Path(folder)
-        payload, runtime = stage(work, revision)
+        payload, runtime = stage(work, revision, pubkeys)
         options = []
         if signing:
             for path in [*runtime.rglob("*.dylib"), *runtime.rglob("*.so"), runtime / "bin/python3"]:
@@ -142,7 +165,7 @@ def main():
         else:
             with tarfile.open(archive, "w:gz", compresslevel=3) as package:
                 package.add(runtime, arcname="genome-sync")
-        smoke(work, archive, revision)
+        smoke(work, archive, revision, pubkeys)
         archive.replace(target)
     print("SHA-256", hashlib.sha256(target.read_bytes()).hexdigest(), target)
     if signing:

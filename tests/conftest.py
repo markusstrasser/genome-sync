@@ -437,6 +437,7 @@ def publish_generation(
     report_text: str | None = None,
     changes_bytes: bytes | None = None,
     changes_md: bytes | None = None,
+    extra_files: dict[str, bytes] | None = None,
     key_id: str = TEST_ACTIVE_KEY_ID,
     seed: bytes = TEST_ACTIVE_SEED,
     compress_db: bool = True,
@@ -510,7 +511,7 @@ def publish_generation(
         })
         remote_blobs[DB] = db_raw
 
-    for fname, raw in ((REPORT, report_raw), ("report_items.json", report_items_raw)):
+    for fname, raw in ((REPORT, report_raw), ("report_items.json", report_items_raw), *(extra_files or {}).items()):
         fsha = sha(raw)
         files_entries.append({
             "logical_path": fname,

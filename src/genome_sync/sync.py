@@ -29,6 +29,7 @@ from .storage import (
     exists,
     matches,
     mkdir,
+    remove,
     remove_tree,
     rename,
     require,
@@ -232,6 +233,20 @@ def _plan_labs(
             plan.downloads.append((item, slot))
 
 
+def _plan_results(stage: Path, items: list[Item], plan: Plan, *, dry_run: bool) -> None:
+    """Reuse the verified files of an interrupted download of this release and fetch the others."""
+    expected = {item.rel for item in items}
+    if exists(stage) and not dry_run:  # A killed process can leave a half-written temporary file.
+        for path in [p for p in stage.rglob("*") if p.is_symlink() or not p.is_dir()]:
+            if path.relative_to(stage).as_posix() not in expected:
+                remove(path)
+    for item in items:
+        if matches(stage / item.rel, item.sha256, item.bytes):
+            plan.resumed += 1
+        else:
+            plan.downloads.append((item, stage / item.rel))
+
+
 def _fetch(remote: Remote, item: Item, target: Path, work: Path, progress: Callable[[int], None]) -> None:
     """Download, verify and place one object. `target` appears only with the signed content."""
     fd, name = tempfile.mkstemp(dir=work)
@@ -385,11 +400,13 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
         # a file that cannot be deleted nor a stuck lab backup ever delays a withdrawal.
         with suppress(store.CleanupFailed):  # The sweep tries again and names everything that is left.
             store.accept_control(root, raw_current, pubkeys=pubkeys, expected_donor_id=donor)
-        transaction.sweep(root, keep=work)
+    generation = current["active_generation"]
+    withdrawn = generation is None or wire.has_blocking_withdrawn_notice(current, generation)
+    if not options.dry_run:
+        transaction.sweep(root, keep=work, resume=None if withdrawn else current["manifest_prefix"])
 
     state = store.load_local_state(root) or {}
-    generation = current["active_generation"]
-    if generation is None or wire.has_blocking_withdrawn_notice(current, generation):
+    if withdrawn:
         status, _ = store._effective_status(current, state or None)
         print(f"\n  Remote status is {status} (no active generation). See {root / store.GUIDE}.")
         return status, options.only
@@ -421,10 +438,10 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
     if options.results and installed:
         plan.unchanged += len(manifest["files"])
     elif options.results:
-        plan.downloads += [(item, stage / item.rel) for item in result_items(manifest, prefix)]
+        _plan_results(stage, result_items(manifest, prefix), plan, dry_run=options.dry_run)
     if options.labs:
         _plan_labs(root, lab_items(manifest), state, plan, retain_replaced=not options.prune)
-    sizes = remote.sizes()
+    sizes = remote.sizes() if plan.downloads else {}
     for item, _ in plan.downloads:
         require(sizes.get(item.remote) == item.stored_bytes, f"{item.rel} is missing or has another size in B2")
 
@@ -435,7 +452,7 @@ def _run(remote: Remote, options: Options, work: Path) -> tuple[str, str]:
             print(f"    would download {item.rel}")
         print("\n  (dry run, no files changed)")
         return "DRY RUN", options.only
-    if plan.moves or plan.downloads or retired or (options.prune and options.labs and state.get("retained_labs")):
+    if plan.moves or plan.downloads or plan.resumed or retired or (options.prune and options.labs and state.get("retained_labs")):
         choice = _confirm(options, plan, free)
         if choice == "cancel":
             print("  Cancelled. Run genome-sync to continue later.")

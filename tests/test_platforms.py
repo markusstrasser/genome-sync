@@ -242,13 +242,6 @@ def test_windows_never_replaces_the_running_program(windows, monkeypatch, capsys
     assert "uv tool install --force" in capsys.readouterr().err
 
 
-def test_windows_paths_are_removed_from_sql_errors():
-    from genome_sync.query import _sanitize_sql_error
-
-    _, text = _sanitize_sql_error(ValueError(r'cannot open C:\Users\me\Genome\x.csv or D:/data/y.csv or /home/me/z'))
-    assert text == "cannot open <path> or <path> or <path>"
-
-
 @pytest.mark.parametrize("platform", ["cygwin", "msys", "linux"])
 def test_unsupported_systems_stop_before_update(monkeypatch, platform):
     monkeypatch.setattr(sys, "platform", platform)

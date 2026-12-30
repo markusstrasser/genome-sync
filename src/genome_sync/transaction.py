@@ -114,12 +114,14 @@ def recover(root: Path) -> bool:
     return recovered
 
 
-def sweep(root: Path, *, keep: Path | None = None) -> bool:
-    """Clean up after an interrupted sync, except `keep`. Needs the sync lock.
+def sweep(root: Path, *, keep: Path | None = None, resume: str | None = None) -> bool:
+    """Clean up after an interrupted sync, except `keep` and the staged results of release `resume`.
+
+    Needs the sync lock.
 
     Deletes withdrawn and partial results first, so that a stuck lab backup never keeps them.
     """
-    removed = store.reclaim_generations(root, partials=True, keep=keep)
+    removed = store.reclaim_generations(root, partials=True, keep=keep, resume=resume)
     return recover(root) or bool(removed)
 
 

@@ -17,13 +17,13 @@ Your access is a B2 key that can only read your own delivery. It is saved with t
 
 ## Commands
 
-- `genome-sync` / `genome-sync sync` / `genome-sync pull [--only results|lab|all] [--exclude results|lab] [--prune] [--jobs 1..16] [--yes] [--dry-run]` — download, verify and activate the current signed delivery from Backblaze B2. Finished lab files survive an interruption.
+- `genome-sync` / `genome-sync sync` / `genome-sync pull [--only results|lab|all] [--exclude results|lab] [--prune] [--jobs 1..16] [--yes] [--dry-run]` — download, verify and activate the current signed delivery from Backblaze B2. Finished files survive an interruption, so the next run downloads only the rest. Staged results of a replaced or withdrawn release are deleted.
 - `genome-sync activate [--dest FOLDER] [--code-stdin]` — redeem an invitation and save its access. A renewal keeps your folder and selection.
 - `genome-sync status` — show the saved setup and the local release.
 - `genome-sync destination <folder>` — use another existing folder. Moves no files.
-- `genome-sync query <folder> [--allow-dir DIR] [--max-age-hours HOURS] [--strict-open]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private `0700` spill storage (`2 GB`), and pre-/post-SQL currency and withdrawal checks (`--strict-open` adds full file SHA-256 + signed-table/view EXPLAIN verification):
+- `genome-sync query <folder> [--allow-dir DIR] [--max-age-hours HOURS] [--strict-open]` — run one read-only `SELECT` from stdin against the active `genome.duckdb` with pinned DuckDB optimizer guards, private `0700` spill storage (`2 GB`), and one currency and withdrawal check, repeated after the SQL if the local control changed (`--strict-open` adds full file SHA-256 + signed-table/view EXPLAIN verification):
   - Exit `0`: verified JSON `{"freshness": {...}, "rows": [...]}`.
-  - Exit `2`: SQL syntax/binder/catalog/permission error (`Folder verification is intact; fix your SQL and retry.`).
+  - Exit `2`: SQL syntax/binder/catalog/permission error with DuckDB's own hints (`Folder verification is intact; fix your SQL and retry.`).
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
 - `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection. `gc` and `sync` exit `1` and name the files if a withdrawn or replaced file cannot be deleted. The withdrawal is already recorded then, and the next run tries again. `gc` also deletes the staged results and partial downloads of an interrupted sync, so it refuses to run during a sync. On Windows, close any program that has `genome.duckdb` open.
 - `genome-sync doctor` — offline check of the configuration, folder, DuckDB and B2 library.
@@ -37,7 +37,8 @@ For a one-off or recovery run, set `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_K
 <donor-folder>/
   START_HERE.md                  # Prescriptive guide (<2 KB; WITHDRAWN > WAITING > ACTIVE)
   donor_report.txt               # Verified report (unlinked before committing WAITING/WITHDRAWN or another release; restored from generations/ if missing)
-  EVIDENCE.md                    # Schema & evidence-tier reference
+  EVIDENCE.md                    # Schema & evidence-tier reference of the active release
+  survey.md                      # Your own answers, if the release has them (removed with a withdrawn release)
   generations/g<N>-<sha12>/      # Immutable (0555/0444) active generation (genome.duckdb, manifest.json, report_items.json)
   labs/<assay_id>/               # Verified original lab reads (CRAM/BAM + index)
   _retained/                     # Removed/damaged original lab files kept until explicit --prune

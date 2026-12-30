@@ -27,6 +27,7 @@ from .storage import (
     RETAINED_DIR,
     STATE_DIR,
     STATE_FILE,
+    SURVEY,
     SYNC_LOCK,
     Refused,
     SnapshotStaleWithdrawn,
@@ -68,10 +69,11 @@ _PARTIAL_RE = re.compile(
 _LAB_COMMIT = "lab_commit_id"
 
 # Client-only trust root configuration (kept out of pure shared `wire.py`).
-# Production release builds inject real pins; source checkouts ship empty (fail closed).
-PINNED_OPERATOR_KEYS: dict[str, str] = {}
+# `scripts/build_package.py --pubkeys` puts the pins beside this module; source checkouts have none (fail closed).
 OPERATOR_KEYS_ENV = "GENOME_SYNC_OPERATOR_KEYS"
 OPERATOR_KEYS_FILE = "operator-keys.json"
+_PACKAGED_KEYS = Path(__file__).with_name(OPERATOR_KEYS_FILE)
+PINNED_OPERATOR_KEYS: dict[str, str] = decode(read(_PACKAGED_KEYS)) if _PACKAGED_KEYS.is_file() else {}
 
 
 class CleanupFailed(Refused):
@@ -377,10 +379,15 @@ def check_transition(
     return floor
 
 
-def _unlink_report(root: Path) -> None:
-    report = root / REPORT
-    if exists(report):
-        remove(report)
+def _root_copies(state: dict[str, Any] | None) -> tuple[str, ...]:
+    """Donor files at the top of the folder that go with a generation. A `survey.md` of the donor's own stays."""
+    return (REPORT, SURVEY) if state and state.get("owns_survey") else (REPORT,)
+
+
+def _unlink_root_copies(root: Path, state: dict[str, Any] | None) -> None:
+    for name in _root_copies(state):
+        if exists(root / name):
+            remove(root / name)
 
 
 def _chmod_readonly_tree(folder: Path) -> None:
@@ -532,10 +539,8 @@ def render_start_here(
     return text
 
 
-def _ensure_evidence_md(root: Path, staged_gen_dir: Path | None = None) -> None:
-    if staged_gen_dir is not None and exists(staged_gen_dir / EVIDENCE_GUIDE):
-        put(root / EVIDENCE_GUIDE, read(staged_gen_dir / EVIDENCE_GUIDE), mode=0o644)
-    elif not exists(root / EVIDENCE_GUIDE):
+def _ensure_evidence_md(root: Path) -> None:
+    if not exists(root / EVIDENCE_GUIDE):
         put(root / EVIDENCE_GUIDE, DEFAULT_EVIDENCE_MD.encode("utf-8"), mode=0o644)
 
 
@@ -553,17 +558,20 @@ def _guide(current: dict[str, Any], state: dict[str, Any]) -> str:
 
 
 def _publish_root(root: Path, manifest: dict[str, Any], gen_dir: Path, guide: str) -> None:
-    """Copy the committed generation's guide and report to the donor folder. Safe to repeat.
+    """Copy the committed generation's guides, survey and report to the donor folder. Safe to repeat.
 
     The report goes last. Activation deletes the old one before it commits `state.json`, so a
     missing report always means that this step has not finished, and an old report never stands
     beside a new state.
     """
-    _ensure_evidence_md(root, gen_dir)
+    files = {entry["logical_path"]: entry for entry in manifest["files"]}
+    if EVIDENCE_GUIDE not in files:
+        _ensure_evidence_md(root)
     put(root / GUIDE, guide.encode("utf-8"), mode=0o644)
-    [entry] = (entry for entry in manifest["files"] if entry["logical_path"] == REPORT)
-    if not matches(root / REPORT, entry["sha256"], entry["bytes"]):
-        put(root / REPORT, read(gen_dir / REPORT, entry["sha256"]), mode=0o644)
+    for name in (EVIDENCE_GUIDE, SURVEY, REPORT):
+        entry = files.get(name)
+        if entry is not None and not matches(root / name, entry["sha256"], entry["bytes"]):
+            put(root / name, read(gen_dir / name, entry["sha256"]), mode=0o644)
 
 
 def _effective_status(
@@ -625,7 +633,7 @@ def accept_control(
 ) -> dict[str, Any]:
     """Verify & atomically accept signed `CURRENT.json` under `control.lock` (decoupled from GC).
 
-    Unlinks `donor_report.txt` BEFORE committing `WAITING` or `WITHDRAWN`.
+    Unlinks `donor_report.txt` and our `survey.md` BEFORE committing `WAITING` or `WITHDRAWN`.
     """
     root = root.resolve()
     mkdir(root)
@@ -689,6 +697,7 @@ def accept_control(
             "owned_generations": list(prior_state.get("owned_generations", [])) if prior_state else [],
             "owned_labs": dict(prior_state.get("owned_labs", {})) if prior_state else {},
             "retained_labs": dict(prior_state.get("retained_labs", {})) if prior_state else {},
+            "owns_survey": bool(prior_state and prior_state.get("owns_survey")),
             "unresolved_control": unresolved,
             "checked_at": now,
         }
@@ -703,7 +712,7 @@ def accept_control(
         # commit. `reclaim_generations` below tries again and reports it.
         if status != "ACTIVE":
             with suppress(OSError):
-                _unlink_report(root)
+                _unlink_root_copies(root, prior_state)
 
         # 4. Persist verbatim CURRENT.json, local state.json, EVIDENCE.md, and START_HERE.md.
         put(current_path(root), raw_current, mode=0o600)
@@ -1113,6 +1122,7 @@ def activate_generation(
             "owned_labs": owned_labs,
             "retained_labs": retained_labs,
             "pending_lab_cleanup": pending_cleanup,
+            "owns_survey": any(entry["logical_path"] == SURVEY for entry in manifest["files"]),
             _LAB_COMMIT: _new_lab_commit() if labs_synced else lab_commit(root),
             "unresolved_control": None,
             "checked_at": now,
@@ -1122,7 +1132,7 @@ def activate_generation(
         # Commit external floor -> CURRENT.json -> state.json, then refresh the donor's root files.
         save_floor(donor_id, current, raw_current, manifest=manifest)
         if prior_state is None or prior_state["active_manifest_sha256"] != active_sha:
-            _unlink_report(root)
+            _unlink_root_copies(root, prior_state)
         put(current_path(root), raw_current, mode=0o600)
         put(state_path(root), encode(new_state, wire=True), mode=0o600)
         _publish_root(root, manifest, target_dir, guide_text)
@@ -1132,7 +1142,12 @@ def activate_generation(
 
 
 def reclaim_generations(
-    root: Path, *, prune_retained: bool = False, partials: bool = False, keep: Path | None = None
+    root: Path,
+    *,
+    prune_retained: bool = False,
+    partials: bool = False,
+    keep: Path | None = None,
+    resume: str | None = None,
 ) -> list[str]:
     """Retain only the single active generation under fixed lock order `gc.lock -> control.lock`.
 
@@ -1140,8 +1155,9 @@ def reclaim_generations(
     state.json commit) and strictly validates every prefix before removal. Tries every file, then
     lab cleanup, and raises CleanupFailed if anything is left.
 
-    `partials` also deletes what an interrupted sync left, except `keep`: staged results, which can
-    be withdrawn by now, and partial downloads. Only a caller that holds the sync lock may ask for it.
+    `partials` also deletes what an interrupted sync left: staged results, which can be withdrawn by
+    now, and partial downloads, except `keep` and the staged results of the release prefix `resume`.
+    Only a caller that holds the sync lock may ask for it.
 
     A folder that genome-sync never used stays untouched.
     """
@@ -1192,6 +1208,8 @@ def reclaim_generations(
         installed = names(GENERATIONS_DIR)
         if partials:
             for name in installed:
+                if name == f".staging-{resume}":
+                    continue
                 if _PARTIAL_RE.fullmatch(name) and delete(f"{GENERATIONS_DIR}/{name}", remove_tree):
                     removed.append(name)
             for name in names(STATE_DIR):
@@ -1204,7 +1222,8 @@ def reclaim_generations(
         owned = [_validate_gen_prefix(p) for p in state.get("owned_generations", [])]
         candidates = {*owned, *filter(_GEN_PREFIX_RE.fullmatch, installed)}
         if not active:
-            delete(REPORT, remove)
+            for name in _root_copies(state):
+                delete(name, remove)
         for prefix in sorted(candidates - {keep_prefix}):
             if delete(f"{GENERATIONS_DIR}/{prefix}", remove_tree):
                 removed.append(prefix)
@@ -1215,9 +1234,10 @@ def reclaim_generations(
             for rel in sorted(retained):
                 delete(rel, lambda path: remove(path, prune_to=root))
             retained = {rel: record for rel, record in retained.items() if left(rel)}
-        if updated_owned != state.get("owned_generations") or retained != state.get("retained_labs"):
-            state["owned_generations"] = updated_owned
-            state["retained_labs"] = retained
+        owns_survey = bool(state.get("owns_survey")) and (active or left(SURVEY))
+        updates = {"owned_generations": updated_owned, "retained_labs": retained, "owns_survey": owns_survey}
+        if any(state.get(name) != value for name, value in updates.items()):
+            state.update(updates)
             _rewrite_state(root, state)
     try:
         _apply_pending_lab_cleanup(root)
@@ -1258,7 +1278,8 @@ def _check_control_and_manifest(
         "local state.json does not match CURRENT.json",
     )
     if state["status"] == "WITHDRAWN":
-        require(not exists(root / REPORT), "withdrawn folder still contains donor_report.txt")
+        for name in _root_copies(state):
+            require(not exists(root / name), f"withdrawn folder still contains {name}")
         raise SnapshotStaleWithdrawn("results are withdrawn; run genome-sync sync --only results")
     if state["status"] != "ACTIVE":
         raise Refused("results update pending (WAITING); run genome-sync sync --only results")
@@ -1322,7 +1343,7 @@ def check_currency(
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
 ) -> dict[str, Any]:
-    """Fast O(1) currency/floor/manifest verification for default `query` (ZERO whole-file DB hashing, D11)."""
+    """Fast O(1) currency/floor/manifest verification for default `query` (ZERO whole-file hashing, D11)."""
     root = root.resolve()
     current, state, manifest, gen_dir, files_by_logical, update_available = _check_control_and_manifest(
         root, pubkeys=pubkeys, expected_donor_id=expected_donor_id
@@ -1333,8 +1354,6 @@ def check_currency(
             path.is_file() and path.stat().st_size == files_by_logical[name]["bytes"],
             f"{name} missing or size mismatch",
         )
-    # Small enough to hash every time. A report of another release can have the same size.
-    read(root / REPORT, files_by_logical[REPORT]["sha256"])
     return {
         "donor_id": current["donor_id"],
         "status": state["status"],
@@ -1369,10 +1388,12 @@ def verify_local(
     )
     donor_id = current["donor_id"]
 
-    # Verify every file in active generation and root donor_report.txt.
+    # Verify every file in the active generation and its copies at the top of the folder.
     for rel, entry in sorted(files_by_logical.items()):
         check(gen_dir / rel, entry["sha256"], entry["bytes"])
-    check(root / REPORT, files_by_logical[REPORT]["sha256"], files_by_logical[REPORT]["bytes"])
+    for name in (EVIDENCE_GUIDE, SURVEY, REPORT):
+        if name in files_by_logical:
+            check(root / name, files_by_logical[name]["sha256"], files_by_logical[name]["bytes"])
 
     # Verify report_items.json & optional changes.json.
     wire.verify_report_items(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import stat
 import tempfile
 from collections.abc import Callable, Sequence
@@ -22,6 +21,7 @@ from .storage import (
     Refused,
     SnapshotStaleWithdrawn,
     encode,
+    exists,
     instant,
     read,
     require,
@@ -34,8 +34,6 @@ MAX_TEMP_DIRECTORY_SIZE = "2GB"
 _ALLOWED_STATEMENT_TYPES = frozenset({
     duckdb.StatementType.SELECT,
 })
-_PATH_RE = re.compile(r"(?:\b[A-Za-z]:)?(?:[\\/][^\s'\"`,;()]+)+")
-_QUOTED_LIT_RE = re.compile(r"'(?:[^']|'')*'")
 
 _BASE_CONFIG: dict[str, str] = {
     # DuckDB 2.0.1 optimizer bug guards (duckdb#29456 & duckdb#30706).
@@ -51,14 +49,12 @@ _BASE_CONFIG: dict[str, str] = {
 
 
 class SQLQueryError(Refused):
-    """Caller SQL failed while folder verification remained intact (CLI exit 2)."""
+    """Caller SQL failed while folder verification remained intact (CLI exit 2). Keeps DuckDB's own hints."""
 
-    def __init__(self, error_type: str, sanitized_message: str):
+    def __init__(self, error_type: str, detail: str):
         self.error_type = error_type
-        self.sanitized_message = sanitized_message
         super().__init__(
-            f"SQL error ({error_type}: {sanitized_message}). "
-            "Folder verification is intact; fix your SQL and retry."
+            f"SQL error ({error_type}): {detail}\nFolder verification is intact; fix your SQL and retry."
         )
 
 
@@ -70,16 +66,6 @@ class QueryWithheld(Refused):
 class QueryResult:
     rows: list[dict[str, Any]]
     freshness: dict[str, Any]
-
-
-def _sanitize_sql_error(exc: Exception) -> tuple[str, str]:
-    """Return (ErrorType, sanitized single-line message) with no filesystem paths or row values."""
-    first_line = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-    cleaned = _PATH_RE.sub("<path>", first_line)
-    cleaned = _QUOTED_LIT_RE.sub("'<redacted>'", cleaned).strip()
-    if len(cleaned) > 220:
-        cleaned = cleaned[:217] + "..."
-    return type(exc).__name__, cleaned
 
 
 def _resolve_allowed_dirs(allowed_directories: Sequence[Path | str]) -> list[str]:
@@ -133,8 +119,7 @@ def _validate_single_select(db, sql: str) -> None:
     try:
         statements = db.extract_statements(sql)
     except duckdb.Error as exc:
-        kind, msg = _sanitize_sql_error(exc)
-        raise SQLQueryError(kind, msg) from None
+        raise SQLQueryError(type(exc).__name__, str(exc)) from None
     if len(statements) != 1:
         raise SQLQueryError("InvalidInputException", "provide exactly one SQL statement")
     if statements[0].type not in _ALLOWED_STATEMENT_TYPES:
@@ -206,7 +191,10 @@ def run_query(
     verify_db: bool | None = None,
     max_age_hours: float | None = None,
 ) -> QueryResult:
-    """Execute one read-only SELECT with lightweight pre/post currency checks (or full hash+EXPLAIN under strict_open)."""
+    """Execute one read-only SELECT after one currency check (plus full hash+EXPLAIN under strict_open).
+
+    The check runs again after the SQL only if the local control or state changed in the meantime.
+    """
     root = Path(destination).resolve()
     offline = remote_current_provider is None
     strict = bool(strict_open or (verify_db is True))
@@ -218,14 +206,20 @@ def run_query(
     ):
         raise QueryWithheld("invalid max_age_hours")
 
+    def _refresh_control() -> None:
+        if remote_current_provider is None:
+            return
+        raw_remote = remote_current_provider()
+        local_raw, _ = store.load_local_current(root, pubkeys=pubkeys, allow_untrusted_prior=True)
+        # Zero read-side disk writes when remote CURRENT.json is unchanged;
+        # accept immediately whenever control_seq/withdrawals advance.
+        if raw_remote != local_raw:
+            store.accept_control(root, raw_remote, pubkeys=pubkeys)
+
+    def _control_bytes() -> list[bytes | None]:
+        return [read(path) if exists(path) else None for path in (store.current_path(root), store.state_path(root))]
+
     def _check_currency(*, full_file_verify: bool) -> dict[str, Any]:
-        if remote_current_provider is not None:
-            raw_remote = remote_current_provider()
-            local_raw, _ = store.load_local_current(root, pubkeys=pubkeys, allow_untrusted_prior=True)
-            # Zero read-side disk writes when remote CURRENT.json is unchanged;
-            # accept immediately whenever control_seq/withdrawals advance.
-            if raw_remote != local_raw:
-                store.accept_control(root, raw_remote, pubkeys=pubkeys)
         info = (
             store.verify_local(root, pubkeys=pubkeys, verify_db=False)
             if full_file_verify
@@ -248,6 +242,8 @@ def run_query(
 
     # 1. Pre-SQL currency, anti-rollback floor, and active generation check (O(1) by default; full hash under strict_open).
     try:
+        _refresh_control()
+        before_control = _control_bytes()  # Read before the check, so that no change in between is missed.
         before = _check_currency(full_file_verify=strict)
         db_path = Path(before["db_path"])
         before_stamp = _snapshot_stamp(db_path)
@@ -297,14 +293,15 @@ def run_query(
             except SQLQueryError as exc:
                 pending_sql_error = exc
             except duckdb.Error as exc:
-                kind, msg = _sanitize_sql_error(exc)
-                pending_sql_error = SQLQueryError(kind, msg)
+                pending_sql_error = SQLQueryError(type(exc).__name__, str(exc))
     except (SnapshotStaleWithdrawn, Refused, OSError) as exc:
         raise QueryWithheld(str(exc)) from None
 
-    # 3. Post-SQL currency & withdrawal check (ALWAYS runs, even after failed SQL! O(1) — zero DB hashing!).
+    # 3. A withdrawal or an update during the SQL changes CURRENT.json or state.json. Compare them even after
+    # failed SQL, and verify again only then.
     try:
-        after = _check_currency(full_file_verify=False)
+        _refresh_control()
+        after = before if _control_bytes() == before_control else _check_currency(full_file_verify=False)
         after_stamp = _snapshot_stamp(Path(after["db_path"]))
         require(
             after["donor_id"] == before["donor_id"]
