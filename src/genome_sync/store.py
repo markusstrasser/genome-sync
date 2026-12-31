@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import os
 import re
+import stat
 from collections.abc import Callable, Collection
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -347,29 +347,40 @@ def _chmod_readonly_tree(folder: Path) -> None:
 
 
 def _bullet(label: str, text: str, limit: int = 160) -> str:
-    cleaned = " ".join(text.split())
-    return f"- {label}{cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + '...'}"
+    body = label + " ".join(text.split())
+    raw = body.encode()
+    if len(raw) > limit:
+        body = raw[: limit - 3].decode(errors="ignore") + "..."
+    return f"- {body}"
 
 
 _SCHEMA_LINK = f"[{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})"
 
 
-def _active_report_items_schema(root: Path, state: dict[str, Any]) -> str:
-    """Return the active generation's report_items_schema, reading manifest.json for pre-v3 state files."""
-    if (schema := state.get("active_report_items_schema")) is not None:
+def _active_guide_inputs(
+    root: Path, state: dict[str, Any], pubkeys: dict[str, str] | None,
+) -> tuple[str | None, list[str]]:
+    """A control refresh can keep older results active while a new release is pending."""
+    if state.get("status") != "ACTIVE":
+        return None, []
+    schema = state.get("active_report_items_schema")
+    if schema is not None:
         require(
             isinstance(schema, str) and schema in wire.ACCEPTED_REPORT_ITEMS_SCHEMAS,
             "corrupt active_report_items_schema in state.json",
         )
-        return schema
-    prefix, manifest_sha = state.get("active_prefix"), state.get("active_manifest_sha256")
-    if prefix and manifest_sha:
-        with suppress(OSError, Refused, ValueError):
-            envelope = decode(read(generation_dir(root, prefix) / "manifest.json", manifest_sha))
-            if isinstance(envelope, dict) and type(envelope.get("payload_b64")) is str:
-                payload = decode(base64.b64decode(envelope["payload_b64"].encode("ascii"), validate=True))
-                return wire.validate_manifest(payload)["report_items_schema"]
-    return wire.REPORT_ITEMS_V2_SCHEMA
+        if not state.get("owned_labs"):
+            return schema, []
+    try:
+        _, manifest, _ = wire.verify_manifest(
+            read(generation_dir(root, state["active_prefix"]) / "manifest.json"),
+            pubkeys=resolve_pubkeys(pubkeys), expected_donor_id=state["donor_id"],
+            expected_generation=state["active_generation"], expected_manifest_sha256=state["active_manifest_sha256"],
+        )
+    except (OSError, Refused):
+        # A damaged or revoked local release must remain repairable. Advertise no unverified paths.
+        return schema or wire.REPORT_ITEMS_V2_SCHEMA, []
+    return manifest["report_items_schema"], _guide_lab_paths(root, state, manifest)
 
 
 def render_start_here(
@@ -377,6 +388,7 @@ def render_start_here(
     state: dict[str, Any],
     *,
     report_items_schema: str | None = None,
+    lab_paths: Collection[str] = (),
 ) -> str:
     """Render START_HERE.md for the committed or proposed state."""
     notices = current["notices"]
@@ -410,7 +422,7 @@ def render_start_here(
         schema = report_items_schema if report_items_schema is not None else state.get("active_report_items_schema")
         return wire.render_active_start_here(
             db_rel=f"{folder}/{DB}", report_name=REPORT, items_rel=f"{folder}/report_items.json",
-            evidence_guide=EVIDENCE_GUIDE, assays=state["assays"], lab_paths=list(state["owned_labs"]),
+            evidence_guide=EVIDENCE_GUIDE, assays=state["assays"], lab_paths=list(lab_paths),
             notices=notices,
             report_items_schema=wire.REPORT_ITEMS_SCHEMA if schema is None else schema,
         )
@@ -510,7 +522,7 @@ def accept_control(
         prior = prior_state or {}
         kept = prior if status == "ACTIVE" else {}
         last_gen, last_plan, last_db = _last_installed(prior_state)
-        active_schema = _active_report_items_schema(root, kept) if status == "ACTIVE" else None
+        active_schema, lab_paths = _active_guide_inputs(root, kept, resolved)
         new_state: dict[str, Any] = {
             "schema_version": STATE_SCHEMA,
             "donor_id": donor_id,
@@ -535,7 +547,7 @@ def accept_control(
         }
         if status != "ACTIVE" and prior_state and prior_state.get("pending_survey_sha256"):
             new_state["pending_survey_sha256"] = list(prior_state["pending_survey_sha256"])
-        guide_text = render_start_here(current, new_state)
+        guide_text = render_start_here(current, new_state, lab_paths=lab_paths)
 
         # 2. Advance external anti-rollback floor FIRST so a crash can never lose floor progress.
         with floor_lock(donor_id):
@@ -645,6 +657,31 @@ def lab_records(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
                     "bytes": entry[f"{part}bytes"],
                 }
     return records
+
+
+def _matching_labs(owned: dict[str, Any], desired: dict[str, Any]) -> set[str]:
+    """Ownership survives a results upgrade. Only matching read and index pins belong to this release."""
+    require(isinstance(owned, dict), "corrupt owned_labs in state.json")
+    matching = set()
+    for rel, record in owned.items():
+        require(isinstance(record, dict), "corrupt owned_labs record")
+        digest = hexdigest(record.get("sha256"))
+        size = integer(record.get("bytes"), 1)
+        if rel in desired and digest == desired[rel]["sha256"] and size == desired[rel]["bytes"]:
+            matching.add(rel)
+    return matching
+
+
+def _guide_lab_paths(root: Path, state: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
+    """Check recorded pins and presence without rehashing whole reads on a control refresh."""
+    desired = lab_records(manifest)
+    paths = []
+    for rel in _matching_labs(state.get("owned_labs", {}), desired):
+        with suppress(OSError):
+            info = (root / rel).stat()
+            if stat.S_ISREG(info.st_mode) and info.st_size == desired[rel]["bytes"]:
+                paths.append(rel)
+    return sorted(paths)
 
 
 def respelled_labs(root: Path, owned: Collection[str], desired: Collection[str]) -> dict[str, str]:
@@ -764,11 +801,11 @@ def install_labs(
                 "bytes": (root / rel).stat().st_size,
                 "damaged": observed != expected,
             }
-        active_schema = _active_report_items_schema(root, state) if state["status"] == "ACTIVE" else None
         installed = {**state, "owned_labs": desired, "retained_labs": retained}
-        if active_schema is not None:
-            installed["active_report_items_schema"] = active_schema
-        guide_text = render_start_here(current, installed)  # A budget error must come before the first move.
+        if state["status"] == "ACTIVE" and state.get("active_report_items_schema") is None:
+            installed["active_report_items_schema"], _ = _active_guide_inputs(root, state, pubkeys)
+        # Preflight the budget now. The guide is published only after every verified read is in place.
+        guide_text = render_start_here(current, installed, lab_paths=desired)
         _save_state(root, {**state, "retained_labs": retained})
 
         # A link to other reads that leave goes before them, while it still leads somewhere.
@@ -878,7 +915,7 @@ def activate_generation(
                 "unresolved_control": None,
                 "checked_at": _now_utc(),
             }
-            guide_text = render_start_here(current, new_state)  # A budget error must come before the commit.
+            guide_text = render_start_here(current, new_state, lab_paths=_guide_lab_paths(root, new_state, manifest))
 
             # Verify the shared floor under floor_lock BEFORE renaming staging into generations/<prefix>,
             # then commit floor -> CURRENT.json -> state.json and publish root files atomically under floor_lock.
@@ -1121,10 +1158,10 @@ def _check_control_and_manifest(
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Check CURRENT.json, the external floor, the state and the manifest. Hash no data file (D11).
 
-    Return the facts that every caller reports, and the manifest.
+    Return the facts that every caller reports, the manifest and the corresponding state.
     """
     resolved = resolve_pubkeys(pubkeys)
     raw_current, current = load_local_current(
@@ -1208,7 +1245,10 @@ def _check_control_and_manifest(
                         root,
                         manifest,
                         gen_dir,
-                        render_start_here(current, state, report_items_schema=manifest["report_items_schema"]),
+                        render_start_here(
+                            current, state, report_items_schema=manifest["report_items_schema"],
+                            lab_paths=_guide_lab_paths(root, state, manifest),
+                        ),
                     )
     return {
         "donor_id": donor_id,
@@ -1224,7 +1264,7 @@ def _check_control_and_manifest(
         "checked_at": state["checked_at"],
         "db_path": str(gen_dir / DB),
         "update_available": update_available,
-    }, manifest
+    }, manifest, state
 
 
 def check_currency(
@@ -1235,7 +1275,7 @@ def check_currency(
 ) -> dict[str, Any]:
     """The check before a default `query`: currency, floor, manifest and file sizes, without whole-file hashing."""
     root = root.resolve()
-    info, manifest = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+    info, manifest, _ = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
     sizes = {entry["logical_path"]: entry["bytes"] for entry in manifest["files"]}
     for path in (Path(info["db_path"]), root / REPORT):
         require(path.is_file() and path.stat().st_size == sizes[path.name], f"{path.name} missing or size mismatch")
@@ -1248,15 +1288,28 @@ def verify_local(
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
 ) -> dict[str, Any]:
-    """Full offline verification: CURRENT.json, external floor, every file SHA-256, and the signed database."""
+    """Verify results and installed reads for this release. Other reads can await a separate lab sync."""
     from .query import _connect_readonly, _connect_scratch
 
     root = root.resolve()
-    info, manifest = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+    info, manifest, state = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
     _verify_generation_files(generation_dir(root, info["active_prefix"]), manifest)
     for entry in manifest["files"]:  # The copies at the top of the folder.
         if entry["logical_path"] in (EVIDENCE_GUIDE, SURVEY, REPORT):
             check(root / entry["logical_path"], entry["sha256"], entry["bytes"])
+    owned, desired = state.get("owned_labs"), lab_records(manifest)
+    current = _matching_labs(owned, desired)
+    for rel in sorted(current):
+        try:
+            require((root / rel).is_file(), f"installed lab file missing or not a regular file: {rel}")
+            check(root / rel, desired[rel]["sha256"], desired[rel]["bytes"])
+        except OSError as exc:
+            raise Refused(f"installed lab file missing or unreadable: {rel}") from exc
     with _connect_readonly(Path(info["db_path"])) as db, _connect_scratch() as scratch:
         tables, views = wire.verify_signed_database(manifest, db, scratch_db=scratch)
-    return {**info, "signed_tables": sorted(tables), "signed_views": sorted(views)}
+    # A replacement at the same path has both an old owned file and a missing new version.
+    return {
+        **info, "signed_tables": sorted(tables), "signed_views": sorted(views),
+        "current_labs": sorted(current), "stale_labs": sorted(owned.keys() - current),
+        "missing_labs": sorted(desired.keys() - current),
+    }

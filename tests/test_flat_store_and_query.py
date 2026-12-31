@@ -427,15 +427,24 @@ def test_the_guide_fits_its_budget():
     notices = [{"notice_id": str(n), "severity": "info", "text": "long notice " * 40} for n in range(5)]
     notices.append({"notice_id": "9", "severity": "warning", "text": "read this first"})
     current = {"notices": notices, "withdrawn_generations": [withdrawn(1, "0" * 64, "wrong call " * 40)]}
-    state = {"active_prefix": "g1-abcdef012345", "assays": ["illumina_sr_primary", "pacbio_hifi_revio_01"],
-             "owned_labs": dict.fromkeys(f"labs/pacbio_hifi_revio_01/donor_long_sample.bam{end}" for end in ("", ".bai"))}
+    state = {"active_prefix": "g1-abcdef012345", "assays": ["illumina_sr_primary", "pacbio_hifi_revio_01"]}
+    paths = [f"labs/pacbio_hifi_revio_01/donor_long_sample.bam{end}" for end in ("", ".bai")]
     for status in store.VALID_STATUSES:
-        guide = store.render_start_here(current, {**state, "status": status})
+        guide = store.render_start_here(current, {**state, "status": status}, lab_paths=paths)
         assert len(guide.encode()) <= wire.START_HERE_MAX_BYTES and "[EVIDENCE.md](EVIDENCE.md)" in guide
-    active = store.render_start_here(current, {**state, "status": "ACTIVE"})
+    active = store.render_start_here(current, {**state, "status": "ACTIVE"}, lab_paths=paths)
     assert "read this first" in active and "more in `.genome-sync/CURRENT.json`" in active
-    quiet = store.render_start_here({**current, "notices": []}, {**state, "status": "ACTIVE"})
+    quiet = store.render_start_here({**current, "notices": []}, {**state, "status": "ACTIVE"}, lab_paths=paths)
     assert "pacbio_hifi_revio_01" in quiet and "## Notices" not in quiet
+
+    worst = "🧬" * 200
+    current = {
+        "notices": [{"severity": "warning", "text": worst}] * 3,
+        "withdrawn_generations": [withdrawn(n, "0" * 64, worst) for n in range(1, 4)],
+    }
+    for status in store.VALID_STATUSES:
+        guide = store.render_start_here(current, {**state, "status": status}, lab_paths=paths)
+        assert len(guide.encode()) <= wire.START_HERE_MAX_BYTES
 
 
 def test_active_guide_follows_manifest_schema_across_v2_and_v3(client, remote):
@@ -554,6 +563,65 @@ def test_changes_must_match_the_installed_release_and_are_shown_once(client, rem
         summary.present(root, client.donor, pubkeys=TEST_PUBKEYS)
 
 
+@pytest.mark.parametrize("skip", [False, True], ids=["consecutive", "skipped"])
+def test_interactive_cursor_resumes_comparisons_after_each_visit(client, remote, capsys, skip):
+    root = client.destination
+    cursor = store.state_dir(root) / summary.INTERACTIVE_CURSOR
+
+    def visit(remember=True):
+        summary.present(root, client.donor, pubkeys=TEST_PUBKEYS, remember=remember)
+        return capsys.readouterr().out
+
+    _run_sync(client, "--only", "results")
+    visit(False)
+    assert not cursor.exists()
+    visit()
+    first = storage.load(cursor)
+    assert first == dict(zip(("generation", "plan_sha256", "db_sha256"), _installed(client), strict=True))
+    previous = (2, "2" * 64, "b" * 64) if skip else _installed(client)
+    middle = 3 if skip else 2
+    publish_generation(remote, generation=middle, changes_from=previous)
+    _run_sync(client, "--only", "results")
+    preview = visit(False)
+    assert storage.load(cursor) == first
+    assert visit() == preview
+    assert ("No complete comparison" in preview) is skip
+    assert ("Changes:" in preview) is not skip
+    saved = storage.load(cursor)
+    assert saved["generation"] == middle
+    gaps = saved.pop("unresolved_gaps", [])
+    assert gaps == ([{"from": first, "to": saved}] if skip else [])
+    assert "changed since" not in visit()
+
+    publish_generation(remote, generation=middle + 1, changes_from=_installed(client))
+    _run_sync(client, "--only", "results")
+    shown = visit()
+    assert "Changes:" in shown and "CHANGES.md" in shown and "No complete comparison" not in shown
+    assert storage.load(cursor)["generation"] == middle + 1
+    assert storage.load(cursor).get("unresolved_gaps", []) == gaps
+
+
+def test_bad_cursor_or_mismatched_comparison_never_advances(client, remote):
+    root = client.destination
+    _run_sync(client, "--only", "results")
+    summary.present(root, client.donor, pubkeys=TEST_PUBKEYS)
+    cursor = store.state_dir(root) / summary.INTERACTIVE_CURSOR
+    first = storage.load(cursor)
+    publish_generation(remote, generation=2, changes_from=_installed(client))
+    _run_sync(client, "--only", "results")
+    for invalid in ({"generation": True}, {"db_sha256": "bad"}, {"unresolved_gaps": [{"from": first}]}):
+        raw = encode({**first, **invalid})
+        cursor.write_bytes(raw)
+        with pytest.raises(Refused):
+            summary.present(root, client.donor, pubkeys=TEST_PUBKEYS)
+        assert cursor.read_bytes() == raw
+    raw = encode({**first, "plan_sha256": "0" * 64})
+    cursor.write_bytes(raw)
+    with pytest.raises(Refused, match="changes.json interval mismatch"):
+        summary.present(root, client.donor, pubkeys=TEST_PUBKEYS)
+    assert cursor.read_bytes() == raw
+
+
 @pytest.mark.parametrize("by_notice", [False, True])
 def test_a_replacement_may_be_compared_with_the_release_before_the_withdrawn_one(client, remote, capsys, by_notice):
     _run_sync(client, "--only", "results")
@@ -576,9 +644,73 @@ def test_a_replacement_may_be_compared_with_the_release_before_the_withdrawn_one
     capsys.readouterr()
     summary.present(client.destination, client.donor, pubkeys=TEST_PUBKEYS)
     assert "No complete comparison" in capsys.readouterr().out
+    cursor = storage.load(store.state_dir(client.destination) / summary.INTERACTIVE_CURSOR)
+    assert cursor["generation"] == 3
+    assert cursor["unresolved_gaps"][0]["from"]["generation"] == 2
 
 
 # --- original reads
+
+
+def test_results_sync_hides_stale_reads_but_lab_sync_can_still_retire_them(client, remote):
+    root = client.destination
+    retired, added = "labs/sr_1/old.bam", "labs/sr_1/new.bam"
+    old = client.payloads[CRAM]
+    publish_generation(remote, labs={
+        CRAM: ("sr_1", old, client.payloads[CRAI]), retired: ("sr_1", b"RETIRED", None),
+    })
+    _run_sync(client)
+    owned = _state(client)["owned_labs"]
+    new = b"X" * len(old)
+    release = publish_generation(remote, generation=2, labs={
+        CRAM: ("sr_1", new, client.payloads[CRAI]), added: ("sr_1", b"ADDED", None),
+    })
+    _run_sync(client, "--only", "results")
+
+    def check_guide():
+        guide = (root / GUIDE).read_text(encoding="utf-8")
+        assert [line for line in guide.splitlines() if line.startswith("- Reads:")] == [f"- Reads: {CRAI}"]
+        assert len(guide.encode()) <= wire.START_HERE_MAX_BYTES
+
+    check_guide()
+    store.accept_control(root, release["raw_current"], pubkeys=TEST_PUBKEYS)
+    check_guide()
+    (root / REPORT).unlink()
+    verified = store.verify_local(root, pubkeys=TEST_PUBKEYS)
+    check_guide()
+    assert verified["current_labs"] == [CRAI]
+    assert verified["stale_labs"] == sorted([CRAM, retired])
+    assert verified["missing_labs"] == sorted([CRAM, added])
+    assert _state(client)["owned_labs"] == owned and not _state(client)["retained_labs"]
+    assert (root / CRAM).read_bytes() == old and (root / retired).read_bytes() == b"RETIRED"
+
+    _run_sync(client, "--only", "lab")
+    assert (root / CRAM).read_bytes() == new and (root / added).read_bytes() == b"ADDED"
+    assert (root / RETAINED_DIR / CRAM).read_bytes() == old
+    assert (root / RETAINED_DIR / retired).read_bytes() == b"RETIRED"
+    verified = store.verify_local(root, pubkeys=TEST_PUBKEYS)
+    assert verified["current_labs"] == sorted([CRAM, CRAI, added])
+    assert verified["stale_labs"] == verified["missing_labs"] == []
+
+
+def test_verify_distinguishes_optional_reads_from_missing_or_corrupt_installed_files(client):
+    root = client.destination
+    _run_sync(client, "--only", "results")
+    verified = store.verify_local(root, pubkeys=TEST_PUBKEYS)
+    assert verified["current_labs"] == verified["stale_labs"] == []
+    assert verified["missing_labs"] == [CRAM, CRAI]
+    _run_sync(client, "--only", "lab")
+    for rel, damage in ((CRAM, b"X" * len(client.payloads[CRAM])), (CRAI, b"short"), (CRAI, None)):
+        path = root / rel
+        if damage is None:
+            path.unlink()
+            _run_sync(client, "--only", "results")
+            assert rel not in (root / GUIDE).read_text(encoding="utf-8")
+        else:
+            path.write_bytes(damage)
+        with pytest.raises(Refused, match=path.name):
+            store.verify_local(root, pubkeys=TEST_PUBKEYS)
+        path.write_bytes(client.payloads[rel])
 
 
 def test_replaced_and_retired_reads_are_kept_until_prune(client, remote):
