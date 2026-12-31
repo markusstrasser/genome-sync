@@ -358,19 +358,46 @@ _SCHEMA_LINK = f"[{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})"
 
 
 def _active_guide_inputs(
-    root: Path, state: dict[str, Any], pubkeys: dict[str, str] | None,
+    root: Path, state: dict[str, Any], pubkeys: dict[str, str] | None, *, current_manifest_sha256: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """A control refresh can keep older results active while a new release is pending."""
     if state.get("status") != "ACTIVE":
         return None, []
     schema = state.get("active_report_items_schema")
+    owned = state.get("owned_labs") or {}
     if schema is not None:
         require(
             isinstance(schema, str) and schema in wire.ACCEPTED_REPORT_ITEMS_SCHEMAS,
             "corrupt active_report_items_schema in state.json",
         )
-        if not state.get("owned_labs"):
+        if not owned:
             return schema, []
+    # If lab-first sync already installed reads for the current control release while results stay pending,
+    # preserve those installed reads in START_HERE.md instead of filtering them against the older results manifest.
+    if (
+        current_manifest_sha256 is not None
+        and state.get("labs_manifest_sha256") == current_manifest_sha256
+        and isinstance(owned, dict)
+    ):
+        if schema is None:
+            try:
+                _, manifest, _ = wire.verify_manifest(
+                    read(generation_dir(root, state["active_prefix"]) / "manifest.json"),
+                    pubkeys=resolve_pubkeys(pubkeys), expected_donor_id=state["donor_id"],
+                    expected_generation=state["active_generation"], expected_manifest_sha256=state["active_manifest_sha256"],
+                )
+                schema = manifest["report_items_schema"]
+            except (OSError, Refused):
+                schema = wire.REPORT_ITEMS_V2_SCHEMA
+        paths = []
+        for rel, record in owned.items():
+            require(isinstance(record, dict), "corrupt owned_labs record")
+            size = integer(record.get("bytes"), 1)
+            with suppress(OSError):
+                info = (root / rel).stat()
+                if stat.S_ISREG(info.st_mode) and info.st_size == size:
+                    paths.append(rel)
+        return schema, sorted(paths)
     try:
         _, manifest, _ = wire.verify_manifest(
             read(generation_dir(root, state["active_prefix"]) / "manifest.json"),
@@ -522,7 +549,9 @@ def accept_control(
         prior = prior_state or {}
         kept = prior if status == "ACTIVE" else {}
         last_gen, last_plan, last_db = _last_installed(prior_state)
-        active_schema, lab_paths = _active_guide_inputs(root, kept, resolved)
+        active_schema, lab_paths = _active_guide_inputs(
+            root, kept, resolved, current_manifest_sha256=current.get("active_manifest_sha256"),
+        )
         new_state: dict[str, Any] = {
             "schema_version": STATE_SCHEMA,
             "donor_id": donor_id,
@@ -540,6 +569,7 @@ def accept_control(
             "assays": kept.get("assays", []),
             "owned_generations": prior.get("owned_generations", []),
             "owned_labs": prior.get("owned_labs", {}),
+            "labs_manifest_sha256": prior.get("labs_manifest_sha256"),
             "retained_labs": prior.get("retained_labs", {}),
             "owns_survey": bool(prior.get("owns_survey")),
             "unresolved_control": unresolved,
@@ -659,24 +689,27 @@ def lab_records(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return records
 
 
-def _matching_labs(owned: dict[str, Any], desired: dict[str, Any]) -> set[str]:
-    """Ownership survives a results upgrade. Only matching read and index pins belong to this release."""
+def _matching_labs(root: Path, owned: dict[str, Any], desired: dict[str, Any]) -> dict[str, str]:
+    """Map current desired lab paths to owned keys, recognizing case-insensitive respellings on disk."""
     require(isinstance(owned, dict), "corrupt owned_labs in state.json")
-    matching = set()
+    parsed: dict[str, tuple[str, int]] = {}
     for rel, record in owned.items():
         require(isinstance(record, dict), "corrupt owned_labs record")
-        digest = hexdigest(record.get("sha256"))
-        size = integer(record.get("bytes"), 1)
-        if rel in desired and digest == desired[rel]["sha256"] and size == desired[rel]["bytes"]:
-            matching.add(rel)
-    return matching
+        parsed[rel] = (hexdigest(record.get("sha256")), integer(record.get("bytes"), 1))
+    respelled = respelled_labs(root, owned.keys(), desired.keys())
+    matched: dict[str, str] = {}
+    for rel, want in desired.items():
+        owner = rel if rel in parsed else respelled.get(rel)
+        if owner is not None and parsed[owner] == (want["sha256"], want["bytes"]):
+            matched[rel] = owner
+    return matched
 
 
 def _guide_lab_paths(root: Path, state: dict[str, Any], manifest: dict[str, Any]) -> list[str]:
     """Check recorded pins and presence without rehashing whole reads on a control refresh."""
     desired = lab_records(manifest)
     paths = []
-    for rel in _matching_labs(state.get("owned_labs", {}), desired):
+    for rel in _matching_labs(root, state.get("owned_labs", {}), desired):
         with suppress(OSError):
             info = (root / rel).stat()
             if stat.S_ISREG(info.st_mode) and info.st_size == desired[rel]["bytes"]:
@@ -801,7 +834,12 @@ def install_labs(
                 "bytes": (root / rel).stat().st_size,
                 "damaged": observed != expected,
             }
-        installed = {**state, "owned_labs": desired, "retained_labs": retained}
+        installed = {
+            **state,
+            "owned_labs": desired,
+            "labs_manifest_sha256": current.get("active_manifest_sha256"),
+            "retained_labs": retained,
+        }
         if state["status"] == "ACTIVE" and state.get("active_report_items_schema") is None:
             installed["active_report_items_schema"], _ = _active_guide_inputs(root, state, pubkeys)
         # Preflight the budget now. The guide is published only after every verified read is in place.
@@ -910,6 +948,7 @@ def activate_generation(
                 "assays": [assay["assay_id"] for assay in manifest["assays"]],
                 "owned_generations": list(dict.fromkeys((*prior.get("owned_generations", []), prefix))),
                 "owned_labs": prior.get("owned_labs", {}),
+                "labs_manifest_sha256": prior.get("labs_manifest_sha256"),
                 "retained_labs": prior.get("retained_labs", {}),
                 "owns_survey": SURVEY in files,
                 "unresolved_control": None,
@@ -1298,8 +1337,8 @@ def verify_local(
         if entry["logical_path"] in (EVIDENCE_GUIDE, SURVEY, REPORT):
             check(root / entry["logical_path"], entry["sha256"], entry["bytes"])
     owned, desired = state.get("owned_labs"), lab_records(manifest)
-    current = _matching_labs(owned, desired)
-    for rel in sorted(current):
+    matched = _matching_labs(root, owned, desired)
+    for rel in sorted(matched):
         try:
             require((root / rel).is_file(), f"installed lab file missing or not a regular file: {rel}")
             check(root / rel, desired[rel]["sha256"], desired[rel]["bytes"])
@@ -1310,6 +1349,6 @@ def verify_local(
     # A replacement at the same path has both an old owned file and a missing new version.
     return {
         **info, "signed_tables": sorted(tables), "signed_views": sorted(views),
-        "current_labs": sorted(current), "stale_labs": sorted(owned.keys() - current),
-        "missing_labs": sorted(desired.keys() - current),
+        "current_labs": sorted(matched), "stale_labs": sorted(owned.keys() - set(matched.values())),
+        "missing_labs": sorted(desired.keys() - matched.keys()),
     }

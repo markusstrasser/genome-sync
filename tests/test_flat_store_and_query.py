@@ -693,6 +693,35 @@ def test_results_sync_hides_stale_reads_but_lab_sync_can_still_retire_them(clien
     assert verified["stale_labs"] == verified["missing_labs"] == []
 
 
+def test_respelled_lab_recognized_and_hashed_on_case_insensitive_volume(client, remote):
+    root = client.destination
+    _run_sync(client)
+    respelled = CRAM.replace("reads.cram", "Reads.cram")
+    if not ((root / respelled).exists() and os.path.samestat(os.lstat(root / CRAM), os.lstat(root / respelled))):
+        pytest.skip("requires case-insensitive filesystem")
+    publish_generation(remote, generation=2, labs={respelled: ("sr_1", client.payloads[CRAM], client.payloads[CRAI])})
+    _run_sync(client, "--only", "results")
+    assert respelled in (root / GUIDE).read_text(encoding="utf-8")
+    verified = store.verify_local(root, pubkeys=TEST_PUBKEYS)
+    assert verified["current_labs"] == sorted([respelled, respelled + ".crai"]) or respelled in verified["current_labs"]
+    assert CRAM not in verified["stale_labs"] and respelled not in verified["missing_labs"]
+    (root / respelled).write_bytes(b"Z" * len(client.payloads[CRAM]))
+    with pytest.raises(Refused):
+        store.verify_local(root, pubkeys=TEST_PUBKEYS)
+
+
+def test_lab_first_upgrade_survives_cancelled_results_control_refresh(client, remote):
+    root = client.destination
+    _run_sync(client)
+    new_bytes = b"N" * len(client.payloads[CRAM])
+    new_rel = "labs/sr_1/gen2.cram"
+    release = publish_generation(remote, generation=2, labs={new_rel: ("sr_1", new_bytes, None)})
+    _run_sync(client, "--only", "lab")
+    assert new_rel in (root / GUIDE).read_text(encoding="utf-8")
+    store.accept_control(root, release["raw_current"], pubkeys=TEST_PUBKEYS)
+    assert new_rel in (root / GUIDE).read_text(encoding="utf-8")
+
+
 def test_verify_distinguishes_optional_reads_from_missing_or_corrupt_installed_files(client):
     root = client.destination
     _run_sync(client, "--only", "results")
