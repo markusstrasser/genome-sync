@@ -926,7 +926,8 @@ def _verify_signed_view_plan(db: Any, target_catalog: str, prefix: str, view_nam
 
 
 def verify_optimizer_guard(db: Any) -> frozenset[str]:
-    row = db.execute("SELECT current_setting('disabled_optimizers')").fetchone()
+    rows = db.execute("SELECT current_setting('disabled_optimizers')").fetchall()
+    row = rows[0] if rows else None
     opts = frozenset(part.strip() for part in str(row[0] if row else "").split(",") if part.strip())
     _require(REQUIRED_DISABLED_OPTIMIZERS <= opts, "DuckDB optimizer guard not active")
     return opts
@@ -972,7 +973,7 @@ def _scratch_print_views(
     """D12: recreate empty signed table schemas + pinned CREATE VIEWs on caller-supplied scratch DB."""
     _require(scratch_db is not None, "signed view DDL mismatch and no scratch_db provided for cross-version verification")
     verify_optimizer_guard(scratch_db)
-    scat = str(scratch_db.execute("SELECT current_database()").fetchone()[0])
+    scat = str(scratch_db.execute("SELECT current_database()").fetchall()[0][0])
     existing = scratch_db.execute(
         "SELECT table_name FROM duckdb_tables() WHERE database_name = ? AND schema_name = 'main' AND NOT internal "
         "UNION ALL SELECT view_name FROM duckdb_views() WHERE database_name = ? AND schema_name = 'main' AND NOT internal",
@@ -1026,7 +1027,7 @@ def verify_signed_database(
     signed_names = frozenset(expected_tables)
 
     verify_optimizer_guard(db)
-    target_catalog = str(catalog if catalog is not None else db.execute("SELECT current_database()").fetchone()[0])
+    target_catalog = str(catalog if catalog is not None else db.execute("SELECT current_database()").fetchall()[0][0])
     schemas = {r[0] for r in db.execute("SELECT schema_name FROM duckdb_schemas() WHERE database_name = ?", [target_catalog]).fetchall()}
     _require(schemas == {"main"}, f"unexpected schema in genome.duckdb: {sorted(schemas - {'main'})}")
 
@@ -1401,6 +1402,8 @@ def render_active_start_here(
             "SELECT * FROM coverage_at('chr6', 26092913, 26092913);\n"
             "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
             "SELECT * FROM domain_assessment_state;\n"
+            "SELECT * FROM capability_status;\n"
+            "SELECT * FROM capability_status WHERE state != 'assessed';\n"
             "SELECT * FROM blind_loci;\n"
             "SELECT * FROM unavailable_sources;\n"
             "SELECT * FROM key_positions;\n"
