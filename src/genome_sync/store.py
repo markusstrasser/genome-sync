@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -353,7 +354,30 @@ def _bullet(label: str, text: str, limit: int = 160) -> str:
 _SCHEMA_LINK = f"[{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})"
 
 
-def render_start_here(current: dict[str, Any], state: dict[str, Any]) -> str:
+def _active_report_items_schema(root: Path, state: dict[str, Any]) -> str:
+    """Return the active generation's report_items_schema, reading manifest.json for pre-v3 state files."""
+    if (schema := state.get("active_report_items_schema")) is not None:
+        require(
+            isinstance(schema, str) and schema in wire.ACCEPTED_REPORT_ITEMS_SCHEMAS,
+            "corrupt active_report_items_schema in state.json",
+        )
+        return schema
+    prefix, manifest_sha = state.get("active_prefix"), state.get("active_manifest_sha256")
+    if prefix and manifest_sha:
+        with suppress(OSError, Refused, ValueError):
+            envelope = decode(read(generation_dir(root, prefix) / "manifest.json", manifest_sha))
+            if isinstance(envelope, dict) and type(envelope.get("payload_b64")) is str:
+                payload = decode(base64.b64decode(envelope["payload_b64"].encode("ascii"), validate=True))
+                return wire.validate_manifest(payload)["report_items_schema"]
+    return wire.REPORT_ITEMS_V2_SCHEMA
+
+
+def render_start_here(
+    current: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    report_items_schema: str | None = None,
+) -> str:
     """Render START_HERE.md for the committed or proposed state."""
     notices = current["notices"]
     if state["status"] == "WITHDRAWN":
@@ -383,10 +407,12 @@ def render_start_here(current: dict[str, Any], state: dict[str, Any]) -> str:
         )
     else:
         folder = f"{GENERATIONS_DIR}/{state['active_prefix']}"
+        schema = report_items_schema if report_items_schema is not None else state.get("active_report_items_schema")
         return wire.render_active_start_here(
             db_rel=f"{folder}/{DB}", report_name=REPORT, items_rel=f"{folder}/report_items.json",
             evidence_guide=EVIDENCE_GUIDE, assays=state["assays"], lab_paths=list(state["owned_labs"]),
             notices=notices,
+            report_items_schema=wire.REPORT_ITEMS_SCHEMA if schema is None else schema,
         )
     require(len(text.encode()) <= wire.START_HERE_MAX_BYTES, f"START_HERE.md exceeded its {wire.START_HERE_MAX_BYTES}-byte budget")
     return text
@@ -484,6 +510,7 @@ def accept_control(
         prior = prior_state or {}
         kept = prior if status == "ACTIVE" else {}
         last_gen, last_plan, last_db = _last_installed(prior_state)
+        active_schema = _active_report_items_schema(root, kept) if status == "ACTIVE" else None
         new_state: dict[str, Any] = {
             "schema_version": STATE_SCHEMA,
             "donor_id": donor_id,
@@ -494,6 +521,7 @@ def accept_control(
                 name: kept.get(name)
                 for name in ("active_generation", "active_manifest_sha256", "active_prefix", "active_plan_sha256", "active_db_sha256")
             },
+            "active_report_items_schema": active_schema,
             "last_active_generation": last_gen,
             "last_active_plan_sha256": last_plan,
             "last_active_db_sha256": last_db,
@@ -736,7 +764,10 @@ def install_labs(
                 "bytes": (root / rel).stat().st_size,
                 "damaged": observed != expected,
             }
+        active_schema = _active_report_items_schema(root, state) if state["status"] == "ACTIVE" else None
         installed = {**state, "owned_labs": desired, "retained_labs": retained}
+        if active_schema is not None:
+            installed["active_report_items_schema"] = active_schema
         guide_text = render_start_here(current, installed)  # A budget error must come before the first move.
         _save_state(root, {**state, "retained_labs": retained})
 
@@ -835,6 +866,7 @@ def activate_generation(
                 "active_prefix": prefix,
                 "active_plan_sha256": plan_sha,
                 "active_db_sha256": db_sha,
+                "active_report_items_schema": manifest["report_items_schema"],
                 "last_active_generation": active_gen,
                 "last_active_plan_sha256": plan_sha,
                 "last_active_db_sha256": db_sha,
@@ -1172,7 +1204,12 @@ def _check_control_and_manifest(
                     if floor is not None:
                         wire.check_current_transition(current, raw_current, floor=floor)
                         wire.check_manifest_withdrawal_floor(manifest, floor)
-                    _publish_root(root, manifest, gen_dir, render_start_here(current, state))
+                    _publish_root(
+                        root,
+                        manifest,
+                        gen_dir,
+                        render_start_here(current, state, report_items_schema=manifest["report_items_schema"]),
+                    )
     return {
         "donor_id": donor_id,
         "status": state["status"],

@@ -1371,43 +1371,80 @@ def verify_report_items(
 def render_active_start_here(
     *, db_rel: str, report_name: str, items_rel: str, evidence_guide: str,
     assays: Sequence[str], lab_paths: Sequence[str], notices: Sequence[Mapping[str, Any]] = (),
+    report_items_schema: str = REPORT_ITEMS_SCHEMA,
 ) -> str:
     """Render the active folder guide. Only notice previews and example paths may give way to the rules."""
+    _require(
+        isinstance(report_items_schema, str) and report_items_schema in ACCEPTED_REPORT_ITEMS_SCHEMAS,
+        "unsupported report_items_schema",
+    )
     for path in (db_rel, report_name, items_rel, evidence_guide, *assays, *lab_paths):
         _require(_text(path), "invalid START_HERE.md path or assay")
-    intro = (
-        "# Genome folder (GRCh38)\n\n"
-        f"Precedence: `{DATABASE}` is the sole authoritative scientific store. "
-        f"`{report_name}` is a thin deterministic summary derived from it. "
-        f"If anything seems incomplete, query `{DATABASE}`.\n\n"
-        f"[{evidence_guide}]({evidence_guide}) · `{items_rel}`\n"
-    )
-    rules = (
+    query_header = (
         f"\n## Query `{db_rel}`\n\n"
         "Send one SELECT on stdin to `genome-sync query .` (offline — checks local withdrawals). Sync for updates.\n\n"
         f"For direct DuckDB access, open read-only and run `SET disabled_optimizers='{FAULTY_DUCKDB_OPTIMIZERS}';` first.\n\n"
-        "```sql\n"
-        "SELECT * FROM gene_dossier('HFE');\n"
-        "SELECT * FROM medication_dossier('clopidogrel');\n"
-        "SELECT * FROM coverage_at('chr6', 26092913, 26092913);\n"
-        "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
-        "SELECT * FROM domain_assessment_state;\n"
-        "SELECT * FROM blind_loci;\n"
-        "SELECT * FROM unavailable_sources;\n"
-        "SELECT * FROM key_positions;\n"
-        "```\n\n"
-        "1. Use `SELECT *` on front-door views. Mandatory warnings appear in `status`/`result_summary` "
-        "and `caveat`/`trap_warning`. Filter on `claim_status = 'value'` (`status = 'value'` on signed "
-        "`claims`). Never drop `[WARNING: ...]` rows.\n"
-        "2. Only `evidence_tier = 'signed_claim'`, `claim_status = 'value'`, `is_withdrawn = false` "
-        "is signed. Unsigned leads never override refused or withdrawn claims.\n"
-        "3. Check `domain_assessment_state`. `not_assessed`, `refused`, `uncovered`, `withdrawn`, `missing`, "
-        "`NULL`, or 0 rows is NEVER negative. `assessed_negative` requires complete coverage.\n"
-        "4. Never pick a winner on `assays_differ`. Assay agreement != clinical confirmation. "
-        "Actionable positives need clinical lab confirmation.\n"
-        "5. Screens check coding/splice targets only. Family history keeps its weight.\n"
-        "6. `labs/<assay>/` is unsigned. `survey.md` is self-reported.\n"
     )
+    if report_items_schema == REPORT_ITEMS_V3_SCHEMA:
+        intro = (
+            "# Genome folder (GRCh38)\n\n"
+            f"Precedence: `{DATABASE}` is the sole authoritative scientific store. "
+            f"`{report_name}` is a thin deterministic summary derived from it. "
+            f"If anything seems incomplete, query `{DATABASE}`.\n\n"
+            f"[{evidence_guide}]({evidence_guide}) · `{items_rel}`\n"
+        )
+        rules = (
+            query_header
+            + "```sql\n"
+            "SELECT * FROM gene_dossier('HFE');\n"
+            "SELECT * FROM medication_dossier('clopidogrel');\n"
+            "SELECT * FROM coverage_at('chr6', 26092913, 26092913);\n"
+            "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
+            "SELECT * FROM domain_assessment_state;\n"
+            "SELECT * FROM blind_loci;\n"
+            "SELECT * FROM unavailable_sources;\n"
+            "SELECT * FROM key_positions;\n"
+            "```\n\n"
+            "1. Use `SELECT *` on front-door views. Mandatory warnings appear in `status`/`result_summary` "
+            "and `caveat`/`trap_warning`. Filter on `claim_status = 'value'` (`status = 'value'` on signed "
+            "`claims`). Never drop `[WARNING: ...]` rows.\n"
+            "2. Only `evidence_tier = 'signed_claim'`, `claim_status = 'value'`, `is_withdrawn = false` "
+            "is signed. Unsigned leads never override refused or withdrawn claims.\n"
+            "3. Check `domain_assessment_state`. `not_assessed`, `refused`, `uncovered`, `withdrawn`, `missing`, "
+            "`NULL`, or 0 rows is NEVER negative. `assessed_negative` requires complete coverage.\n"
+            "4. Never pick a winner on `assays_differ`. Assay agreement != clinical confirmation. "
+            "Actionable positives need clinical lab confirmation.\n"
+            "5. Screens check coding/splice targets only. Family history keeps its weight.\n"
+            "6. `labs/<assay>/` is unsigned. `survey.md` is self-reported.\n"
+        )
+    else:
+        intro = (
+            "# Genome folder (GRCh38)\n\n"
+            f"Precedence: If `{report_name}` prose disagrees with a live row's `status`, `is_withdrawn`, "
+            f"`caveat`, or `trap_warning` in `{DATABASE}`, follow the database row and flag the conflict.\n\n"
+            f"[{evidence_guide}]({evidence_guide}) · `{items_rel}`\n"
+        )
+        rules = (
+            query_header
+            + "```sql\n"
+            "SELECT * FROM gene_dossier('HFE');\n"
+            "SELECT * FROM medication_dossier('clopidogrel');\n"
+            "SELECT * FROM coverage_at('chr6', 26092913, 26092913);\n"
+            "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
+            "SELECT * FROM key_positions WHERE gene = 'CYP2C19';\n"
+            "SELECT * FROM unavailable_sources;\n"
+            "```\n\n"
+            "1. Read every row field: `evidence_tier`, `status`, `reason`, `callable_status`, "
+            "`caveat`, `trap_warning`, `assay_agreement`.\n"
+            "2. Only `evidence_tier = 'signed_claim'`, `status = 'value'`, `is_withdrawn = false` "
+            "is signed. Unsigned rows never override refused or withdrawn claims.\n"
+            "3. `refused`, `uncovered`, `withdrawn`, `missing`, `NULL`, or 0 rows is NEVER negative.\n"
+            "4. Never pick a winner on `assays_differ`. Assay agreement != clinical confirmation. "
+            "Actionable positives need clinical lab confirmation.\n"
+            "5. Screens check coding/splice targets only (miss >=50 bp SVs, deep introns, paralogs, "
+            "unscreened genes). Family history keeps its weight.\n"
+            "6. Quote freshness warnings. `labs/<assay>/` is unsigned. `survey.md` is self-reported.\n"
+        )
     roster = f"- Assays: {', '.join(sorted(assays)[:4])}\n" if assays else ""
     reads = f"- Reads: {', '.join(sorted(lab_paths)[:2])}\n" if lab_paths else ""
     ordered = sorted(notices, key=lambda n: n["severity"] != "warning")

@@ -53,7 +53,7 @@ An external anti-rollback floor is maintained outside the synced folder at `~/.l
 
 - Signed Ed25519 envelopes (`delivery-wire-v1/envelope`) with domain separation (`genome-sync/current/v1`, `genome-sync/manifest/v1`), pinned operator keys, and explicit rejection of small-order/non-canonical points and signatures.
 - Monotonic `CURRENT.json` (`delivery-wire-v1/current`) with strict `control_seq` conflict detection, non-decreasing `minimum_generation`/`withdrawn_generations`, and permanent `(generation, manifest_sha256)` binding.
-- Signed `manifest.json` (`delivery-wire-v1/manifest`) binding `genome.duckdb`, `report_items.json` (`report-items/v2`), `donor_report.txt`, optional `changes.json` (`donor-changes/v1`), `labs[]`, `manifest_signed_tables`, and `manifest_signed_views` (flat `main` schema, exact normalized DDL, canonical `WITH _guard AS MATERIALIZED` optimizer guard, and structural `EXPLAIN (FORMAT JSON)` verification).
+- Signed `manifest.json` (`delivery-wire-v1/manifest`) binding `genome.duckdb`, `report_items.json` (`report-items/v2` or `report-items/v3`), `donor_report.txt`, optional `changes.json` (`donor-changes/v1`), `labs[]`, `manifest_signed_tables`, and `manifest_signed_views` (flat `main` schema, exact normalized DDL, canonical `WITH _guard AS MATERIALIZED` optimizer guard, and structural `EXPLAIN (FORMAT JSON)` verification).
 
 ## Development
 

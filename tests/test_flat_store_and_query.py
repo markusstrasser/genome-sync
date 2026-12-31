@@ -292,6 +292,10 @@ def test_v2_upgrade_to_v3_then_interrupted_withdrawal_and_replacement(client, re
     _run_sync(client)
     assert store.verify_local(root, pubkeys=TEST_PUBKEYS)["generation"] == 1
     assert (root / "survey.md").read_bytes() == files["survey.md"]
+    v2_guide = (root / GUIDE).read_text(encoding="utf-8")
+    assert len(v2_guide.encode()) <= wire.START_HERE_MAX_BYTES and "status = 'value'" in v2_guide
+    for v3_only in ("domain_assessment_state", "claim_status", "thin deterministic summary"):
+        assert v3_only not in v2_guide
     log = tmp_path / "downloads"
     notices = [{"notice_id": "1", "severity": "warning", "text": "Check for updates."}]
     second = publish_generation(remote, generation=2, assays=assays, labs=labs, extra_files=files, cas=True,
@@ -434,11 +438,61 @@ def test_the_guide_fits_its_budget():
     assert "pacbio_hifi_revio_01" in quiet and "## Notices" not in quiet
 
 
+def test_active_guide_follows_manifest_schema_across_v2_and_v3(client, remote):
+    """Gen 1 v2 renders a v2-only guide (including on pre-v3 state.json and pending v3 upgrades), then switches on Gen 2 v3."""
+    root = client.destination
+    v1 = publish_generation(remote, report_schema=wire.REPORT_ITEMS_V2_SCHEMA, labs={
+        CRAM: ("sr_1", client.payloads[CRAM], client.payloads[CRAI]),
+    })
+    _run_sync(client)
+    assert _state(client)["active_report_items_schema"] == wire.REPORT_ITEMS_V2_SCHEMA
+
+    def assert_v2_guide(text: str) -> None:
+        assert len(text.encode()) <= wire.START_HERE_MAX_BYTES and "status = 'value'" in text
+        for v3_only in ("domain_assessment_state", "claim_status", "thin deterministic summary"):
+            assert v3_only not in text
+
+    assert_v2_guide((root / GUIDE).read_text(encoding="utf-8"))
+
+    # Simulate a Gen 1 v2 folder installed by an older wheel (no active_report_items_schema in state.json).
+    legacy_state = {k: v for k, v in _state(client).items() if k != "active_report_items_schema"}
+    store.put(store.state_path(root), encode(legacy_state))
+    (root / REPORT).unlink()
+    store.check_currency(root, pubkeys=TEST_PUBKEYS)
+    assert (root / REPORT).is_file()
+    assert_v2_guide((root / GUIDE).read_text(encoding="utf-8"))
+    notice = {"notice_id": "n1", "severity": "warning", "text": "Stay on v2 guide"}
+    store.accept_control(root, sign_current(control_seq=2, active=(1, v1["manifest_sha256"]), notices=[notice]), pubkeys=TEST_PUBKEYS)
+    after_notice = (root / GUIDE).read_text(encoding="utf-8")
+    assert_v2_guide(after_notice)
+    assert "Stay on v2 guide" in after_notice and _state(client)["active_report_items_schema"] == wire.REPORT_ITEMS_V2_SCHEMA
+
+    # Interrupted Gen 2 v3 upgrade and `--only lab` while v2 stays ACTIVE must keep the v2 guide.
+    publish_generation(remote, generation=2, control_seq=3, report_schema=wire.REPORT_ITEMS_V3_SCHEMA, labs={
+        CRAM: ("sr_1", b"UPDATED-READS", client.payloads[CRAI]),
+    })
+    _run_sync(client, "--only", "results", env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "donor_report.txt"}, ok=False)
+    assert _state(client)["status"] == "ACTIVE" and _state(client)["active_generation"] == 1
+    assert_v2_guide((root / GUIDE).read_text(encoding="utf-8"))
+    store.put(store.state_path(root), encode({k: v for k, v in _state(client).items() if k != "active_report_items_schema"}))
+    _run_sync(client, "--only", "lab")
+    assert_v2_guide((root / GUIDE).read_text(encoding="utf-8"))
+
+    # Upgrading to Gen 2 v3 switches START_HERE.md to the B4 v3 guide.
+    _run_sync(client, "--only", "results")
+    assert _state(client)["active_generation"] == 2
+    assert _state(client)["active_report_items_schema"] == wire.REPORT_ITEMS_V3_SCHEMA
+    v3_guide = (root / GUIDE).read_text(encoding="utf-8")
+    assert len(v3_guide.encode()) <= wire.START_HERE_MAX_BYTES
+    for v3_part in ("domain_assessment_state", "claim_status = 'value'", "thin deterministic summary"):
+        assert v3_part in v3_guide
+
+
 def test_active_guide_rules_and_utf8_budget():
-    def render(prefix: str) -> str:
+    def render(prefix: str, *, schema: str = wire.REPORT_ITEMS_V3_SCHEMA) -> str:
         return wire.render_active_start_here(
             db_rel=prefix + DB, report_name=REPORT, items_rel="report_items.json",
-            evidence_guide=EVIDENCE_GUIDE, assays=[], lab_paths=[],
+            evidence_guide=EVIDENCE_GUIDE, assays=[], lab_paths=[], report_items_schema=schema,
         )
 
     guide = render("")
@@ -458,11 +512,18 @@ def test_active_guide_rules_and_utf8_budget():
         "Family history keeps its weight", "`labs/<assay>/` is unsigned", "`survey.md` is self-reported",
     ):
         assert rule in guide
-    remaining = 2048 - len(guide.encode())
-    prefix = "é" * (remaining // 2) + "a" * (remaining % 2)
-    assert len(render(prefix).encode()) == wire.START_HERE_MAX_BYTES == 2048
-    with pytest.raises(Refused, match="2048-byte budget"):
-        render(prefix + "a")
+    v2_guide = render("", schema=wire.REPORT_ITEMS_V2_SCHEMA)
+    assert "status = 'value'" in v2_guide and "key_positions WHERE gene = 'CYP2C19';" in v2_guide
+    for forbidden in ("domain_assessment_state", "claim_status", "thin deterministic summary"):
+        assert forbidden not in v2_guide
+    with pytest.raises(Refused, match="unsupported report_items_schema"):
+        render("", schema="report-items/v4")
+    for schema, base in ((wire.REPORT_ITEMS_V3_SCHEMA, guide), (wire.REPORT_ITEMS_V2_SCHEMA, v2_guide)):
+        remaining = 2048 - len(base.encode())
+        prefix = "é" * (remaining // 2) + "a" * (remaining % 2)
+        assert len(render(prefix, schema=schema).encode()) == wire.START_HERE_MAX_BYTES == 2048
+        with pytest.raises(Refused, match="2048-byte budget"):
+            render(prefix + "a", schema=schema)
 
 
 def test_changes_must_match_the_installed_release_and_are_shown_once(client, remote, tmp_path, capsys):
