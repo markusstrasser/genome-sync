@@ -17,4 +17,5 @@ export UV_OFFLINE=1
 uv run --no-sync python3 scripts/build_package.py
 uv run --no-sync python3 -m pytest -o addopts= -q -n 3 --dist worksteal --tb=short --durations=5 \
   tests/test_delivery_wire_v1.py tests/test_flat_store_and_query.py \
-  tests/test_invites.py tests/test_cli.py tests/test_sync.py tests/test_platforms.py
+  tests/test_invites.py tests/test_cli.py tests/test_sync.py tests/test_platforms.py \
+  tests/test_two_recipient_trust.py

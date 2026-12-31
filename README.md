@@ -27,7 +27,7 @@ Your access is a B2 key that can only read your own delivery. It is saved with t
   - Exit `3`: cryptographic, anti-rollback, integrity, or withdrawal hold (`QUERY WITHHELD`).
 - `genome-sync local {verify,gc,status} <folder> [--prune]` — offline verification, generation/attic reclamation, and local state inspection. `gc` and `sync` exit `1` and name the files if a withdrawn or replaced file cannot be deleted. The withdrawal is already recorded then, and the next run tries again. `gc` also deletes the staged results and partial downloads of an interrupted sync, so it refuses to run during a sync. On Windows, close any program that has `genome.duckdb` open.
 - `genome-sync doctor` — offline check of the configuration, folder, DuckDB and B2 library.
-- `genome-sync invite --pubkeys @operator-keys.json [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation carrying pinned operator public keys.
+- `genome-sync invite --pubkeys @operator-keys.json [--hours 24|72|120]` — operator command to issue a time-limited encrypted invitation carrying the unified operator publisher keys (`{key_id: pubkey_hex}`, supporting monotonic key rotation). Release packages built with `scripts/build_package.py --pubkeys` embed `operator-keys.json` (`PINNED_OPERATOR_KEYS`) and fail closed during `genome-sync activate` if an invitation carries keys outside the pinned map, so one packaged installer serves multiple distinct recipients under a single operator publisher identity.
 
 For a one-off or recovery run, set `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_KEY`. Alone they replace the saved access for that run. With `genome-sync sync --dest <folder> <delivery-id>` no saved setup is needed. Neither form saves anything.
 
@@ -46,6 +46,13 @@ For a one-off or recovery run, set `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_K
 ```
 
 An external anti-rollback floor is maintained outside the synced folder at `~/.local/state/genome-sync/floors/<sha256(donor_id)>.json` (respecting `XDG_STATE_HOME`) to detect folder rollbacks and Time Machine restores.
+
+## Optional Unsealed Read Verification (`genome-engine`)
+
+Original files in `labs/<assay>/` (aligned CRAM/BAM or unaligned HiFi movie BAMs) are unsigned. When `genome-engine` is available locally, read-level spot checks use:
+
+- `python -m engine.reads.donor_cli --donor-dir <donor-folder> --fasta <GRCh38.fa> --kind allele|reference|phase|mosaic|sentinel --allele <chr:pos:ref:alt>` — fast manifest-pinned custody (`engine.reads.fast_custody`) over `labs/<assay>/`; `--kind sentinel` runs `engine.reads.kmer_sentinel` over unmapped, low-MAPQ, and false-duplication reads. Every output stamps `unsealed_observation=True` and `cannot_override_signed_claim=True`.
+- `python -m engine.ingest.late_fusion` — operator-side paired HiFi+SR DeepVariant PL late-fusion VCF tool (separate from signed `genome.duckdb` deliveries).
 
 ## Wire Contract (`genome_sync.wire`)
 

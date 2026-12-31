@@ -1411,8 +1411,8 @@ def render_active_start_here(
         _require(_text(path), "invalid START_HERE.md path or assay")
     query_header = (
         f"\n## Query `{db_rel}`\n\n"
-        "Send one SELECT on stdin to `genome-sync query .` (offline — checks local withdrawals). Sync for updates.\n\n"
-        f"For direct DuckDB access, open read-only and run `SET disabled_optimizers='{FAULTY_DUCKDB_OPTIMIZERS}';` first.\n\n"
+        "Pipe SELECT to `genome-sync query .` (offline — checks local withdrawals). Sync for updates.\n\n"
+        f"Direct DuckDB: read-only, run `SET disabled_optimizers='{FAULTY_DUCKDB_OPTIMIZERS}';`.\n\n"
     )
     if report_items_schema == REPORT_ITEMS_V3_SCHEMA:
         intro = (
@@ -1435,7 +1435,7 @@ def render_active_start_here(
             "SELECT * FROM unavailable_sources;\n"
             "SELECT * FROM key_positions;\n"
             "```\n\n"
-            "1. Use `SELECT *` on front-door views. Mandatory warnings appear in `status`/`result_summary` "
+            "1. Use `SELECT *` on front-door views; warnings are in `status`/`result_summary` "
             "and `caveat`/`trap_warning`. Filter on `claim_status = 'value'` (`status = 'value'` on signed "
             "`claims`). Never drop `[WARNING: ...]` rows.\n"
             "2. Only `evidence_tier = 'signed_claim'`, `claim_status = 'value'`, `is_withdrawn = false` "
@@ -1445,7 +1445,7 @@ def render_active_start_here(
             "4. Never pick a winner on `assays_differ`. Assay agreement != clinical confirmation. "
             "Actionable positives need clinical lab confirmation.\n"
             "5. Screens check coding/splice targets only. Family history keeps its weight.\n"
-            "6. `labs/<assay>/` is unsigned. `survey.md` is self-reported.\n"
+            "6. `labs/<assay>/` is unsigned (`donor_cli` / `kmer_sentinel` in `EVIDENCE.md`). `survey.md` is self-reported.\n"
         )
     else:
         intro = (

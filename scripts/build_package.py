@@ -75,7 +75,8 @@ def stage(work, revision, pubkeys=None):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "direct_url.json", "_virtualenv.*"))
     module = site / "genome_sync"
     (module / "revision").write_text(revision + "\n")
-    if pubkeys:
+    if pubkeys is not None:
+        wire.validate_pubkeys(pubkeys)
         (module / store.OPERATOR_KEYS_FILE).write_text(json.dumps(pubkeys, sort_keys=True))
     interpreter = os.path.relpath(python, (payload / BIN).parent)
     launcher(payload / BIN, f'"$here/{interpreter}" -I -c '

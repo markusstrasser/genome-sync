@@ -21,8 +21,9 @@ from . import config, storage, store
 from .storage import Refused, advice, require
 
 # Donors track `released`, never `main`. `main` is a candidate branch: a commit only
-# reaches a donor once `just donor-client-release` (in the genomics repo) has run both
-# this package's suite and the producer-consumer contract suite against it.
+# reaches `released` once both this package's suite and `genome-engine`'s producer-consumer
+# contract suite pass against the pinned commit in `reference/genome_sync_pin.json` (and
+# `scripts/release.py publish` refuses to publish if `released` lags that pin).
 # Rollback is `git branch -f released <good-sha>`, with no new code.
 SOURCE = "git+https://github.com/markusstrasser/genome-sync@released"
 DISABLE_VARIABLE = "GENOME_SYNC_NO_SELF_UPDATE"
@@ -303,6 +304,8 @@ def _activate(arguments: list[str]) -> None:
         ) from exc
     if grant.pubkeys is None:
         store.resolve_pubkeys()  # A renewal keeps the enrolled keys. A first setup needs some.
+    else:
+        store.check_activation_pubkeys(grant.pubkeys)
 
     destination = args.dest
     if destination is None:

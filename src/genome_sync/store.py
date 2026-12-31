@@ -89,8 +89,21 @@ def _pubkeys(parsed: dict[str, str]) -> dict[str, str]:
     return dict(parsed)
 
 
+def check_activation_pubkeys(pubkeys: dict[str, str]) -> dict[str, str]:
+    """Validate invitation pubkeys and fail closed if packaged PINNED_OPERATOR_KEYS disagrees."""
+    checked = _pubkeys(pubkeys)
+    if PINNED_OPERATOR_KEYS:
+        pinned = _pubkeys(PINNED_OPERATOR_KEYS)
+        require(
+            checked.items() <= pinned.items(),
+            "invitation operator keys do not match this release package's pinned operator keys",
+        )
+    return checked
+
+
 def save_enrolled_pubkeys(pubkeys: dict[str, str]) -> None:
-    put((config.folder() / OPERATOR_KEYS_FILE).resolve(), encode(_pubkeys(pubkeys)))
+    checked = check_activation_pubkeys(pubkeys)
+    put((config.folder() / OPERATOR_KEYS_FILE).resolve(), encode(checked))
 
 
 def resolve_pubkeys(pubkeys: dict[str, str] | None = None) -> dict[str, str]:
@@ -114,7 +127,16 @@ DEFAULT_EVIDENCE_MD = (
     "# Evidence & Schema Reference\n\n"
     "All tables and views live in the flat `main` schema of `generations/<prefix>/genome.duckdb`.\n"
     "Only `evidence_tier = 'signed_claim'` rows (`status = 'value'`, `is_withdrawn = false`) are signed.\n"
-    "Set `disabled_optimizers='statistics_propagation,common_subplan'` before querying views directly.\n"
+    "Set `disabled_optimizers='statistics_propagation,common_subplan'` before querying views directly.\n\n"
+    "## Unsealed Read Verification & Fusion Tools\n\n"
+    "- `labs/<assay>/` holds unsigned original lab alignments or unaligned HiFi movie BAMs.\n"
+    "- To inspect read support locally (with `genome-engine` installed), run "
+    "`python -m engine.reads.donor_cli --donor-dir . --fasta <GRCh38.fa> --kind allele|reference|phase|mosaic|sentinel --allele <chr:pos:ref:alt>` "
+    "(`fast_custody` verifies manifest pins; `--kind sentinel` runs `kmer_sentinel` across unmapped, low-MAPQ, and false-duplication reads).\n"
+    "- Every `donor_cli` / `kmer_sentinel` verdict is stamped `unsealed_observation=True` and "
+    "`cannot_override_signed_claim=True`; agreement between assays in duplicated sequence is not confirmation.\n"
+    "- Paired HiFi+SR genotype-likelihood late fusion (`python -m engine.ingest.late_fusion`) is a separate "
+    "operator/benchmark VCF tool that never replaces signed `genome.duckdb` claims.\n"
 )
 
 

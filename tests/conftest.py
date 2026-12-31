@@ -492,8 +492,10 @@ def publish_withdrawal(
     withdrawn_generations: list[dict[str, Any]],
     minimum_generation: int,
     notices: list[dict[str, Any]] | None = None,
+    key_id: str = TEST_BACKUP_KEY_ID,
+    seed: bytes = TEST_BACKUP_SEED,
 ) -> bytes:
-    """Publish a `CURRENT.json` without an active generation, signed with the backup key."""
+    """Publish a `CURRENT.json` without an active generation, signed with the requested key."""
     if notices is None:
         text = "Prior generation withdrawn pending recompilation."
         notices = [{"notice_id": f"wd-{control_seq}", "severity": "withdrawn", "text": text}]
@@ -503,8 +505,8 @@ def publish_withdrawal(
         minimum_generation=minimum_generation,
         withdrawn_generations=withdrawn_generations,
         notices=notices,
-        key_id=TEST_BACKUP_KEY_ID,
-        seed=TEST_BACKUP_SEED,
+        key_id=key_id,
+        seed=seed,
     )
     (remote_root / donor).mkdir(parents=True, exist_ok=True)
     (remote_root / donor / "CURRENT.json").write_bytes(raw_current)
