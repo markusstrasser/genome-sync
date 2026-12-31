@@ -721,6 +721,28 @@ def test_lab_first_upgrade_survives_cancelled_results_control_refresh(client, re
     store.accept_control(root, release["raw_current"], pubkeys=TEST_PUBKEYS)
     assert new_rel in (root / GUIDE).read_text(encoding="utf-8")
 
+    # Opus R1 #1: verify_local hashes the installed gen 2 reads against state.labs_manifest_sha256.
+    verified = store.verify_local(root, pubkeys=TEST_PUBKEYS)
+    assert verified["current_labs"] == [new_rel]
+    assert verified["stale_labs"] == [] and verified["missing_labs"] == []
+
+    # Opus R1 #3: root repair preserves pending lab-first reads in START_HERE.md.
+    (root / REPORT).unlink()
+    store.check_currency(root, pubkeys=TEST_PUBKEYS)
+    assert new_rel in (root / GUIDE).read_text(encoding="utf-8")
+
+    # Opus R1 #1 negative control: damaged gen 2 reads fail local verify.
+    (root / new_rel).write_bytes(b"X" * len(new_bytes))
+    with pytest.raises(Refused, match="gen2.cram"):
+        store.verify_local(root, pubkeys=TEST_PUBKEYS)
+
+    # Opus R1 #2: strict_open SQL queries verify results+DB without failing on moved/damaged lab files.
+    result = query.run_query(root, "SELECT 1 AS n", pubkeys=TEST_PUBKEYS, strict_open=True)
+    assert result.rows == [{"n": 1}]
+    (root / new_rel).unlink()
+    result2 = query.run_query(root, "SELECT 1 AS n", pubkeys=TEST_PUBKEYS, strict_open=True)
+    assert result2.rows == [{"n": 1}]
+
 
 def test_verify_distinguishes_optional_reads_from_missing_or_corrupt_installed_files(client):
     root = client.destination

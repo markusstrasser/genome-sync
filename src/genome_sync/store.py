@@ -1280,13 +1280,16 @@ def _check_control_and_manifest(
                     if floor is not None:
                         wire.check_current_transition(current, raw_current, floor=floor)
                         wire.check_manifest_withdrawal_floor(manifest, floor)
+                    _, lab_paths = _active_guide_inputs(
+                        root, state, pubkeys, current_manifest_sha256=current.get("active_manifest_sha256"),
+                    )
                     _publish_root(
                         root,
                         manifest,
                         gen_dir,
                         render_start_here(
                             current, state, report_items_schema=manifest["report_items_schema"],
-                            lab_paths=_guide_lab_paths(root, state, manifest),
+                            lab_paths=lab_paths,
                         ),
                     )
     return {
@@ -1303,7 +1306,7 @@ def _check_control_and_manifest(
         "checked_at": state["checked_at"],
         "db_path": str(gen_dir / DB),
         "update_available": update_available,
-    }, manifest, state
+    }, manifest, state, current
 
 
 def check_currency(
@@ -1314,7 +1317,7 @@ def check_currency(
 ) -> dict[str, Any]:
     """The check before a default `query`: currency, floor, manifest and file sizes, without whole-file hashing."""
     root = root.resolve()
-    info, manifest, _ = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+    info, manifest, _, _ = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
     sizes = {entry["logical_path"]: entry["bytes"] for entry in manifest["files"]}
     for path in (Path(info["db_path"]), root / REPORT):
         require(path.is_file() and path.stat().st_size == sizes[path.name], f"{path.name} missing or size mismatch")
@@ -1326,17 +1329,34 @@ def verify_local(
     *,
     pubkeys: dict[str, str] | None = None,
     expected_donor_id: str | None = None,
+    verify_labs: bool = True,
 ) -> dict[str, Any]:
     """Verify results and installed reads for this release. Other reads can await a separate lab sync."""
     from .query import _connect_readonly, _connect_scratch
 
     root = root.resolve()
-    info, manifest, state = _check_control_and_manifest(root, pubkeys=pubkeys, expected_donor_id=expected_donor_id)
+    info, manifest, state, current = _check_control_and_manifest(
+        root, pubkeys=pubkeys, expected_donor_id=expected_donor_id,
+    )
     _verify_generation_files(generation_dir(root, info["active_prefix"]), manifest)
     for entry in manifest["files"]:  # The copies at the top of the folder.
         if entry["logical_path"] in (EVIDENCE_GUIDE, SURVEY, REPORT):
             check(root / entry["logical_path"], entry["sha256"], entry["bytes"])
-    owned, desired = state.get("owned_labs"), lab_records(manifest)
+    with _connect_readonly(Path(info["db_path"])) as db, _connect_scratch() as scratch:
+        tables, views = wire.verify_signed_database(manifest, db, scratch_db=scratch)
+    result = {**info, "signed_tables": sorted(tables), "signed_views": sorted(views)}
+    if not verify_labs:
+        return result
+    owned = state.get("owned_labs") or {}
+    labs_manifest_sha = state.get("labs_manifest_sha256")
+    if (
+        labs_manifest_sha is not None
+        and labs_manifest_sha == current.get("active_manifest_sha256")
+        and labs_manifest_sha != info["manifest_sha256"]
+    ):
+        desired = owned
+    else:
+        desired = lab_records(manifest)
     matched = _matching_labs(root, owned, desired)
     for rel in sorted(matched):
         try:
@@ -1344,11 +1364,9 @@ def verify_local(
             check(root / rel, desired[rel]["sha256"], desired[rel]["bytes"])
         except OSError as exc:
             raise Refused(f"installed lab file missing or unreadable: {rel}") from exc
-    with _connect_readonly(Path(info["db_path"])) as db, _connect_scratch() as scratch:
-        tables, views = wire.verify_signed_database(manifest, db, scratch_db=scratch)
     # A replacement at the same path has both an old owned file and a missing new version.
     return {
-        **info, "signed_tables": sorted(tables), "signed_views": sorted(views),
+        **result,
         "current_labs": sorted(matched), "stale_labs": sorted(owned.keys() - set(matched.values())),
         "missing_labs": sorted(desired.keys() - matched.keys()),
     }

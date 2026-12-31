@@ -236,7 +236,11 @@ def run_query(
     sql_error: SQLQueryError | None = None
     try:
         before_control = _control_bytes(root)  # Read before the check, so that no change in between is missed.
-        before = after = (store.verify_local if strict_open else store.check_currency)(root, pubkeys=pubkeys)
+        before = after = (
+            store.verify_local(root, pubkeys=pubkeys, verify_labs=False)
+            if strict_open
+            else store.check_currency(root, pubkeys=pubkeys)
+        )
         if max_age_hours is not None:
             _check_age(before["checked_at"], max_age_hours)
         database = Path(before["db_path"])
