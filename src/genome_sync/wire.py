@@ -1375,7 +1375,8 @@ def _reads_hints(lab_paths: Sequence[str]) -> list[str]:
     """`- Reads:` lines from most to least detailed. Each states how many read files it leaves out."""
     paths = sorted(lab_paths)
     reads = [p for p in paths if p.lower().endswith(_READ_ALIGNMENT_SUFFIXES)]
-    paths = reads or [p for p in paths if not p.lower().endswith(_LAB_SIDECAR_SUFFIXES)] or paths
+    non_sidecars = [p for p in paths if not p.lower().endswith(_LAB_SIDECAR_SUFFIXES)]
+    paths = reads or non_sidecars or paths
     # One file of every assay comes before the second file of any assay.
     seen: dict[str, int] = {}
     ranked = []
@@ -1389,7 +1390,11 @@ def _reads_hints(lab_paths: Sequence[str]) -> list[str]:
         left = len(ranked) - shown
         more = f" (+{left} more in labs/)" if left else ""
         hints.append(f"- Reads: {', '.join(path for _, path in ranked[:shown])}{more}\n")
-    return [*hints, f"- Reads: {len(ranked)} in labs/\n"] if ranked else []
+    if ranked and reads:
+        hints.append(f"- Reads: {len(ranked)} in labs/\n")
+    elif ranked and non_sidecars:
+        hints.append(f"- Lab files: {len(ranked)} in labs/\n")
+    return hints
 
 
 def render_active_start_here(
@@ -1473,11 +1478,14 @@ def render_active_start_here(
     names = sorted(assays)
     more = f" (+{len(names) - 4} more)" if len(names) > 4 else ""
     roster = f"- Assays: {', '.join(names[:4])}{more}\n" if names else ""
-    # Prefer keeping both roster and reads (even shortened to a count) with 60-char notices
-    # before dropping hints entirely.
+    # Prefer keeping roster + reads, then roster alone, with 60-char notices before dropping hints.
     reads_hints = _reads_hints(lab_paths)
-    full_hints = [roster + reads for reads in reads_hints] if reads_hints else ([roster] if roster else [""])
-    fallback_hints = ([roster, ""] if roster else [""]) if reads_hints else ([""] if roster else [])
+    tiers: list[tuple[list[str], tuple[tuple[int, int], ...]]] = []
+    if reads_hints:
+        tiers.append(([roster + reads for reads in reads_hints], ((3, 120), (2, 90), (2, 60))))
+    if roster:
+        tiers.append(([roster], ((3, 120), (2, 90), (2, 60))))
+    tiers.append(([""], ((3, 120), (2, 90), (2, 60), (1, 60), (0, 0))))
     ordered = sorted(notices, key=lambda n: n["severity"] != "warning")
 
     def _notice_block(count: int, limit: int) -> str:
@@ -1493,10 +1501,7 @@ def render_active_start_here(
             lines.append(f"- (+{len(ordered) - count} more in `.genome-sync/CURRENT.json`)")
         return "\n## Notices\n" + "\n".join(lines) + "\n" if lines else ""
 
-    for hint_tier, budgets in (
-        (full_hints, ((3, 120), (2, 90), (2, 60))),
-        (fallback_hints, ((3, 120), (2, 90), (2, 60), (1, 60), (0, 0))),
-    ):
+    for hint_tier, budgets in tiers:
         for count, limit in budgets:
             preview_block = _notice_block(count, limit)
             for hints in hint_tier:

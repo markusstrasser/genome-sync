@@ -615,6 +615,19 @@ def test_active_guide_keeps_two_long_notices_within_budget(target):
     for n in range(2):
         assert f"- [withdrawn gen {target}] {n}zzz" in guide
 
+    # Only sidecars left after moving alignments off disk must never render a count-only Reads line.
+    sidecars = ["labs/sr_1/reads.cram.crai", "labs/sr_1/reference.txt"]
+    sidecar_guide = _active_guide(lab_paths=sidecars, notices=notices)
+    assert "- Reads: 2 in labs/" not in sidecar_guide
+    assert not any(line.startswith("- Reads:") for line in sidecar_guide.splitlines())
+    assert _hint(sidecar_guide, "Assays") == "lr_1, sr_1"
+
+    # Non-alignment lab files (e.g. provider VCFs) render as Lab files, never Reads, when shortened.
+    vcfs = ["labs/sr_1/provider.vcf.gz", "labs/lr_1/provider.g.vcf.gz"]
+    vcf_guide = _active_guide(lab_paths=vcfs, notices=notices)
+    assert "- Reads:" not in vcf_guide
+    assert _hint(vcf_guide, "Lab files") == "2 in labs/"
+
 
 def test_changes_must_match_the_installed_release_and_are_shown_once(client, remote, tmp_path, capsys):
     root = client.destination
