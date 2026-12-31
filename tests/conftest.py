@@ -340,6 +340,23 @@ def sign_current(
     return wire.sign_envelope(payload, domain=wire.CURRENT_DOMAIN, key_id=key_id, private_key=seed)
 
 
+def thin_report(assays: list[str], layout: str) -> dict[str, Any]:
+    return {
+        "schema_version": "report-items/v3",
+        "assays": assays,
+        "layout_sha256": layout,
+        "paragraphs": [
+            {"section": section, "items": [{"id": section, "kind": "note", "status": "info", "text": text}]}
+            for section, text in (
+                ("header", "Genome summary"),
+                ("coverage_and_gaps", "See assessed_scope."),
+                ("unassessed_and_blind_domains", "See blind_loci."),
+                ("provenance_and_query_guide", "Query genome.duckdb."),
+            )
+        ],
+    }
+
+
 def publish_generation(
     remote_root: Path,
     *,
@@ -352,6 +369,7 @@ def publish_generation(
     assays: list[dict[str, str]] | None = None,
     labs: dict[str, tuple[str, bytes, bytes | None]] | None = None,
     report_text: str | None = None,
+    report_schema: str = wire.REPORT_ITEMS_SCHEMA,
     changes_from: tuple[int, str, str] | None = None,
     extra_files: dict[str, bytes] | None = None,
     cas: bool = False,
@@ -369,14 +387,19 @@ def publish_generation(
     assays = assays or [DEFAULT_ASSAY]
     plan_sha, layout_sha = sha(f"plan-{donor}-{generation}".encode()), sha(f"layout-{generation}".encode())
     db_raw, signed_tables, signed_views = _database(encode(assays))
-    contents = {
-        REPORT: (report_text or f"Donor Report Gen {generation}\nBRCA1: value\n").encode(),
-        "report_items.json": encode({
-            "schema_version": wire.REPORT_ITEMS_SCHEMA,
-            "assays": sorted(a["assay_id"] for a in assays),
+    roster = sorted(a["assay_id"] for a in assays)
+    if report_schema == wire.REPORT_ITEMS_V2_SCHEMA:
+        report = {
+            "schema_version": report_schema,
+            "assays": roster,
             "layout_sha256": layout_sha,
             "paragraphs": [{"section": "findings", "items": [{"kind": "finding", "gene": "BRCA1", "status": "value"}]}],
-        }),
+        }
+    else:
+        report = thin_report(roster, layout_sha)
+    contents = {
+        REPORT: (report_text or f"Donor Report Gen {generation}\nBRCA1: value\n").encode(),
+        "report_items.json": encode(report),
         **(extra_files or {}),
     }
     changes_sha = None
@@ -415,7 +438,7 @@ def publish_generation(
         "labs": sorted(lab_entries, key=lambda e: (e["assay_id"], e["local_path"])),
         "manifest_signed_tables": signed_tables,
         "manifest_signed_views": signed_views,
-        "report_items_schema": wire.REPORT_ITEMS_SCHEMA,
+        "report_items_schema": report_schema,
         "report_layout_sha256": layout_sha,
         "changes_sha256": changes_sha,
         "withdrawal_epoch": len(withdrawn_generations or ()) if withdrawal_epoch is None else withdrawal_epoch,

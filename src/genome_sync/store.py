@@ -53,7 +53,6 @@ from .storage import (
 
 STATE_SCHEMA = "genome-sync-state/v1"
 FLOOR_SCHEMA = "genome-sync-floor/v1"
-START_HERE_MAX_BYTES = 2048
 VALID_STATUSES = frozenset({"ACTIVE", "WAITING", "WITHDRAWN"})
 _GEN_PREFIX_RE = re.compile(r"g[1-9][0-9]*-[0-9a-f]{12}")
 DOWNLOAD_PREFIX = "download-"
@@ -354,65 +353,14 @@ def _bullet(label: str, text: str, limit: int = 160) -> str:
 _SCHEMA_LINK = f"[{EVIDENCE_GUIDE}]({EVIDENCE_GUIDE})"
 
 
-def _active_guide(prefix: str, assays: str, labs: str, notices: str) -> str:
-    folder = f"{GENERATIONS_DIR}/{prefix}"
-    return (
-        "# Genome Folder Guide (GRCh38)\n\n"
-        f"Report: `{REPORT}` · Schema: {_SCHEMA_LINK} · Items: `{folder}/report_items.json`.\n"
-        "Precedence: If prose disagrees with a live row's `status`, `is_withdrawn`, `caveat`, or "
-        "`trap_warning` in `genome.duckdb`, follow the database row and flag the conflict.\n"
-        f"{notices}\n"
-        f"## 1. Query `{folder}/{DB}` first (flat `main`{assays})\n\n"
-        "- **Client (offline — checks local withdrawals + guards; sync first for remote updates):** `genome-sync query .`\n"
-        "- **Direct DuckDB/Python (RO; set first or views refuse):** "
-        "`SET disabled_optimizers='statistics_propagation,common_subplan';`\n\n"
-        "Front-door views (1-based GRCh38 unless `*0`):\n"
-        "```sql\n"
-        "SELECT * FROM gene_dossier('HFE');\n"
-        "SELECT * FROM medication_dossier('clopidogrel');       -- generic\n"
-        "SELECT * FROM coverage_at('chr6', 26092913, 26092913); -- gaps too\n"
-        "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
-        "SELECT * FROM key_positions WHERE gene = 'CYP2C19';\n"
-        "SELECT * FROM unavailable_sources;\n"
-        "```\n\n"
-        "## 2. Mandatory rules\n\n"
-        "1. **Read every row field:** `evidence_tier`, `status`, `reason`, `callable_status`, "
-        "`caveat`, `trap_warning`, `assay_agreement`.\n"
-        "2. **Tiers:** Only `evidence_tier='signed_claim'`, `status='value'`, `is_withdrawn=false` "
-        "is signed. Unsigned rows never override refused or withdrawn claims.\n"
-        "3. **Absence != negative:** `refused`, `uncovered`, `withdrawn`, `missing`, `NULL`, or 0 rows "
-        "is never an all-clear.\n"
-        "4. **Conflicts:** Never pick a winner on `assays_differ`. Assay agreement is not clinical "
-        "confirmation; actionable positives need clinical lab confirmation.\n"
-        "5. **Scope:** Screens check listed coding/splice targets only (miss >=50 bp SVs, deep introns, "
-        "paralogs, unscreened genes). Family history keeps its weight.\n"
-        f"6. **Freshness & raw:** Quote freshness warnings. `labs/<assay>/`{labs} "
-        "(`samtools`/`bcftools`) is unsigned; `survey.md` is self-reported context.\n"
-    )
-
-
-def _active_notices(notices: list[dict[str, Any]], count: int, limit: int) -> str:
-    """The first `count` notices, warnings first, so that they survive the trimming."""
-    if not notices:
-        return ""
-    ordered = sorted(notices, key=lambda notice: notice["severity"] != "warning")
-    lines = [_bullet(f"[{notice['severity']}] ", notice["text"], limit) for notice in ordered[:count]]
-    omitted = len(ordered) - len(lines)
-    if not lines:
-        lines = [f"- {omitted} active notice(s) in `.genome-sync/CURRENT.json`"]
-    elif omitted:
-        lines.append(f"- (+{omitted} more in `.genome-sync/CURRENT.json`)")
-    return "\n## Notices\n" + "\n".join(lines) + "\n"
-
-
 def render_start_here(current: dict[str, Any], state: dict[str, Any]) -> str:
-    """Render START_HERE.md for the state. Optional hints are trimmed until it fits START_HERE_MAX_BYTES."""
+    """Render START_HERE.md for the committed or proposed state."""
     notices = current["notices"]
     if state["status"] == "WITHDRAWN":
         reasons = [
             _bullet(f"Gen {entry['generation']}: ", entry["reason"]) for entry in current["withdrawn_generations"][-3:]
         ] or [_bullet("", notice["text"]) for notice in notices[-3:] if notice["severity"] == "withdrawn"]
-        candidates = [
+        text = (
             "# Genome Results WITHDRAWN\n\n"
             "**DO NOT CITE prior printouts, reports, or databases from this folder.**\n"
             "`donor_report.txt` has been removed until a verified replacement is installed.\n\n"
@@ -421,10 +369,10 @@ def render_start_here(current: dict[str, Any], state: dict[str, Any]) -> str:
             "## Withdrawal notice\n"
             + ("\n".join(reasons) or "- A prior release was withdrawn by the operator.")
             + f"\n\nSchema guide: {_SCHEMA_LINK}\n"
-        ]
+        )
     elif state["status"] == "WAITING":
         lines = [_bullet(f"[{notice['severity']}] ", notice["text"]) for notice in notices[-3:]]
-        candidates = [
+        text = (
             "# Genome Results Pending (WAITING)\n\n"
             "No active verified generation is currently installed in this folder.\n"
             "Do not treat the absence of files as negative genetic findings.\n\n"
@@ -432,18 +380,15 @@ def render_start_here(current: dict[str, Any], state: dict[str, Any]) -> str:
             "Run `genome-sync sync --only results` to download and verify the latest release.\n"
             + ("\n## Notices\n" + "\n".join(lines) + "\n" if lines else "")
             + f"\nSchema guide: {_SCHEMA_LINK}\n"
-        ]
+        )
     else:
-        assays = f"; {', '.join(state['assays'][:4])}" if state["assays"] else ""
-        labs = f" ({', '.join(sorted(state['owned_labs'])[:2])})" if state["owned_labs"] else ""
-        candidates = [
-            _active_guide(state["active_prefix"], assay_hint, lab_hint, _active_notices(notices, count, limit))
-            for assay_hint, lab_hint, count, limit in (
-                (assays, labs, 3, 120), (assays, "", 3, 120), ("", "", 2, 90), ("", "", 1, 60), ("", "", 0, 0))
-        ]
-    text = next((text for text in candidates if len(text.encode()) <= START_HERE_MAX_BYTES), None)
-    require(text is not None, f"START_HERE.md exceeded its {START_HERE_MAX_BYTES}-byte budget")
-    assert text is not None
+        folder = f"{GENERATIONS_DIR}/{state['active_prefix']}"
+        return wire.render_active_start_here(
+            db_rel=f"{folder}/{DB}", report_name=REPORT, items_rel=f"{folder}/report_items.json",
+            evidence_guide=EVIDENCE_GUIDE, assays=state["assays"], lab_paths=list(state["owned_labs"]),
+            notices=notices,
+        )
+    require(len(text.encode()) <= wire.START_HERE_MAX_BYTES, f"START_HERE.md exceeded its {wire.START_HERE_MAX_BYTES}-byte budget")
     return text
 
 
@@ -605,6 +550,7 @@ def _verify_generation_files(folder: Path, manifest: dict[str, Any]) -> dict[str
         read(folder / "report_items.json"),
         expected_assays=[assay["assay_id"] for assay in manifest["assays"]],
         expected_layout_sha256=manifest["report_layout_sha256"],
+        expected_schema=manifest["report_items_schema"],
     )
     if manifest["changes_sha256"] is None:
         return None

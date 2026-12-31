@@ -14,6 +14,7 @@ from typing import Any
 import duckdb
 import pytest
 from conftest import (
+    DEFAULT_ASSAY,
     SETUP_KEYS,
     TEST_ACTIVE_KEY_ID,
     TEST_BACKUP_KEY_ID,
@@ -96,7 +97,7 @@ def test_sync_verify_and_a_query_that_writes_nothing(client):
     _run_sync(client)
     assert (root / REPORT).is_file() and (root / EVIDENCE_GUIDE).is_file()
     guide = (root / GUIDE).read_text(encoding="utf-8")
-    assert len(guide.encode()) <= store.START_HERE_MAX_BYTES
+    assert len(guide.encode()) <= wire.START_HERE_MAX_BYTES
     for part in ("[EVIDENCE.md](EVIDENCE.md)", "Precedence:", "offline — checks local withdrawals", "gene_dossier",
                  "SET disabled_optimizers='statistics_propagation,common_subplan';"):
         assert part in guide
@@ -270,6 +271,61 @@ def test_the_withdrawal_epoch_never_goes_back(client, tmp_path):
 # --- withdrawal
 
 
+@pytest.mark.parametrize(("manifest_schema", "file_schema"), [
+    ("report-items/v2", "report-items/v3"), ("report-items/v3", "report-items/v2"),
+])
+def test_signed_manifest_must_match_report_schema(client, remote, manifest_schema, file_schema):
+    source = publish_generation(remote, report_schema=file_schema)
+    raw = (source["folder"] / "report_items.json").read_bytes()
+    publish_generation(remote, report_schema=manifest_schema, extra_files={"report_items.json": raw})
+    failed = _run_sync(client, ok=False)
+    assert "report_items schema mismatch" in failed.stderr
+    assert not (client.destination / REPORT).exists()
+
+
+def test_v2_upgrade_to_v3_then_interrupted_withdrawal_and_replacement(client, remote, tmp_path):
+    root = client.destination
+    assays = [DEFAULT_ASSAY, {"assay_id": "lr_1", "platform": "pacbio_hifi", "calls_sha256": "4" * 64}]
+    labs = {CRAM: ("sr_1", client.payloads[CRAM], client.payloads[CRAI])}
+    files = {"sources/paper.pdf": b"reference", "survey.md": b"SECRET survey"}
+    publish_generation(remote, report_schema="report-items/v2", assays=assays, labs=labs, extra_files=files, cas=True)
+    _run_sync(client)
+    assert store.verify_local(root, pubkeys=TEST_PUBKEYS)["generation"] == 1
+    assert (root / "survey.md").read_bytes() == files["survey.md"]
+    log = tmp_path / "downloads"
+    notices = [{"notice_id": "1", "severity": "warning", "text": "Check for updates."}]
+    second = publish_generation(remote, generation=2, assays=assays, labs=labs, extra_files=files, cas=True,
+                                report_text="SECRET report", notices=notices)
+    _run_sync(client, env={"FAKE_B2_DOWNLOAD_LOG": str(log)})
+    assert wire.CAS_PREFIX not in log.read_text()
+    assert store.verify_local(root, pubkeys=TEST_PUBKEYS)["generation"] == 2
+    folder = root / GENERATIONS_DIR / second["manifest_prefix"]
+    assert (folder / "sources/paper.pdf").read_bytes() == files["sources/paper.pdf"]
+    assert json.loads((folder / "report_items.json").read_bytes())["schema_version"] == "report-items/v3"
+    assert (root / REPORT).read_bytes() == b"SECRET report"
+    expected = wire.render_active_start_here(
+        db_rel=(folder / DB).relative_to(root).as_posix(), report_name=REPORT,
+        items_rel=(folder / "report_items.json").relative_to(root).as_posix(), evidence_guide=EVIDENCE_GUIDE,
+        assays=["lr_1", "sr_1"], lab_paths=[CRAM, CRAI], notices=notices,
+    ).encode()
+    assert (root / GUIDE).read_bytes() == expected and len(expected) <= wire.START_HERE_MAX_BYTES
+
+    publish_generation(remote, generation=3, assays=assays, withdrawn_generations=[withdrawn(2, second["manifest_sha256"])])
+    failed = _run_sync(client, env={"FAKE_B2_FAIL_DOWNLOAD_SUFFIX": "manifest.json"}, ok=False)
+    assert "manifest.json" in failed.stderr
+    assert _state(client)["status"] == "WITHDRAWN" and "WITHDRAWN" in (root / GUIDE).read_text()
+    assert not folder.exists() and not (root / REPORT).exists() and not (root / "survey.md").exists()
+    held = _query(client, "SELECT * FROM claims")
+    assert held.returncode == 3 and "WITHHELD" in held.stderr
+    assert all(b"SECRET" not in path.read_bytes() for path in root.rglob("*") if path.is_file())
+
+    _run_sync(client)
+    assert store.verify_local(root, pubkeys=TEST_PUBKEYS)["generation"] == 3
+    assert _state(client)["status"] == "ACTIVE" and "WITHDRAWN" not in (root / GUIDE).read_text()
+    assert (root / RETAINED_DIR / CRAM).read_bytes() == client.payloads[CRAM]
+    assert all(b"SECRET" not in path.read_bytes() for path in root.rglob("*") if path.is_file())
+
+
 def test_a_withdrawal_deletes_the_results_at_once_and_stays(client, remote, monkeypatch):
     root = client.destination
     _run_sync(client)
@@ -371,11 +427,42 @@ def test_the_guide_fits_its_budget():
              "owned_labs": dict.fromkeys(f"labs/pacbio_hifi_revio_01/donor_long_sample.bam{end}" for end in ("", ".bai"))}
     for status in store.VALID_STATUSES:
         guide = store.render_start_here(current, {**state, "status": status})
-        assert len(guide.encode()) <= store.START_HERE_MAX_BYTES and "[EVIDENCE.md](EVIDENCE.md)" in guide
+        assert len(guide.encode()) <= wire.START_HERE_MAX_BYTES and "[EVIDENCE.md](EVIDENCE.md)" in guide
     active = store.render_start_here(current, {**state, "status": "ACTIVE"})
     assert "read this first" in active and "more in `.genome-sync/CURRENT.json`" in active
     quiet = store.render_start_here({**current, "notices": []}, {**state, "status": "ACTIVE"})
     assert "pacbio_hifi_revio_01" in quiet and "## Notices" not in quiet
+
+
+def test_active_guide_rules_and_utf8_budget():
+    def render(prefix: str) -> str:
+        return wire.render_active_start_here(
+            db_rel=prefix + DB, report_name=REPORT, items_rel="report_items.json",
+            evidence_guide=EVIDENCE_GUIDE, assays=[], lab_paths=[],
+        )
+
+    guide = render("")
+    for source in (
+        "gene_dossier('HFE')", "medication_dossier('clopidogrel')", "coverage_at('chr6', 26092913, 26092913)",
+        "findings ORDER BY priority_rank LIMIT 50", "domain_assessment_state", "blind_loci", "unavailable_sources",
+        "key_positions",
+    ):
+        assert f"SELECT * FROM {source};" in guide
+    for rule in (
+        "sole authoritative scientific store", "thin deterministic summary", "query `genome.duckdb`",
+        "genome-sync query .", "`status`/`result_summary`", "`caveat`/`trap_warning`", "Never drop `[WARNING: ...]`",
+        "claim_status = 'value'", "`status = 'value'` on signed `claims`", "evidence_tier = 'signed_claim'",
+        "is_withdrawn = false", "never override refused or withdrawn claims", "not_assessed", "uncovered", "missing",
+        "0 rows is NEVER negative", "`assessed_negative` requires complete coverage", "Never pick a winner on `assays_differ`",
+        "Assay agreement != clinical confirmation", "need clinical lab confirmation", "coding/splice targets only",
+        "Family history keeps its weight", "`labs/<assay>/` is unsigned", "`survey.md` is self-reported",
+    ):
+        assert rule in guide
+    remaining = 2048 - len(guide.encode())
+    prefix = "é" * (remaining // 2) + "a" * (remaining % 2)
+    assert len(render(prefix).encode()) == wire.START_HERE_MAX_BYTES == 2048
+    with pytest.raises(Refused, match="2048-byte budget"):
+        render(prefix + "a")
 
 
 def test_changes_must_match_the_installed_release_and_are_shown_once(client, remote, tmp_path, capsys):

@@ -23,6 +23,7 @@ from conftest import (
     build_changes_doc,
     build_valid_duckdb,
     publish_generation,
+    thin_report,
 )
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -719,7 +720,7 @@ def test_verify_signed_database_positive_and_all_tamper_controls(tmp_path: Path)
 
 
 # ---------------------------------------------------------------------------
-# 5. report_items/v2, changes.json, and pure-stdlib storage isolation
+# 5. report_items, changes.json, and pure-stdlib storage isolation
 # ---------------------------------------------------------------------------
 
 def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> None:
@@ -733,7 +734,10 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
             "paragraphs": [{"section": "s1", "items": [{"kind": "finding", "gene": "BRCA1"}]}],
         },
     )
-    wire.verify_report_items(good, expected_assays=["sr_1", "lr_1"], expected_layout_sha256=layout)
+    wire.verify_report_items(good, expected_assays=["sr_1", "lr_1"], expected_layout_sha256=layout,
+                             expected_schema=wire.REPORT_ITEMS_V2_SCHEMA)
+    with pytest.raises(Refused, match="schema mismatch"):
+        wire.verify_report_items(good, expected_assays=["sr_1", "lr_1"], expected_layout_sha256=layout)
 
     # Retired top-level 'report' key rejected
     with_report = encode(
@@ -746,7 +750,8 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
         },
     )
     with pytest.raises(Refused, match="expected fields"):
-        wire.verify_report_items(with_report, expected_assays=["sr_1"], expected_layout_sha256=layout)
+        wire.verify_report_items(with_report, expected_assays=["sr_1"], expected_layout_sha256=layout,
+                                 expected_schema=wire.REPORT_ITEMS_V2_SCHEMA)
 
     # Empty paragraphs or empty items rejected
     for bad_paragraphs in ([], [{"section": "s1", "items": []}]):
@@ -759,7 +764,8 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
             },
         )
         with pytest.raises(Refused, match="paragraphs"):
-            wire.verify_report_items(raw_bad, expected_assays=["sr_1"], expected_layout_sha256=layout)
+            wire.verify_report_items(raw_bad, expected_assays=["sr_1"], expected_layout_sha256=layout,
+                                     expected_schema=wire.REPORT_ITEMS_V2_SCHEMA)
 
     legacy = encode(
         {
@@ -770,7 +776,79 @@ def test_verify_report_items_rejects_legacy_extra_keys_and_empty_blocks() -> Non
         },
     )
     with pytest.raises(Refused, match="legacy"):
-        wire.verify_report_items(legacy, expected_assays=["sr_1"], expected_layout_sha256=layout)
+        wire.verify_report_items(legacy, expected_assays=["sr_1"], expected_layout_sha256=layout,
+                                 expected_schema=wire.REPORT_ITEMS_V2_SCHEMA)
+
+
+def test_thin_summary_schema_and_optional_fields():
+    assert wire.REPORT_ITEMS_SCHEMA == "report-items/v3"
+    assert wire.ACCEPTED_REPORT_ITEMS_SCHEMAS == {"report-items/v2", "report-items/v3"}
+    doc = thin_report(["sr_1"], "a" * 64)
+    paragraphs = doc["paragraphs"]
+    item = {
+        "kind": "finding", "status": "value", "text": "See findings.", "assay_id": "sr_1",
+        "claim_id": "test/1", "gene": "HFE", "drug_generic": "clopidogrel", "warning_ids": ["W1"], "source_table": "findings",
+    }
+    paragraphs[1:1] = [
+        {"section": section, "items": [{**item, "id": section}]}
+        for section in ("withdrawals_and_conflicts", "actionable_confirmations", "key_clinical_findings", "medication_alerts")
+    ]
+    assert wire.verify_report_items(encode(doc), expected_assays=["sr_1"], expected_layout_sha256="a" * 64) == doc
+
+
+@pytest.mark.parametrize("schema", ["report-items/v4", [], None])
+def test_unsupported_report_schema(schema):
+    manifest = _golden()["manifest_gen1"]["payload"]
+    with pytest.raises(Refused, match="unsupported report_items_schema"):
+        wire.validate_manifest({**manifest, "report_items_schema": schema})
+    doc = thin_report(["sr_1"], "a" * 64)
+    doc["schema_version"] = schema
+    with pytest.raises(Refused, match="unsupported report_items_schema"):
+        wire.verify_report_items(encode(doc), expected_assays=["sr_1"], expected_layout_sha256="a" * 64,
+                                 expected_schema=schema)
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_thin_summary_requires_each_core_section(index):
+    doc = thin_report(["sr_1"], "a" * 64)
+    doc["paragraphs"].pop(index)
+    with pytest.raises(Refused, match="missing required"):
+        wire.verify_report_items(encode(doc), expected_assays=["sr_1"], expected_layout_sha256="a" * 64)
+
+
+@pytest.mark.parametrize(("mutate", "error"), [
+    (lambda d: d.update(report={}), "expected fields"),
+    (lambda d: d.update(layout_sha256="z" * 64), "layout_sha256"),
+    (lambda d: d["paragraphs"].clear(), "paragraphs"),
+    (lambda d: d["paragraphs"].reverse(), "unordered"),
+    (lambda d: d["paragraphs"].append(d["paragraphs"][0]), "duplicate"),
+    (lambda d: d["paragraphs"][0].update(section="other"), "unknown"),
+    (lambda d: d["paragraphs"][0].update(extra=True), "paragraphs"),
+    (lambda d: d["paragraphs"][0].update(items=[]), "paragraphs"),
+    (lambda d: d["paragraphs"][0].update(items=[None]), "item fields"),
+])
+def test_invalid_thin_summary(mutate, error):
+    doc = thin_report(["sr_1"], "a" * 64)
+    mutate(doc)
+    with pytest.raises(Refused, match=error):
+        wire.verify_report_items(encode(doc), expected_assays=["sr_1"], expected_layout_sha256=doc["layout_sha256"])
+
+
+@pytest.mark.parametrize("change", [
+    {"kind": "legacy"}, {"unexpected": "field"}, {"id": ""}, {"kind": " "}, {"status": None},
+    {"text": "line\nbreak"}, {"gene": "A\x00B"}, {"assay_id": "A\rB"}, {"claim_id": "A\tB"},
+    {"drug_generic": "A\u2028B"}, {"source_table": 1}, {"warning_ids": "W1"}, {"warning_ids": ["W1", "W\n2"]},
+    "id", "kind", "status", "text",
+])
+def test_invalid_thin_item(change):
+    doc = thin_report(["sr_1"], "a" * 64)
+    item = doc["paragraphs"][0]["items"][0]
+    if isinstance(change, str):
+        del item[change]
+    else:
+        item.update(change)
+    with pytest.raises(Refused, match="thin summary|legacy"):
+        wire.verify_report_items(encode(doc), expected_assays=["sr_1"], expected_layout_sha256="a" * 64)
 
 
 def test_d4_generation_scoped_notices_and_validate_current() -> None:

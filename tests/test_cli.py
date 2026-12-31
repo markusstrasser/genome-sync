@@ -15,6 +15,8 @@ from conftest import SETUP_KEYS, publish_generation, publish_withdrawal, run_cli
 
 from genome_sync import cli, store
 
+SOURCE_CLI = Path(__file__).resolve().parents[1] / "src" / "genome_sync" / "cli.py"
+
 
 def _fake_uv(directory: Path, body: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
@@ -33,8 +35,8 @@ def _sync(client, *args: str, fail: str | None = None, environment: dict[str, st
         assert proc.returncode != 0 and fail in (proc.stdout + proc.stderr), proc.stdout + proc.stderr
 
 
-def test_source_tree_is_detected_as_a_development_checkout() -> None:
-    assert cli._is_development_checkout() is True
+def test_development_checkout_matches_the_import_location() -> None:
+    assert cli._is_development_checkout() == (Path(cli.__file__).resolve() == SOURCE_CLI)
 
 
 def test_refresh_is_skipped_for_a_development_checkout(tmp_path: Path) -> None:
@@ -45,9 +47,10 @@ def test_refresh_is_skipped_for_a_development_checkout(tmp_path: Path) -> None:
         for name, value in environment.items():
             patch.setenv(name, value)
         patch.delenv(cli.DISABLE_VARIABLE, raising=False)
+        patch.setattr(cli, "__file__", str(SOURCE_CLI))
         cli._refresh_from_source()
         assert not marker.exists()
-        patch.setattr(cli, "_is_development_checkout", lambda: False)
+        patch.setattr(cli, "__file__", str(tmp_path / "site-packages" / "genome_sync" / "cli.py"))
         cli._refresh_from_source()
     assert marker.exists()
 

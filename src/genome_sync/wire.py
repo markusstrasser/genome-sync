@@ -22,6 +22,7 @@ from types import MappingProxyType
 from typing import Any
 
 __all__ = (
+    "ACCEPTED_REPORT_ITEMS_SCHEMAS",
     "CAS_PREFIX",
     "COMPRESSIONS",
     "CONTROL_LIMIT",
@@ -42,11 +43,16 @@ __all__ = (
     "PLATFORMS",
     "REPORT",
     "REPORT_ITEMS_SCHEMA",
+    "REPORT_ITEMS_V2_SCHEMA",
+    "REPORT_ITEMS_V3_SCHEMA",
     "REQUIRED_DELIVERY_FILES",
     "REQUIRED_DISABLED_OPTIMIZERS",
     "REQUIRED_SIGNED_TABLES",
+    "REQUIRED_THIN_SUMMARY_SECTIONS",
     "RESERVED_ASSAY_IDS",
     "SIGNED_EVIDENCE_TIERS",
+    "START_HERE_MAX_BYTES",
+    "THIN_SUMMARY_SECTIONS",
     "VALID_DOMAINS",
     "Platform",
     "Refused",
@@ -74,6 +80,7 @@ __all__ = (
     "notice_blocks_generation",
     "open_current",
     "open_manifest",
+    "render_active_start_here",
     "require",
     "sha256_hex",
     "sign_current",
@@ -112,7 +119,19 @@ MANIFEST_SCHEMA = "delivery-wire-v1/manifest"
 DOMAIN_CURRENT = CURRENT_DOMAIN = "genome-sync/current/v1"
 DOMAIN_MANIFEST = MANIFEST_DOMAIN = "genome-sync/manifest/v1"
 VALID_DOMAINS: frozenset[str] = frozenset({DOMAIN_CURRENT, DOMAIN_MANIFEST})
-REPORT_ITEMS_SCHEMA = "report-items/v2"
+REPORT_ITEMS_V2_SCHEMA = "report-items/v2"
+REPORT_ITEMS_V3_SCHEMA = "report-items/v3"
+REPORT_ITEMS_SCHEMA = REPORT_ITEMS_V3_SCHEMA
+ACCEPTED_REPORT_ITEMS_SCHEMAS: frozenset[str] = frozenset({REPORT_ITEMS_V2_SCHEMA, REPORT_ITEMS_V3_SCHEMA})
+_THIN_SECTION_ORDER = (
+    "header", "withdrawals_and_conflicts", "actionable_confirmations", "key_clinical_findings",
+    "medication_alerts", "coverage_and_gaps", "unassessed_and_blind_domains", "provenance_and_query_guide",
+)
+THIN_SUMMARY_SECTIONS: frozenset[str] = frozenset(_THIN_SECTION_ORDER)
+REQUIRED_THIN_SUMMARY_SECTIONS: frozenset[str] = frozenset({
+    "header", "coverage_and_gaps", "unassessed_and_blind_domains", "provenance_and_query_guide",
+})
+START_HERE_MAX_BYTES = 2048
 COMPRESSIONS: frozenset[str] = frozenset({"none", "zstd"})
 NOTICE_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "withdrawn"})
 DATABASE = DB = "genome.duckdb"
@@ -157,6 +176,8 @@ _MANIFEST_FIELDS = frozenset({
     "changes_sha256", "withdrawal_epoch", "applied_ledger_sha256", "build_provenance",
 })
 _REPORT_ITEMS_FIELDS = frozenset({"schema_version", "layout_sha256", "assays", "paragraphs"})
+_THIN_ITEM_REQUIRED = frozenset({"id", "kind", "status", "text"})
+_THIN_ITEM_FIELDS = _THIN_ITEM_REQUIRED | {"assay_id", "claim_id", "gene", "drug_generic", "warning_ids", "source_table"}
 _FILE_FIELDS = frozenset({"logical_path", "remote_path", "compression", "compressed_sha256", "compressed_bytes", "sha256", "bytes"})
 _LAB_FIELDS = frozenset({
     "assay_id", "local_path", "remote_path", "sha256", "bytes",
@@ -1084,7 +1105,7 @@ def verify_signed_database(
     return signed_names, frozenset(expected_views)
 
 
-# --- manifest.json (`delivery-wire-v1/manifest`) & report_items/v2 (D2) ---
+# --- manifest.json (`delivery-wire-v1/manifest`) & report_items.json (D2) ---
 
 def _check_lab_pin(
     aid: str, lpath: object, rpath: object, fsha: object, nbytes: object,
@@ -1118,7 +1139,8 @@ def validate_manifest(
     if expected_generation is not None:
         _require(gen == expected_generation, "manifest generation mismatch")
     _hex64(payload["plan_sha256"], "plan_sha256")
-    _require(payload["report_items_schema"] == REPORT_ITEMS_SCHEMA, "unsupported report_items_schema")
+    schema = payload["report_items_schema"]
+    _require(isinstance(schema, str) and schema in ACCEPTED_REPORT_ITEMS_SCHEMAS, "unsupported report_items_schema")
     _hex64(payload["report_layout_sha256"], "report_layout_sha256")
     _int_min(payload["withdrawal_epoch"], 0, "withdrawal_epoch")
     _hex64(payload["applied_ledger_sha256"], "applied_ledger_sha256")
@@ -1297,13 +1319,36 @@ def _nested_dicts(value: Any):
             stack.extend(node)
 
 
-def verify_report_items(raw: bytes, *, expected_assays: Sequence[str] | set[str], expected_layout_sha256: str) -> dict[str, Any]:
-    """Verify canonical `report_items.json` (`report-items/v2`, closed 4 keys, non-empty paragraphs/items, zero `legacy`)."""
+def _verify_thin_summary(paragraphs: list[dict[str, Any]]) -> None:
+    sections = [p["section"] for p in paragraphs]
+    present = set(sections)
+    _require(present <= THIN_SUMMARY_SECTIONS, "unknown thin summary section")
+    _require(REQUIRED_THIN_SUMMARY_SECTIONS <= present, "missing required thin summary section")
+    _require(sections == [s for s in _THIN_SECTION_ORDER if s in present], "duplicate or unordered thin summary sections")
+    for paragraph in paragraphs:
+        for item in paragraph["items"]:
+            _require(
+                isinstance(item, dict) and _THIN_ITEM_REQUIRED <= item.keys() <= _THIN_ITEM_FIELDS,
+                "invalid thin summary item fields",
+            )
+            for key, value in item.items():
+                if key == "warning_ids":
+                    _require(isinstance(value, list) and all(map(_text, value)), "invalid thin summary warning_ids")
+                else:
+                    _require(_text(value), f"invalid thin summary {key}")
+
+
+def verify_report_items(
+    raw: bytes, *, expected_assays: Sequence[str] | set[str], expected_layout_sha256: str,
+    expected_schema: str = REPORT_ITEMS_SCHEMA,
+) -> dict[str, Any]:
+    """Verify canonical report bytes against the schema, layout and assays pinned by the manifest."""
+    _require(isinstance(expected_schema, str) and expected_schema in ACCEPTED_REPORT_ITEMS_SCHEMAS, "unsupported report_items_schema")
     _require(type(raw) is bytes and len(raw) > 0, "invalid report_items bytes")
     doc = decode_json(raw)
     _require(raw == canonical_json(doc), "noncanonical report_items.json bytes")
     _closed(doc, _REPORT_ITEMS_FIELDS, "report_items.json")
-    _require(doc["schema_version"] == REPORT_ITEMS_SCHEMA, "unsupported report_items schema")
+    _require(doc["schema_version"] == expected_schema, "report_items schema mismatch")
     _require(doc["layout_sha256"] == _hex64(expected_layout_sha256, "layout_sha256"), "report_items layout_sha256 mismatch")
     _require(doc["assays"] == sorted(expected_assays) and len(doc["assays"]) > 0, "report_items assays mismatch")
     paragraphs = doc["paragraphs"]
@@ -1317,4 +1362,65 @@ def verify_report_items(raw: bytes, *, expected_assays: Sequence[str] | set[str]
         "invalid or empty report_items paragraphs",
     )
     _require(not any(item.get("kind") == "legacy" for item in _nested_dicts(paragraphs)), "legacy report items forbidden")
+    if expected_schema == REPORT_ITEMS_V3_SCHEMA:
+        _require(all(map(_text, doc["assays"])), "invalid thin summary assays")
+        _verify_thin_summary(paragraphs)
     return doc
+
+
+def render_active_start_here(
+    *, db_rel: str, report_name: str, items_rel: str, evidence_guide: str,
+    assays: Sequence[str], lab_paths: Sequence[str], notices: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Render the active folder guide. Only notice previews and example paths may give way to the rules."""
+    for path in (db_rel, report_name, items_rel, evidence_guide, *assays, *lab_paths):
+        _require(_text(path), "invalid START_HERE.md path or assay")
+    intro = (
+        "# Genome folder (GRCh38)\n\n"
+        f"Precedence: `{DATABASE}` is the sole authoritative scientific store. "
+        f"`{report_name}` is a thin deterministic summary derived from it. "
+        f"If anything seems incomplete, query `{DATABASE}`.\n\n"
+        f"[{evidence_guide}]({evidence_guide}) · `{items_rel}`\n"
+    )
+    rules = (
+        f"\n## Query `{db_rel}`\n\n"
+        "Send one SELECT on stdin to `genome-sync query .` (offline — checks local withdrawals). Sync for updates.\n\n"
+        f"For direct DuckDB access, open read-only and run `SET disabled_optimizers='{FAULTY_DUCKDB_OPTIMIZERS}';` first.\n\n"
+        "```sql\n"
+        "SELECT * FROM gene_dossier('HFE');\n"
+        "SELECT * FROM medication_dossier('clopidogrel');\n"
+        "SELECT * FROM coverage_at('chr6', 26092913, 26092913);\n"
+        "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
+        "SELECT * FROM domain_assessment_state;\n"
+        "SELECT * FROM blind_loci;\n"
+        "SELECT * FROM unavailable_sources;\n"
+        "SELECT * FROM key_positions;\n"
+        "```\n\n"
+        "1. Use `SELECT *` on front-door views. Mandatory warnings appear in `status`/`result_summary` "
+        "and `caveat`/`trap_warning`. Filter on `claim_status = 'value'` (`status = 'value'` on signed "
+        "`claims`). Never drop `[WARNING: ...]` rows.\n"
+        "2. Only `evidence_tier = 'signed_claim'`, `claim_status = 'value'`, `is_withdrawn = false` "
+        "is signed. Unsigned leads never override refused or withdrawn claims.\n"
+        "3. Check `domain_assessment_state`. `not_assessed`, `refused`, `uncovered`, `withdrawn`, `missing`, "
+        "`NULL`, or 0 rows is NEVER negative. `assessed_negative` requires complete coverage.\n"
+        "4. Never pick a winner on `assays_differ`. Assay agreement != clinical confirmation. "
+        "Actionable positives need clinical lab confirmation.\n"
+        "5. Screens check coding/splice targets only. Family history keeps its weight.\n"
+        "6. `labs/<assay>/` is unsigned. `survey.md` is self-reported.\n"
+    )
+    roster = f"- Assays: {', '.join(sorted(assays)[:4])}\n" if assays else ""
+    reads = f"- Reads: {', '.join(sorted(lab_paths)[:2])}\n" if lab_paths else ""
+    ordered = sorted(notices, key=lambda n: n["severity"] != "warning")
+    for hints, count, limit in ((roster + reads, 3, 120), (roster, 3, 120), ("", 2, 90), ("", 1, 60), ("", 0, 0)):
+        lines = []
+        for notice in ordered[:count]:
+            body = " ".join(notice["text"].split())
+            preview = body if len(body) <= limit else body[:limit - 3] + "..."
+            lines.append(f"- [{notice['severity']}] {preview}")
+        if len(ordered) > count:
+            lines.append(f"- (+{len(ordered) - count} more in `.genome-sync/CURRENT.json`)")
+        preview_block = "\n## Notices\n" + "\n".join(lines) + "\n" if lines else ""
+        guide = intro + hints + preview_block + rules
+        if len(guide.encode("utf-8")) <= START_HERE_MAX_BYTES:
+            return guide
+    raise WireRefused(f"START_HERE.md exceeded its {START_HERE_MAX_BYTES}-byte budget")
