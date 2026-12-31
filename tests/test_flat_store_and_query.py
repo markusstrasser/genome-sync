@@ -535,6 +535,79 @@ def test_active_guide_rules_and_utf8_budget():
             render(prefix + "a", schema=schema)
 
 
+def _active_guide(**overrides) -> str:
+    folder = f"{GENERATIONS_DIR}/g3-abcdef012345"
+    guide = wire.render_active_start_here(**{
+        "db_rel": f"{folder}/{DB}", "report_name": REPORT, "items_rel": f"{folder}/report_items.json",
+        "evidence_guide": EVIDENCE_GUIDE, "assays": ["lr_1", "sr_1"], "lab_paths": [], **overrides,
+    })
+    assert len(guide.encode()) <= wire.START_HERE_MAX_BYTES == 2048
+    return guide
+
+
+def _hint(guide: str, label: str) -> str:
+    (line,) = [line for line in guide.splitlines() if line.startswith(f"- {label}: ")]
+    return line.removeprefix(f"- {label}: ")
+
+
+SR_AND_HIFI = [f"labs/{assay}/reads.cram{end}" for assay in ("lr_1", "sr_1") for end in ("", ".crai")]
+
+
+@pytest.mark.parametrize("schema", [wire.REPORT_ITEMS_V2_SCHEMA, wire.REPORT_ITEMS_V3_SCHEMA])
+def test_active_guide_never_hides_an_assay_or_reads_silently(schema):
+    guide = _active_guide(lab_paths=SR_AND_HIFI, report_items_schema=schema)
+    assert _hint(guide, "Reads") == "labs/lr_1/reads.cram, labs/sr_1/reads.cram"
+    assert _hint(guide, "Assays") == "lr_1, sr_1"
+
+    # Every assay is named before the second file of any assay, and omissions are counted.
+    many = [f"labs/lr_1/{n}.bam" for n in range(4)] + ["labs/lr_1/0.bam.bai", "labs/sr_1/reads.cram"]
+    guide = _active_guide(lab_paths=many, report_items_schema=schema)
+    assert _hint(guide, "Reads") == "labs/lr_1/0.bam, labs/sr_1/reads.cram, labs/lr_1/1.bam, labs/lr_1/2.bam (+1 more in labs/)"
+    # When long names do not fit, the count still covers every read file.
+    long = [f"labs/a{n}/{'x' * 70}.bam" for n in range(4)]
+    assert _hint(_active_guide(lab_paths=long), "Reads") == f"{long[0]}, {long[1]} (+2 more in labs/)"
+    huge = [f"labs/a{n}/{'x' * 500}.bam" for n in range(4)]
+    assert _hint(_active_guide(lab_paths=huge, report_items_schema=schema), "Reads") == "4 in labs/"
+    # A folder that holds only indexes still lists them.
+    assert _hint(_active_guide(lab_paths=[SR_AND_HIFI[1]]), "Reads") == SR_AND_HIFI[1]
+
+    assays = [f"a{n}" for n in range(6)]
+    assert _hint(_active_guide(assays=assays, report_items_schema=schema), "Assays") == "a0, a1, a2, a3 (+2 more)"
+    assert _hint(_active_guide(assays=assays[:4], report_items_schema=schema), "Assays") == "a0, a1, a2, a3"
+
+
+def test_active_guide_names_the_generation_a_withdrawal_applies_to():
+    recall = {"notice_id": "a", "severity": "withdrawn", "target_generation": 2, "text": "Do not use this report"}
+    assert "- [withdrawn gen 2] Do not use this report\n" in _active_guide(lab_paths=SR_AND_HIFI, notices=[recall])
+    unscoped = [
+        {"notice_id": "a", "severity": "info", "text": "plain"},
+        {"notice_id": "b", "severity": "warning", "target_generation": None, "text": "null target"},
+    ]
+    guide = _active_guide(notices=unscoped)
+    assert "- [info] plain\n" in guide and "- [warning] null target\n" in guide
+
+    shortened = _active_guide(notices=[{**recall, "text": "y" * 400}])
+    assert f"- [withdrawn gen 2] {'y' * 117}...\n" in shortened
+    # Every fallback that still shows a notice also shows its generation.
+    for text in ("y" * 400, "é" * 400, "🧬" * 400):
+        for count in range(1, 6):
+            guide = _active_guide(lab_paths=SR_AND_HIFI, notices=[{**recall, "text": text}] * count)
+            shown = [line for line in guide.splitlines() if line.startswith("- [withdrawn")]
+            assert all(line.startswith("- [withdrawn gen 2] ") for line in shown)
+            assert len(shown) == count or f"- (+{count - len(shown)} more in `.genome-sync/CURRENT.json`)" in guide
+
+
+@pytest.mark.parametrize("target", [2, 10, 1234])
+def test_active_guide_keeps_two_long_notices_within_budget(target):
+    notices = [
+        {"notice_id": str(n), "severity": "withdrawn", "target_generation": target, "text": f"{n}" + "z" * 94} for n in range(2)
+    ]
+    guide = _active_guide(lab_paths=SR_AND_HIFI, notices=notices)
+    assert "SELECT * FROM capability_status;" in guide
+    for n in range(2):
+        assert f"- [withdrawn gen {target}] {n}zzz" in guide
+
+
 def test_changes_must_match_the_installed_release_and_are_shown_once(client, remote, tmp_path, capsys):
     root = client.destination
     _run_sync(client)

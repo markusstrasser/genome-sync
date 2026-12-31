@@ -132,6 +132,7 @@ REQUIRED_THIN_SUMMARY_SECTIONS: frozenset[str] = frozenset({
     "header", "coverage_and_gaps", "unassessed_and_blind_domains", "provenance_and_query_guide",
 })
 START_HERE_MAX_BYTES = 2048
+_LAB_SIDECAR_SUFFIXES = (".crai", ".bai", ".csi", ".tbi", ".txt", ".md5", ".sha256")
 COMPRESSIONS: frozenset[str] = frozenset({"none", "zstd"})
 NOTICE_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "withdrawn"})
 DATABASE = DB = "genome.duckdb"
@@ -1369,6 +1370,26 @@ def verify_report_items(
     return doc
 
 
+def _reads_hints(lab_paths: Sequence[str]) -> list[str]:
+    """`- Reads:` lines from most to least detailed. Each states how many read files it leaves out."""
+    paths = sorted(lab_paths)
+    paths = [p for p in paths if not p.lower().endswith(_LAB_SIDECAR_SUFFIXES)] or paths
+    # One file of every assay comes before the second file of any assay.
+    seen: dict[str, int] = {}
+    ranked = []
+    for path in paths:
+        folder = path.rpartition("/")[0]
+        seen[folder] = seen.get(folder, 0) + 1
+        ranked.append((seen[folder], path))
+    ranked.sort()
+    hints = []
+    for shown in range(min(4, len(ranked)), 0, -1):
+        left = len(ranked) - shown
+        more = f" (+{left} more in labs/)" if left else ""
+        hints.append(f"- Reads: {', '.join(path for _, path in ranked[:shown])}{more}\n")
+    return [*hints, f"- Reads: {len(ranked)} in labs/\n"] if ranked else []
+
+
 def render_active_start_here(
     *, db_rel: str, report_name: str, items_rel: str, evidence_guide: str,
     assays: Sequence[str], lab_paths: Sequence[str], notices: Sequence[Mapping[str, Any]] = (),
@@ -1447,19 +1468,26 @@ def render_active_start_here(
             "unscreened genes). Family history keeps its weight.\n"
             "6. Quote freshness warnings. `labs/<assay>/` is unsigned. `survey.md` is self-reported.\n"
         )
-    roster = f"- Assays: {', '.join(sorted(assays)[:4])}\n" if assays else ""
-    reads = f"- Reads: {', '.join(sorted(lab_paths)[:2])}\n" if lab_paths else ""
+    names = sorted(assays)
+    more = f" (+{len(names) - 4} more)" if len(names) > 4 else ""
+    roster = f"- Assays: {', '.join(names[:4])}{more}\n" if names else ""
+    # Try the richest hints first; notice text is only shortened once every hint has given way.
+    hint_choices = [roster + reads for reads in _reads_hints(lab_paths)] + [roster, ""]
     ordered = sorted(notices, key=lambda n: n["severity"] != "warning")
-    for hints, count, limit in ((roster + reads, 3, 120), (roster, 3, 120), ("", 2, 90), ("", 1, 60), ("", 0, 0)):
+    for count, limit in ((3, 120), (2, 90), (2, 60), (1, 60), (0, 0)):
         lines = []
         for notice in ordered[:count]:
             body = " ".join(notice["text"].split())
             preview = body if len(body) <= limit else body[:limit - 3] + "..."
-            lines.append(f"- [{notice['severity']}] {preview}")
+            # A notice about an older release must not read as if it applied to the active one.
+            target = notice.get("target_generation")
+            scope = f" gen {target}" if type(target) is int else ""
+            lines.append(f"- [{notice['severity']}{scope}] {preview}")
         if len(ordered) > count:
             lines.append(f"- (+{len(ordered) - count} more in `.genome-sync/CURRENT.json`)")
         preview_block = "\n## Notices\n" + "\n".join(lines) + "\n" if lines else ""
-        guide = intro + hints + preview_block + rules
-        if len(guide.encode("utf-8")) <= START_HERE_MAX_BYTES:
-            return guide
+        for hints in hint_choices:
+            guide = intro + hints + preview_block + rules
+            if len(guide.encode("utf-8")) <= START_HERE_MAX_BYTES:
+                return guide
     raise WireRefused(f"START_HERE.md exceeded its {START_HERE_MAX_BYTES}-byte budget")
