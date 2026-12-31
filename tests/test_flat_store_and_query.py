@@ -508,7 +508,7 @@ def test_active_guide_rules_and_utf8_budget():
     for source in (
         "gene_dossier('HFE')", "medication_dossier('clopidogrel')", "coverage_at('chr6', 26092913, 26092913)",
         "findings ORDER BY priority_rank LIMIT 50", "domain_assessment_state", "capability_status",
-        "capability_status WHERE state != 'assessed'", "blind_loci", "unavailable_sources", "key_positions",
+        "blind_loci", "unavailable_sources", "key_positions",
     ):
         assert f"SELECT * FROM {source};" in guide
     for rule in (

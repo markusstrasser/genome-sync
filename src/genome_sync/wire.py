@@ -1403,7 +1403,6 @@ def render_active_start_here(
             "SELECT * FROM findings ORDER BY priority_rank LIMIT 50;\n"
             "SELECT * FROM domain_assessment_state;\n"
             "SELECT * FROM capability_status;\n"
-            "SELECT * FROM capability_status WHERE state != 'assessed';\n"
             "SELECT * FROM blind_loci;\n"
             "SELECT * FROM unavailable_sources;\n"
             "SELECT * FROM key_positions;\n"
