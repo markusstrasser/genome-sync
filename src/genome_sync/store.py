@@ -422,7 +422,14 @@ def render_start_here(
     if state["status"] == "WITHDRAWN":
         reasons = [
             _bullet(f"Gen {entry['generation']}: ", entry["reason"]) for entry in current["withdrawn_generations"][-3:]
-        ] or [_bullet("", notice["text"]) for notice in notices[-3:] if notice["severity"] == "withdrawn"]
+        ] or [
+            _bullet(
+                f"Gen {notice['target_generation']}: "
+                if type(notice.get("target_generation")) is int else "",
+                notice["text"],
+            )
+            for notice in notices[-3:] if notice["severity"] == "withdrawn"
+        ]
         text = (
             "# Genome Results WITHDRAWN\n\n"
             "**DO NOT CITE prior printouts, reports, or databases from this folder.**\n"
@@ -434,7 +441,14 @@ def render_start_here(
             + f"\n\nSchema guide: {_SCHEMA_LINK}\n"
         )
     elif state["status"] == "WAITING":
-        lines = [_bullet(f"[{notice['severity']}] ", notice["text"]) for notice in notices[-3:]]
+        lines = [
+            _bullet(
+                f"[{notice['severity']} gen {notice['target_generation']}] "
+                if type(notice.get("target_generation")) is int else f"[{notice['severity']}] ",
+                notice["text"],
+            )
+            for notice in notices[-3:]
+        ]
         text = (
             "# Genome Results Pending (WAITING)\n\n"
             "No active verified generation is currently installed in this folder.\n"
