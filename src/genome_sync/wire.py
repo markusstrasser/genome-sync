@@ -132,6 +132,7 @@ REQUIRED_THIN_SUMMARY_SECTIONS: frozenset[str] = frozenset({
     "header", "coverage_and_gaps", "unassessed_and_blind_domains", "provenance_and_query_guide",
 })
 START_HERE_MAX_BYTES = 2048
+_READ_ALIGNMENT_SUFFIXES = (".cram", ".bam", ".fastq.gz", ".fq.gz", ".fastq", ".fq")
 _LAB_SIDECAR_SUFFIXES = (".crai", ".bai", ".csi", ".tbi", ".txt", ".md5", ".sha256")
 COMPRESSIONS: frozenset[str] = frozenset({"none", "zstd"})
 NOTICE_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "withdrawn"})
@@ -1373,7 +1374,8 @@ def verify_report_items(
 def _reads_hints(lab_paths: Sequence[str]) -> list[str]:
     """`- Reads:` lines from most to least detailed. Each states how many read files it leaves out."""
     paths = sorted(lab_paths)
-    paths = [p for p in paths if not p.lower().endswith(_LAB_SIDECAR_SUFFIXES)] or paths
+    reads = [p for p in paths if p.lower().endswith(_READ_ALIGNMENT_SUFFIXES)]
+    paths = reads or [p for p in paths if not p.lower().endswith(_LAB_SIDECAR_SUFFIXES)] or paths
     # One file of every assay comes before the second file of any assay.
     seen: dict[str, int] = {}
     ranked = []
@@ -1471,10 +1473,14 @@ def render_active_start_here(
     names = sorted(assays)
     more = f" (+{len(names) - 4} more)" if len(names) > 4 else ""
     roster = f"- Assays: {', '.join(names[:4])}{more}\n" if names else ""
-    # Try the richest hints first; notice text is only shortened once every hint has given way.
-    hint_choices = [roster + reads for reads in _reads_hints(lab_paths)] + [roster, ""]
+    # Prefer keeping both roster and reads (even shortened to a count) with 60-char notices
+    # before dropping hints entirely.
+    reads_hints = _reads_hints(lab_paths)
+    full_hints = [roster + reads for reads in reads_hints] if reads_hints else ([roster] if roster else [""])
+    fallback_hints = ([roster, ""] if roster else [""]) if reads_hints else ([""] if roster else [])
     ordered = sorted(notices, key=lambda n: n["severity"] != "warning")
-    for count, limit in ((3, 120), (2, 90), (2, 60), (1, 60), (0, 0)):
+
+    def _notice_block(count: int, limit: int) -> str:
         lines = []
         for notice in ordered[:count]:
             body = " ".join(notice["text"].split())
@@ -1485,9 +1491,16 @@ def render_active_start_here(
             lines.append(f"- [{notice['severity']}{scope}] {preview}")
         if len(ordered) > count:
             lines.append(f"- (+{len(ordered) - count} more in `.genome-sync/CURRENT.json`)")
-        preview_block = "\n## Notices\n" + "\n".join(lines) + "\n" if lines else ""
-        for hints in hint_choices:
-            guide = intro + hints + preview_block + rules
-            if len(guide.encode("utf-8")) <= START_HERE_MAX_BYTES:
-                return guide
+        return "\n## Notices\n" + "\n".join(lines) + "\n" if lines else ""
+
+    for hint_tier, budgets in (
+        (full_hints, ((3, 120), (2, 90), (2, 60))),
+        (fallback_hints, ((3, 120), (2, 90), (2, 60), (1, 60), (0, 0))),
+    ):
+        for count, limit in budgets:
+            preview_block = _notice_block(count, limit)
+            for hints in hint_tier:
+                guide = intro + hints + preview_block + rules
+                if len(guide.encode("utf-8")) <= START_HERE_MAX_BYTES:
+                    return guide
     raise WireRefused(f"START_HERE.md exceeded its {START_HERE_MAX_BYTES}-byte budget")

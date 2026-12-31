@@ -558,6 +558,12 @@ def test_active_guide_never_hides_an_assay_or_reads_silently(schema):
     guide = _active_guide(lab_paths=SR_AND_HIFI, report_items_schema=schema)
     assert _hint(guide, "Reads") == "labs/lr_1/reads.cram, labs/sr_1/reads.cram"
     assert _hint(guide, "Assays") == "lr_1, sr_1"
+    with_vcfs = [
+        *SR_AND_HIFI,
+        "labs/lr_1/provider.g.vcf.gz", "labs/lr_1/provider.g.vcf.gz.tbi",
+        "labs/sr_1/provider.vcf.gz", "labs/sr_1/provider.vcf.gz.tbi",
+    ]
+    assert _hint(_active_guide(lab_paths=with_vcfs, report_items_schema=schema), "Reads") == "labs/lr_1/reads.cram, labs/sr_1/reads.cram"
 
     # Every assay is named before the second file of any assay, and omissions are counted.
     many = [f"labs/lr_1/{n}.bam" for n in range(4)] + ["labs/lr_1/0.bam.bai", "labs/sr_1/reads.cram"]
@@ -604,6 +610,8 @@ def test_active_guide_keeps_two_long_notices_within_budget(target):
     ]
     guide = _active_guide(lab_paths=SR_AND_HIFI, notices=notices)
     assert "SELECT * FROM capability_status;" in guide
+    assert _hint(guide, "Assays") == "lr_1, sr_1"
+    assert _hint(guide, "Reads") == "2 in labs/"
     for n in range(2):
         assert f"- [withdrawn gen {target}] {n}zzz" in guide
 
