@@ -56,6 +56,8 @@ def operator_keys(path):
 
 
 def stage(work, revision, pubkeys=None):
+    if pubkeys is not None:
+        wire.validate_pubkeys(pubkeys)
     payload = work / "root"
     runtime = payload / runtime_path(revision)
     python = runtime / "bin/python3"
@@ -68,15 +70,14 @@ def stage(work, revision, pubkeys=None):
     shutil.copytree(base / STDLIB, runtime / STDLIB,
                     ignore=shutil.ignore_patterns("site-packages", "__pycache__", "*.pyc", "_tkinter*.so"))
     clean = work / "venv"
-    run("uv", "sync", "--offline", "--locked", "--no-dev", "--no-editable", "--python", sys.executable,
-        env={**os.environ, "UV_PROJECT_ENVIRONMENT": str(clean)})
+    run("uv", "sync", "--offline", "--locked", "--no-dev", "--no-editable", "--reinstall-package", "genome-sync",
+        "--python", sys.executable, env={**os.environ, "UV_PROJECT_ENVIRONMENT": str(clean)})
     site = runtime / STDLIB / "site-packages"
     shutil.copytree(clean / STDLIB / "site-packages", site,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "direct_url.json", "_virtualenv.*"))
     module = site / "genome_sync"
     (module / "revision").write_text(revision + "\n")
     if pubkeys is not None:
-        wire.validate_pubkeys(pubkeys)
         (module / store.OPERATOR_KEYS_FILE).write_text(json.dumps(pubkeys, sort_keys=True))
     interpreter = os.path.relpath(python, (payload / BIN).parent)
     launcher(payload / BIN, f'"$here/{interpreter}" -I -c '

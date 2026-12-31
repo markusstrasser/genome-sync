@@ -202,7 +202,14 @@ def test_two_recipients_share_one_packaged_installer_end_to_end(
         assert len(guide.encode("utf-8")) <= wire.START_HERE_MAX_BYTES
         assert "donor_cli" in guide and "kmer_sentinel" in guide
         evidence_md = (dest / EVIDENCE_GUIDE).read_text(encoding="utf-8")
-        assert "engine.reads.donor_cli" in evidence_md and "engine.ingest.late_fusion" in evidence_md
+        assert "engine.reads.donor_cli" in evidence_md and "--partner" in evidence_md and "--ploidy" in evidence_md
+        assert "aligned and indexed first" in evidence_md and "engine.ingest.late_fusion" in evidence_md
+
+    # Client upgrade refreshes a stale client-written DEFAULT_EVIDENCE_MD when manifest supplies none.
+    stale_default = b"# Evidence & Schema Reference\n\nOld default text.\n"
+    (dest_a / EVIDENCE_GUIDE).write_bytes(stale_default)
+    assert _run_packaged(packaged_runtime, "sync", "--yes", home=home_a, remote_root=remote).returncode == 0
+    assert (dest_a / EVIDENCE_GUIDE).read_text(encoding="utf-8") == store.DEFAULT_EVIDENCE_MD
 
     assert (dest_b / "labs/sr_1/reads.unaligned.bam").read_bytes() == b"RAW-HIFI-MOVIE-BYTES"
 

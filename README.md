@@ -49,9 +49,9 @@ An external anti-rollback floor is maintained outside the synced folder at `~/.l
 
 ## Optional Unsealed Read Verification (`genome-engine`)
 
-Original files in `labs/<assay>/` (aligned CRAM/BAM or unaligned HiFi movie BAMs) are unsigned. When `genome-engine` is available locally, read-level spot checks use:
+Original files in `labs/<assay>/` (aligned, indexed CRAM/BAM or unaligned HiFi movie BAMs) are unsigned. When `genome-engine` is available locally, read-level spot checks on **aligned, indexed** BAM/CRAM files use:
 
-- `python -m engine.reads.donor_cli --donor-dir <donor-folder> --fasta <GRCh38.fa> --kind allele|reference|phase|mosaic|sentinel --allele <chr:pos:ref:alt>` — fast manifest-pinned custody (`engine.reads.fast_custody`) over `labs/<assay>/`; `--kind sentinel` runs `engine.reads.kmer_sentinel` over unmapped, low-MAPQ, and false-duplication reads. Every output stamps `unsealed_observation=True` and `cannot_override_signed_claim=True`.
+- `python -m engine.reads.donor_cli --donor-dir <donor-folder> --fasta <GRCh38.fa> --kind allele|reference|phase|mosaic|sentinel --allele <chr:pos:ref:alt> [--partner <chr:pos:ref:alt>] [--ploidy <n>] [--assay <assay_id>]` — fast manifest-pinned custody (`engine.reads.fast_custody`) over aligned, indexed `labs/<assay>/` files (`--partner` is required for `--kind phase`; `--ploidy` is required on chrX/chrY/chrM; `--kind sentinel` runs `engine.reads.kmer_sentinel` across unmapped, low-MAPQ, and false-duplication reads of an aligned, indexed BAM/CRAM). Unaligned HiFi movie BAMs have no index or contigs and must be aligned and indexed first (pass `--assay <id>` to select aligned assays in multi-assay folders). Every output stamps `unsealed_observation=True` and `cannot_override_signed_claim=True`.
 - `python -m engine.ingest.late_fusion` — operator-side paired HiFi+SR DeepVariant PL late-fusion VCF tool (separate from signed `genome.duckdb` deliveries).
 
 ## Wire Contract (`genome_sync.wire`)

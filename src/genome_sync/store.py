@@ -129,10 +129,16 @@ DEFAULT_EVIDENCE_MD = (
     "Only `evidence_tier = 'signed_claim'` rows (`status = 'value'`, `is_withdrawn = false`) are signed.\n"
     "Set `disabled_optimizers='statistics_propagation,common_subplan'` before querying views directly.\n\n"
     "## Unsealed Read Verification & Fusion Tools\n\n"
-    "- `labs/<assay>/` holds unsigned original lab alignments or unaligned HiFi movie BAMs.\n"
-    "- To inspect read support locally (with `genome-engine` installed), run "
-    "`python -m engine.reads.donor_cli --donor-dir . --fasta <GRCh38.fa> --kind allele|reference|phase|mosaic|sentinel --allele <chr:pos:ref:alt>` "
-    "(`fast_custody` verifies manifest pins; `--kind sentinel` runs `kmer_sentinel` across unmapped, low-MAPQ, and false-duplication reads).\n"
+    "- `labs/<assay>/` holds unsigned original lab files (aligned, indexed BAM/CRAM or unaligned HiFi movie BAMs).\n"
+    "- For aligned, indexed BAM/CRAM files (with `genome-engine` installed), run "
+    "`python -m engine.reads.donor_cli --donor-dir . --fasta <GRCh38.fa> "
+    "--kind allele|reference|phase|mosaic|sentinel --allele <chr:pos:ref:alt> "
+    "[--partner <chr:pos:ref:alt>] [--ploidy <n>] [--assay <assay_id>]` "
+    "(`fast_custody` verifies manifest pins; `--partner` is required for `--kind phase`; "
+    "`--ploidy` is required on chrX/chrY/chrM; `--kind sentinel` runs `kmer_sentinel` across unmapped, "
+    "low-MAPQ, and false-duplication reads of an aligned, indexed BAM/CRAM). "
+    "Unaligned HiFi movie BAMs have no index or contigs and must be aligned and indexed first "
+    "(use `--assay <id>` to select aligned assays in multi-assay folders).\n"
     "- Every `donor_cli` / `kmer_sentinel` verdict is stamped `unsealed_observation=True` and "
     "`cannot_override_signed_claim=True`; agreement between assays in duplicated sequence is not confirmation.\n"
     "- Paired HiFi+SR genotype-likelihood late fusion (`python -m engine.ingest.late_fusion`) is a separate "
@@ -493,9 +499,18 @@ def render_start_here(
     return text
 
 
-def _ensure_evidence_md(root: Path) -> None:
-    if not exists(root / EVIDENCE_GUIDE):
-        put(root / EVIDENCE_GUIDE, DEFAULT_EVIDENCE_MD.encode("utf-8"), mode=0o644)
+_DEFAULT_EVIDENCE_HEADER = b"# Evidence & Schema Reference\n"
+
+
+def _ensure_evidence_md(root: Path, *, refresh_default: bool = False) -> None:
+    target = root / EVIDENCE_GUIDE
+    desired = DEFAULT_EVIDENCE_MD.encode("utf-8")
+    if not exists(target):
+        put(target, desired, mode=0o644)
+    elif refresh_default:
+        existing = read(target)
+        if existing.startswith(_DEFAULT_EVIDENCE_HEADER) and existing != desired:
+            put(target, desired, mode=0o644)
 
 
 def _publish_root(root: Path, manifest: dict[str, Any], gen_dir: Path, guide: str) -> None:
@@ -507,7 +522,7 @@ def _publish_root(root: Path, manifest: dict[str, Any], gen_dir: Path, guide: st
     """
     files = {entry["logical_path"]: entry for entry in manifest["files"]}
     if EVIDENCE_GUIDE not in files:
-        _ensure_evidence_md(root)
+        _ensure_evidence_md(root, refresh_default=True)
     put(root / GUIDE, guide.encode("utf-8"), mode=0o644)
     for name in (EVIDENCE_GUIDE, SURVEY, REPORT):
         entry = files.get(name)
@@ -630,7 +645,11 @@ def accept_control(
         _save_state(root, new_state)
         guide_error: OSError | None = None
         try:
-            _ensure_evidence_md(root)
+            active_prefix = new_state.get("active_prefix")
+            manifest_owns_guide = bool(
+                active_prefix and exists(generation_dir(root, active_prefix) / EVIDENCE_GUIDE)
+            )
+            _ensure_evidence_md(root, refresh_default=not manifest_owns_guide)
             put(root / GUIDE, guide_text.encode("utf-8"), mode=0o644)
         except OSError as exc:  # A read-only donor folder must not keep withdrawn results. Raised below.
             guide_error = exc
