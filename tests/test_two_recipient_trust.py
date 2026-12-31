@@ -203,7 +203,8 @@ def test_two_recipients_share_one_packaged_installer_end_to_end(
         assert "donor_cli" in guide and "kmer_sentinel" in guide
         evidence_md = (dest / EVIDENCE_GUIDE).read_text(encoding="utf-8")
         assert "engine.reads.donor_cli" in evidence_md and "--partner" in evidence_md and "--ploidy" in evidence_md
-        assert "aligned and indexed first" in evidence_md and "engine.ingest.late_fusion" in evidence_md
+        assert "--reference-digest" in evidence_md and "--verify-full-sha256" in evidence_md
+        assert "cannot check unaligned HiFi movie BAMs" in evidence_md and "engine.ingest.late_fusion" in evidence_md
 
     # Client upgrade refreshes a stale client-written DEFAULT_EVIDENCE_MD when manifest supplies none.
     stale_default = b"# Evidence & Schema Reference\n\nOld default text.\n"
