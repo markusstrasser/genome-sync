@@ -6,7 +6,6 @@ import errno
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -1426,15 +1425,16 @@ def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkey
             assert row["temp_directory"] == ""
             assert row["max_temp_directory_size"] == "0 bytes"
 
-    # Positive control: writable TMPDIR gets a private 0700 spill folder and cleans it up.
+    # Positive control: writable TMPDIR gets a private 0700 spill folder and cleans it up (without calling chmod).
     writable_tmp = tmp_path / "writable_tmp"
     writable_tmp.mkdir()
     with monkeypatch.context() as patch:
         patch.setenv("TMPDIR", str(writable_tmp))
+        patch.setattr(os, "chmod", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("chmod denied")))
         with query._spill_directory() as spill:
             assert spill is not None and Path(spill).parent.resolve() == writable_tmp.resolve()
             if os.name != "nt":
-                assert stat.S_IMODE(Path(spill).stat().st_mode) == 0o700
+                assert (Path(spill).stat().st_mode & 0o777) == 0o700
         assert list(writable_tmp.iterdir()) == []
         env_tmp = {"TMPDIR": str(writable_tmp), "TEMP": str(writable_tmp), "TMP": str(writable_tmp)}
         run = run_cli(client, "query", str(client.destination), "--strict-open", stdin=settings_sql, env=env_tmp)
@@ -1443,6 +1443,21 @@ def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkey
     assert_guards(baseline, expect_spill=True)
     assert Path(baseline["temp_directory"]).parent.resolve() == writable_tmp.resolve()
     assert list(writable_tmp.iterdir()) == []
+
+    # Full tmpfs control: if mkdir succeeds on a full root but writing the probe fails with ENOSPC,
+    # the candidate is cleaned up and skipped in favor of the next writable root.
+    full_tmp = tmp_path / "full_tmp"
+    full_tmp.mkdir()
+    real_write = os.write
+
+    def enospc_in_full_tmp(fd: int, data: bytes) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(query.os, "write", enospc_in_full_tmp)
+        assert query._create_spill_dir(str(full_tmp)) is None
+        patch.setattr(query.os, "write", real_write)
+    assert list(full_tmp.iterdir()) == []
 
     # Poisoned global `tempfile.tempdir` (e.g. an earlier cwd fallback to the donor folder) is NEVER used,
     # and os.getcwd() is NEVER a spill candidate.

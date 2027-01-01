@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import secrets
+import shutil
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -117,7 +118,6 @@ def _create_spill_dir(parent: str) -> Path | None:
         candidate = Path(base) / f"genome-sync-spill-{secrets.token_hex(12)}"
         try:
             os.mkdir(candidate, 0o700)
-            return candidate
         except FileExistsError:
             continue
         except PermissionError:
@@ -128,7 +128,30 @@ def _create_spill_dir(parent: str) -> Path | None:
             return None
         except OSError:
             return None
+        # Probe with a tiny write so full filesystems (e.g. 0-byte-free tmpfs with spare inodes) fall through.
+        probe = candidate / ".probe"
+        try:
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, b"x")
+            finally:
+                os.close(fd)
+            os.unlink(probe)
+        except OSError:
+            shutil.rmtree(candidate, ignore_errors=True)
+            return None
+        return candidate
     return None
+
+
+def _cleanup_spill_dir(spill: Path) -> None:
+    """Remove the private spill folder directly without requiring chmod (sandbox-friendly)."""
+    try:
+        shutil.rmtree(spill)
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        remove_tree(spill)
 
 
 @contextmanager
@@ -145,7 +168,7 @@ def _spill_directory():
     try:
         yield str(spill)
     finally:
-        remove_tree(spill)
+        _cleanup_spill_dir(spill)
 
 
 @contextmanager
