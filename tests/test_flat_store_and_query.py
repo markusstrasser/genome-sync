@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1390,3 +1392,208 @@ def test_max_age_hours_also_holds_when_the_query_ends(client, monkeypatch, sql):
     monkeypatch.setattr(query, "_fetch_rows", slow)
     with pytest.raises(query.QueryWithheld, match=r"offline snapshot is 2\.0h old"):
         query.run_query(client.destination, sql, pubkeys=TEST_PUBKEYS, max_age_hours=1)
+
+
+def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkeypatch):
+    """Read-only sandboxes with no writable temp dir run queries and verify in memory while keeping all guards."""
+    _run_sync(client)
+    settings_sql = (
+        "SELECT "
+        "(SELECT claim_id FROM clinical_findings) AS claim_id, "
+        "current_setting('temp_directory') AS temp_directory, "
+        "current_setting('max_temp_directory_size') AS max_temp_directory_size, "
+        "current_setting('disabled_optimizers') AS disabled_optimizers, "
+        "current_setting('memory_limit') AS memory_limit, "
+        "current_setting('threads') AS threads, "
+        "current_setting('enable_external_access') AS enable_external_access, "
+        "current_setting('lock_configuration') AS lock_configuration"
+    )
+
+    def assert_guards(row: dict[str, Any], *, expected_mem: str, expect_spill: bool) -> None:
+        assert row["claim_id"] == "acmg/sf/BRCA1"
+        assert {name.strip() for name in row["disabled_optimizers"].split(",")} >= wire.REQUIRED_DISABLED_OPTIMIZERS
+        assert row["memory_limit"] == expected_mem
+        assert row["threads"] == 2
+        assert row["enable_external_access"] is False
+        assert row["lock_configuration"] is True
+        if expect_spill:
+            assert Path(row["temp_directory"]).name.startswith("genome-sync-spill-")
+            assert row["max_temp_directory_size"] != "0 bytes"
+        else:
+            assert row["temp_directory"] == ""
+            assert row["max_temp_directory_size"] == "0 bytes"
+
+    # Positive control: writable temp dir gets a private spill folder and cleans it up.
+    writable_tmp = tmp_path / "writable_tmp"
+    writable_tmp.mkdir()
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "tempdir", str(writable_tmp))
+        [baseline] = _rows(client, settings_sql, "--strict-open")
+    expected_mem = baseline["memory_limit"]
+    assert_guards(baseline, expected_mem=expected_mem, expect_spill=True)
+    assert Path(baseline["temp_directory"]).parent.resolve() == writable_tmp.resolve()
+    assert list(writable_tmp.iterdir()) == []
+
+    # Never fall back to cwd (often the synced donor folder itself via `genome-sync query .`).
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "tempdir", None)
+        for var in ("TMPDIR", "TEMP", "TMP"):
+            patch.delenv(var, raising=False)
+        patch.chdir(client.destination)
+        assert all(Path(cand).resolve() != client.destination.resolve() for cand in query._spill_candidates())
+
+    # Cross-platform no-tempdir path (mirrors `codex exec --sandbox read-only` FileNotFoundError).
+    def no_usable_tempdir(*_args, **_kwargs):
+        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(query.tempfile, "TemporaryDirectory", no_usable_tempdir)
+        for extra in ((), ("--strict-open",)):
+            [row] = _rows(client, settings_sql, *extra)
+            assert_guards(row, expected_mem=expected_mem, expect_spill=False)
+        verified = run_cli(client, "local", "verify", str(client.destination))
+        assert verified.returncode == 0 and json.loads(verified.stdout)["generation"] == 1
+
+    if os.name == "nt" or os.geteuid() == 0:
+        return
+
+    ro_tmp = tmp_path / "ro_tmp"
+    ro_tmp.mkdir()
+    ro_tmp.chmod(0o555)
+    try:
+        # Real chmod 0555 temp dir: in-process tempfile.tempdir fails with PermissionError -> clean in-memory mode.
+        with monkeypatch.context() as patch:
+            patch.setattr(tempfile, "tempdir", str(ro_tmp))
+            [row] = _rows(client, settings_sql, "--strict-open")
+            assert_guards(row, expected_mem=expected_mem, expect_spill=False)
+            assert run_cli(client, "local", "verify", str(client.destination)).returncode == 0
+        assert list(ro_tmp.iterdir()) == []
+
+        # Subprocess with unwritable TMPDIR on a host whose system temp dir IS writable still succeeds using fallback spill.
+        ro_env = {**client.environment, "TMPDIR": str(ro_tmp), "TEMP": str(ro_tmp), "TMP": str(ro_tmp)}
+        sub = subprocess.run(
+            [str(client.command), "query", "--strict-open", str(client.destination)],
+            input=settings_sql,
+            env=ro_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert sub.returncode == 0, sub.stderr
+        [sub_row] = json.loads(sub.stdout)["rows"]
+        has_system_tmp = any(os.access(p, os.W_OK | os.X_OK) for p in ("/tmp", "/var/tmp", "/usr/tmp"))
+        assert_guards(sub_row, expected_mem=expected_mem, expect_spill=has_system_tmp)
+        if has_system_tmp:
+            assert Path(sub_row["temp_directory"]).parent.resolve() != ro_tmp.resolve()
+            assert Path(sub_row["temp_directory"]).parent.resolve() != client.destination.resolve()
+            assert not Path(sub_row["temp_directory"]).exists()
+        assert list(ro_tmp.iterdir()) == []
+
+        # Real OS read-only sandbox (macOS Seatbelt `deny file-write*`, same mechanism as `codex exec --sandbox read-only`).
+        if sys.platform == "darwin" and (sandbox := shutil.which("sandbox-exec")):
+            profile = "(version 1)(allow default)(deny file-write*)"
+            sb_query = subprocess.run(
+                [sandbox, "-p", profile, str(client.command), "query", "--strict-open", "."],
+                cwd=client.destination,
+                input=settings_sql,
+                env=ro_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert sb_query.returncode == 0, sb_query.stderr
+            [sb_row] = json.loads(sb_query.stdout)["rows"]
+            assert_guards(sb_row, expected_mem=expected_mem, expect_spill=False)
+            sb_verify = subprocess.run(
+                [sandbox, "-p", profile, str(client.command), "local", "verify", "."],
+                cwd=client.destination,
+                env=ro_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert sb_verify.returncode == 0, sb_verify.stderr
+            assert json.loads(sb_verify.stdout)["generation"] == 1
+    finally:
+        ro_tmp.chmod(0o755)
+
+
+def test_readonly_no_spill_preserves_guards_and_surfaces_oom_as_sql_error(client, tmp_path, monkeypatch):
+    """Without temp space, OOM is a clean exit-2 SQL error with zero .tmp leaks, and every safety guard stays locked."""
+    _run_sync(client, "--only", "results")
+    gen_dir = store.generation_dir(client.destination, _state(client)["active_prefix"])
+    database = gen_dir / DB
+    spill_sql = "SELECT count(*) AS n FROM (SELECT repeat(md5(CAST(r AS VARCHAR)), 4) AS s, count(*) FROM range(300000) t(r) GROUP BY s)"
+
+    def no_usable_tempdir(*_args, **_kwargs):
+        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
+
+    writable_tmp = tmp_path / "spill_parent"
+    writable_tmp.mkdir()
+    gen_before = sorted(p.name for p in gen_dir.iterdir())
+
+    # Positive control: with writable temp space and tight memory_limit, the query spills and succeeds cleanly.
+    with monkeypatch.context() as patch:
+        patch.setitem(query._BASE_CONFIG, "memory_limit", "32MB")
+        patch.setattr(tempfile, "tempdir", str(writable_tmp))
+        assert _rows(client, spill_sql) == [{"n": 300000}]
+    assert list(writable_tmp.iterdir()) == []
+    assert sorted(p.name for p in gen_dir.iterdir()) == gen_before
+
+    # Negative control: without writable temp space, even if the generation dir were writable, DuckDB never creates
+    # `<db>.tmp` next to genome.duckdb and surfaces OutOfMemoryException as exit 2 (SQLQueryError), not exit 3 (withheld).
+    gen_dir.chmod(0o700)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(query._BASE_CONFIG, "memory_limit", "32MB")
+            patch.setattr(query.tempfile, "TemporaryDirectory", no_usable_tempdir)
+            oom = _query(client, spill_sql)
+        assert oom.returncode == 2, oom.stderr
+        assert "OutOfMemoryException" in oom.stderr
+        assert "Folder verification is intact; fix your SQL and retry." in oom.stderr
+        assert "WITHHELD" not in oom.stderr
+        assert sorted(p.name for p in gen_dir.iterdir()) == gen_before
+    finally:
+        gen_dir.chmod(0o555)
+
+    # Security and error-propagation controls without writable temp space.
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    (allowed_dir / "ok.csv").write_text("k\n1\n")
+    outside_csv = tmp_path / "secret.csv"
+    outside_csv.write_text("k\n9\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(query.tempfile, "TemporaryDirectory", no_usable_tempdir)
+
+        # Locked configuration cannot be unlocked or redirected to a temp dir.
+        with query._connect_readonly(database) as db:
+            with pytest.raises(duckdb.InvalidInputException):
+                db.execute(f"SET temp_directory = '{writable_tmp}'")
+            with pytest.raises(duckdb.InvalidInputException):
+                db.execute("SET disabled_optimizers = ''")
+
+        # External access remains blocked unless explicitly allowed via --allow-dir.
+        assert _query(client, f"SELECT * FROM read_csv('{allowed_dir}/ok.csv')").returncode == 2
+        assert _rows(client, f"SELECT * FROM read_csv('{allowed_dir}/ok.csv')", "--allow-dir", str(allowed_dir)) == [{"k": 1}]
+        blocked = _query(client, f"SELECT * FROM read_csv('{outside_csv}')", "--allow-dir", str(allowed_dir))
+        assert blocked.returncode == 2 and "Permission Error" in blocked.stderr
+
+        # DB open / body OSError and IOException are never swallowed by _spill_directory().
+        with pytest.raises(duckdb.IOException), query._connect_readonly(tmp_path / "missing.duckdb"):
+            pass
+        with pytest.raises(OSError, match="body boom"), query._connect_readonly(database):
+            raise OSError("body boom")
+
+        # Tampered DB still fails --strict-open with exit 3 (QUERY WITHHELD).
+        gen_dir.chmod(0o700)
+        database.chmod(0o600)
+        try:
+            with duckdb.connect(str(database), config={"disabled_optimizers": wire.FAULTY_DUCKDB_OPTIMIZERS}) as db:
+                db.execute("UPDATE _internal_claims SET status = 'refused'")
+                db.execute("CHECKPOINT")
+            tampered = _query(client, "SELECT * FROM clinical_findings", "--strict-open")
+            assert tampered.returncode == 3 and "QUERY WITHHELD" in tampered.stderr
+        finally:
+            database.chmod(0o444)
+            gen_dir.chmod(0o555)

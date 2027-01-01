@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import tempfile
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -78,12 +79,54 @@ def validate_allowed_directories(allowed_directories: Sequence[Path | str]) -> l
     return allowed
 
 
+def _spill_candidates() -> list[str]:
+    """Candidate parent folders for a private DuckDB spill dir. Never falls back to cwd (often the donor folder)."""
+    if tempfile.tempdir:
+        return [os.fsdecode(tempfile.tempdir)]
+    raw = [value for name in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(name))]
+    if os.name == "nt":
+        raw.extend(
+            (
+                os.path.expanduser(r"~\AppData\Local\Temp"),
+                os.path.expandvars(r"%SYSTEMROOT%\Temp"),
+                r"c:\temp",
+                r"c:\tmp",
+                r"\temp",
+                r"\tmp",
+            )
+        )
+    else:
+        raw.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+    return list(dict.fromkeys(raw))
+
+
+@contextmanager
+def _spill_directory():
+    """Create a private 0700 DuckDB spill folder when temp space is writable, or yield None in read-only sandboxes."""
+    tempdir: tempfile.TemporaryDirectory[str] | None = None
+    for candidate in _spill_candidates():
+        try:
+            parent = os.path.abspath(candidate)
+            tempdir = tempfile.TemporaryDirectory(prefix="genome-sync-spill-", dir=parent)
+            break
+        except OSError:
+            continue
+    if tempdir is None:
+        yield None
+        return
+    with tempdir as spill:
+        yield spill
+
+
 @contextmanager
 def _connect_readonly(path: Path, *, allowed_directories: Sequence[Path | str] = ()):
-    """Open one read-only DuckDB file with a private spill folder, optimizer guards and a locked configuration."""
+    """Open one read-only DuckDB file with optimizer guards, a locked configuration, and an optional spill folder."""
     allowed = validate_allowed_directories(allowed_directories)
-    with tempfile.TemporaryDirectory(prefix="genome-sync-spill-") as spill:  # 0700
-        config = {**_BASE_CONFIG, "temp_directory": spill, "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE}
+    with _spill_directory() as spill:
+        if spill is not None:
+            config = {**_BASE_CONFIG, "temp_directory": spill, "max_temp_directory_size": MAX_TEMP_DIRECTORY_SIZE}
+        else:
+            config = {**_BASE_CONFIG, "temp_directory": "", "max_temp_directory_size": "0B"}
         with duckdb.connect(str(path), read_only=True, config=config) as db:
             if allowed:
                 db.execute("SET allowed_directories = ?", [[str(folder) for folder in allowed]])
