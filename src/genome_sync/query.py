@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-import tempfile
+import secrets
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,19 +15,21 @@ from typing import Any
 
 import duckdb
 
-from . import store, wire
+from . import storage, store, wire
 from .storage import (
     Refused,
     encode,
     exists,
     instant,
     read,
+    remove_tree,
     require,
 )
 
 MAX_ROWS = 100_000
 MAX_RESULT_BYTES = 64 * 1024 * 1024
 MAX_TEMP_DIRECTORY_SIZE = "2GB"
+_SPILL_CREATE_ATTEMPTS = 8
 
 _BASE_CONFIG: dict[str, str | float | list[str]] = {
     # DuckDB 2.0.1 optimizer bug guards (duckdb#29456 & duckdb#30706).
@@ -79,43 +81,71 @@ def validate_allowed_directories(allowed_directories: Sequence[Path | str]) -> l
     return allowed
 
 
+def _default_temp_roots() -> tuple[str, ...]:
+    """OS-standard temporary roots (never cwd, which is often the donor folder)."""
+    if not storage.WINDOWS:
+        return ("/tmp", "/var/tmp", "/usr/tmp")
+    roots: list[str] = []
+    home_temp = os.path.expanduser(r"~\AppData\Local\Temp")
+    if not home_temp.startswith("~"):
+        roots.append(home_temp)
+    if system_root := os.environ.get("SYSTEMROOT"):
+        roots.append(os.path.join(system_root, "Temp"))
+    roots.extend((r"c:\temp", r"c:\tmp", r"\temp", r"\tmp"))
+    return tuple(roots)
+
+
 def _spill_candidates() -> list[str]:
-    """Candidate parent folders for a private DuckDB spill dir. Never falls back to cwd (often the donor folder)."""
-    if tempfile.tempdir:
-        return [os.fsdecode(tempfile.tempdir)]
+    """Candidate parent folders for a private DuckDB spill dir.
+
+    Reads TMPDIR/TEMP/TMP followed by OS-standard temp roots. Never reads the global
+    `tempfile.tempdir` cache (which may hold a stale dir or a cached `cwd` fallback)
+    and never falls back to `os.getcwd()`.
+    """
     raw = [value for name in ("TMPDIR", "TEMP", "TMP") if (value := os.environ.get(name))]
-    if os.name == "nt":
-        raw.extend(
-            (
-                os.path.expanduser(r"~\AppData\Local\Temp"),
-                os.path.expandvars(r"%SYSTEMROOT%\Temp"),
-                r"c:\temp",
-                r"c:\tmp",
-                r"\temp",
-                r"\tmp",
-            )
-        )
-    else:
-        raw.extend(("/tmp", "/var/tmp", "/usr/tmp"))
+    raw.extend(_default_temp_roots())
     return list(dict.fromkeys(raw))
+
+
+def _create_spill_dir(parent: str) -> Path | None:
+    """Create one private 0700 spill folder inside `parent`, bounded against Windows ACL retry loops."""
+    try:
+        base = os.path.abspath(parent)
+    except OSError:
+        return None
+    for _ in range(_SPILL_CREATE_ATTEMPTS):
+        candidate = Path(base) / f"genome-sync-spill-{secrets.token_hex(12)}"
+        try:
+            os.mkdir(candidate, 0o700)
+            return candidate
+        except FileExistsError:
+            continue
+        except PermissionError:
+            # On Windows, mkdir raises PermissionError both for denied ACLs and existing directories.
+            # Retry only if the path already exists; denied parent ACLs fail in a single syscall.
+            if storage.WINDOWS and os.path.lexists(candidate):
+                continue
+            return None
+        except OSError:
+            return None
+    return None
 
 
 @contextmanager
 def _spill_directory():
     """Create a private 0700 DuckDB spill folder when temp space is writable, or yield None in read-only sandboxes."""
-    tempdir: tempfile.TemporaryDirectory[str] | None = None
+    spill: Path | None = None
     for candidate in _spill_candidates():
-        try:
-            parent = os.path.abspath(candidate)
-            tempdir = tempfile.TemporaryDirectory(prefix="genome-sync-spill-", dir=parent)
+        spill = _create_spill_dir(candidate)
+        if spill is not None:
             break
-        except OSError:
-            continue
-    if tempdir is None:
+    if spill is None:
         yield None
         return
-    with tempdir as spill:
-        yield spill
+    try:
+        yield str(spill)
+    finally:
+        remove_tree(spill)
 
 
 @contextmanager

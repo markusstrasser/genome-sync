@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1397,6 +1398,8 @@ def test_max_age_hours_also_holds_when_the_query_ends(client, monkeypatch, sql):
 def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkeypatch):
     """Read-only sandboxes with no writable temp dir run queries and verify in memory while keeping all guards."""
     _run_sync(client)
+    assert query._BASE_CONFIG["memory_limit"] == "3GB"
+    assert query.MAX_TEMP_DIRECTORY_SIZE == "2GB"
     settings_sql = (
         "SELECT "
         "(SELECT claim_id FROM clinical_findings) AS claim_id, "
@@ -1409,48 +1412,95 @@ def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkey
         "current_setting('lock_configuration') AS lock_configuration"
     )
 
-    def assert_guards(row: dict[str, Any], *, expected_mem: str, expect_spill: bool) -> None:
+    def assert_guards(row: dict[str, Any], *, expect_spill: bool) -> None:
         assert row["claim_id"] == "acmg/sf/BRCA1"
         assert {name.strip() for name in row["disabled_optimizers"].split(",")} >= wire.REQUIRED_DISABLED_OPTIMIZERS
-        assert row["memory_limit"] == expected_mem
+        assert row["memory_limit"] == "2.7 GiB"  # DuckDB 2.0.1 formatting of 3GB
         assert row["threads"] == 2
         assert row["enable_external_access"] is False
         assert row["lock_configuration"] is True
         if expect_spill:
             assert Path(row["temp_directory"]).name.startswith("genome-sync-spill-")
-            assert row["max_temp_directory_size"] != "0 bytes"
+            assert row["max_temp_directory_size"] == "1.8 GiB"  # DuckDB 2.0.1 formatting of 2GB
         else:
             assert row["temp_directory"] == ""
             assert row["max_temp_directory_size"] == "0 bytes"
 
-    # Positive control: writable temp dir gets a private spill folder and cleans it up.
+    # Positive control: writable TMPDIR gets a private 0700 spill folder and cleans it up.
     writable_tmp = tmp_path / "writable_tmp"
     writable_tmp.mkdir()
     with monkeypatch.context() as patch:
-        patch.setattr(tempfile, "tempdir", str(writable_tmp))
-        [baseline] = _rows(client, settings_sql, "--strict-open")
-    expected_mem = baseline["memory_limit"]
-    assert_guards(baseline, expected_mem=expected_mem, expect_spill=True)
+        patch.setenv("TMPDIR", str(writable_tmp))
+        with query._spill_directory() as spill:
+            assert spill is not None and Path(spill).parent.resolve() == writable_tmp.resolve()
+            if os.name != "nt":
+                assert stat.S_IMODE(Path(spill).stat().st_mode) == 0o700
+        assert list(writable_tmp.iterdir()) == []
+        env_tmp = {"TMPDIR": str(writable_tmp), "TEMP": str(writable_tmp), "TMP": str(writable_tmp)}
+        run = run_cli(client, "query", str(client.destination), "--strict-open", stdin=settings_sql, env=env_tmp)
+        assert run.returncode == 0, run.stderr
+        [baseline] = json.loads(run.stdout)["rows"]
+    assert_guards(baseline, expect_spill=True)
     assert Path(baseline["temp_directory"]).parent.resolve() == writable_tmp.resolve()
     assert list(writable_tmp.iterdir()) == []
 
-    # Never fall back to cwd (often the synced donor folder itself via `genome-sync query .`).
+    # Poisoned global `tempfile.tempdir` (e.g. an earlier cwd fallback to the donor folder) is NEVER used,
+    # and os.getcwd() is NEVER a spill candidate.
+    donor_before = sorted(p.name for p in client.destination.iterdir())
     with monkeypatch.context() as patch:
-        patch.setattr(tempfile, "tempdir", None)
-        for var in ("TMPDIR", "TEMP", "TMP"):
-            patch.delenv(var, raising=False)
+        patch.setattr(tempfile, "tempdir", str(client.destination))
+        patch.setattr(query, "_default_temp_roots", lambda: ())
         patch.chdir(client.destination)
-        assert all(Path(cand).resolve() != client.destination.resolve() for cand in query._spill_candidates())
+        cleared_env = {"TMPDIR": "", "TEMP": "", "TMP": ""}
+        run = run_cli(client, "query", str(client.destination), "--strict-open", stdin=settings_sql, env=cleared_env)
+        assert run.returncode == 0, run.stderr
+        [row] = json.loads(run.stdout)["rows"]
+        assert_guards(row, expect_spill=False)
+        assert run_cli(client, "local", "verify", str(client.destination), env=cleared_env).returncode == 0
+    assert sorted(p.name for p in client.destination.iterdir()) == donor_before
 
-    # Cross-platform no-tempdir path (mirrors `codex exec --sandbox read-only` FileNotFoundError).
-    def no_usable_tempdir(*_args, **_kwargs):
-        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
+    # Stale cached `tempfile.tempdir` or unwritable TMPDIR falls through to later writable temp roots (2GB spill kept).
+    fallback_tmp = tmp_path / "fallback_tmp"
+    fallback_tmp.mkdir()
+    missing_tmp = tmp_path / "deleted_job_tmp"
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "tempdir", str(missing_tmp))
+        patch.setattr(query, "_default_temp_roots", lambda: (str(fallback_tmp),))
+        stale_env = {"TMPDIR": str(missing_tmp), "TEMP": str(missing_tmp), "TMP": str(missing_tmp)}
+        run = run_cli(client, "query", str(client.destination), "--strict-open", stdin=settings_sql, env=stale_env)
+        assert run.returncode == 0, run.stderr
+        [fell_back] = json.loads(run.stdout)["rows"]
+    assert_guards(fell_back, expect_spill=True)
+    assert Path(fell_back["temp_directory"]).parent.resolve() == fallback_tmp.resolve()
+    assert list(fallback_tmp.iterdir()) == []
+
+    # Bounded Windows ACL retry control: denied existing parent directory aborts in 1 mkdir syscall (never TMP_MAX),
+    # and genuine colliding entries stop after _SPILL_CREATE_ATTEMPTS.
+    existing_dir = tmp_path / "acl_denied"
+    existing_dir.mkdir()
+    attempts: list[Path] = []
+
+    def win_denied(path: Path, _mode: int = 0o700) -> None:
+        attempts.append(path)
+        raise PermissionError(errno.EACCES, "Access is denied", str(path))
 
     with monkeypatch.context() as patch:
-        patch.setattr(query.tempfile, "TemporaryDirectory", no_usable_tempdir)
+        patch.setattr(storage, "WINDOWS", True)
+        patch.setattr(query.os, "mkdir", win_denied)
+        patch.setattr(query.os.path, "lexists", lambda _p: False)
+        assert query._create_spill_dir(str(existing_dir)) is None
+        assert len(attempts) == 1
+        attempts.clear()
+        patch.setattr(query.os.path, "lexists", lambda _p: True)
+        assert query._create_spill_dir(str(existing_dir)) is None
+        assert len(attempts) == query._SPILL_CREATE_ATTEMPTS
+
+    # Cross-platform no-tempdir path (mirrors `codex exec --sandbox read-only` PermissionError/ENOENT on all roots).
+    with monkeypatch.context() as patch:
+        patch.setattr(query, "_create_spill_dir", lambda _parent: None)
         for extra in ((), ("--strict-open",)):
             [row] = _rows(client, settings_sql, *extra)
-            assert_guards(row, expected_mem=expected_mem, expect_spill=False)
+            assert_guards(row, expect_spill=False)
         verified = run_cli(client, "local", "verify", str(client.destination))
         assert verified.returncode == 0 and json.loads(verified.stdout)["generation"] == 1
 
@@ -1461,16 +1511,18 @@ def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkey
     ro_tmp.mkdir()
     ro_tmp.chmod(0o555)
     try:
-        # Real chmod 0555 temp dir: in-process tempfile.tempdir fails with PermissionError -> clean in-memory mode.
+        # Real chmod 0555 temp dir with no writable fallback roots -> clean in-memory mode for query & local verify.
+        ro_env = {**client.environment, "TMPDIR": str(ro_tmp), "TEMP": str(ro_tmp), "TMP": str(ro_tmp)}
         with monkeypatch.context() as patch:
-            patch.setattr(tempfile, "tempdir", str(ro_tmp))
-            [row] = _rows(client, settings_sql, "--strict-open")
-            assert_guards(row, expected_mem=expected_mem, expect_spill=False)
-            assert run_cli(client, "local", "verify", str(client.destination)).returncode == 0
+            patch.setattr(query, "_default_temp_roots", lambda: ())
+            run = run_cli(client, "query", str(client.destination), "--strict-open", stdin=settings_sql, env=ro_env)
+            assert run.returncode == 0, run.stderr
+            [row] = json.loads(run.stdout)["rows"]
+            assert_guards(row, expect_spill=False)
+            assert run_cli(client, "local", "verify", str(client.destination), env=ro_env).returncode == 0
         assert list(ro_tmp.iterdir()) == []
 
         # Subprocess with unwritable TMPDIR on a host whose system temp dir IS writable still succeeds using fallback spill.
-        ro_env = {**client.environment, "TMPDIR": str(ro_tmp), "TEMP": str(ro_tmp), "TMP": str(ro_tmp)}
         sub = subprocess.run(
             [str(client.command), "query", "--strict-open", str(client.destination)],
             input=settings_sql,
@@ -1482,7 +1534,7 @@ def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkey
         assert sub.returncode == 0, sub.stderr
         [sub_row] = json.loads(sub.stdout)["rows"]
         has_system_tmp = any(os.access(p, os.W_OK | os.X_OK) for p in ("/tmp", "/var/tmp", "/usr/tmp"))
-        assert_guards(sub_row, expected_mem=expected_mem, expect_spill=has_system_tmp)
+        assert_guards(sub_row, expect_spill=has_system_tmp)
         if has_system_tmp:
             assert Path(sub_row["temp_directory"]).parent.resolve() != ro_tmp.resolve()
             assert Path(sub_row["temp_directory"]).parent.resolve() != client.destination.resolve()
@@ -1503,7 +1555,7 @@ def test_query_and_verify_work_without_writable_tempdir(client, tmp_path, monkey
             )
             assert sb_query.returncode == 0, sb_query.stderr
             [sb_row] = json.loads(sb_query.stdout)["rows"]
-            assert_guards(sb_row, expected_mem=expected_mem, expect_spill=False)
+            assert_guards(sb_row, expect_spill=False)
             sb_verify = subprocess.run(
                 [sandbox, "-p", profile, str(client.command), "local", "verify", "."],
                 cwd=client.destination,
@@ -1525,18 +1577,18 @@ def test_readonly_no_spill_preserves_guards_and_surfaces_oom_as_sql_error(client
     database = gen_dir / DB
     spill_sql = "SELECT count(*) AS n FROM (SELECT repeat(md5(CAST(r AS VARCHAR)), 4) AS s, count(*) FROM range(300000) t(r) GROUP BY s)"
 
-    def no_usable_tempdir(*_args, **_kwargs):
-        raise FileNotFoundError(errno.ENOENT, "No usable temporary directory found")
-
     writable_tmp = tmp_path / "spill_parent"
     writable_tmp.mkdir()
     gen_before = sorted(p.name for p in gen_dir.iterdir())
 
-    # Positive control: with writable temp space and tight memory_limit, the query spills and succeeds cleanly.
+    # Positive control: with writable temp space (even after a stale TMPDIR) and tight memory_limit, the query spills and succeeds.
     with monkeypatch.context() as patch:
         patch.setitem(query._BASE_CONFIG, "memory_limit", "32MB")
-        patch.setattr(tempfile, "tempdir", str(writable_tmp))
-        assert _rows(client, spill_sql) == [{"n": 300000}]
+        patch.setattr(query, "_default_temp_roots", lambda: (str(writable_tmp),))
+        stale_env = {"TMPDIR": str(tmp_path / "missing_tmp"), "TEMP": "", "TMP": ""}
+        run = run_cli(client, "query", str(client.destination), stdin=spill_sql, env=stale_env)
+        assert run.returncode == 0, run.stderr
+        assert json.loads(run.stdout)["rows"] == [{"n": 300000}]
     assert list(writable_tmp.iterdir()) == []
     assert sorted(p.name for p in gen_dir.iterdir()) == gen_before
 
@@ -1546,7 +1598,7 @@ def test_readonly_no_spill_preserves_guards_and_surfaces_oom_as_sql_error(client
     try:
         with monkeypatch.context() as patch:
             patch.setitem(query._BASE_CONFIG, "memory_limit", "32MB")
-            patch.setattr(query.tempfile, "TemporaryDirectory", no_usable_tempdir)
+            patch.setattr(query, "_create_spill_dir", lambda _parent: None)
             oom = _query(client, spill_sql)
         assert oom.returncode == 2, oom.stderr
         assert "OutOfMemoryException" in oom.stderr
@@ -1564,7 +1616,7 @@ def test_readonly_no_spill_preserves_guards_and_surfaces_oom_as_sql_error(client
     outside_csv.write_text("k\n9\n")
 
     with monkeypatch.context() as patch:
-        patch.setattr(query.tempfile, "TemporaryDirectory", no_usable_tempdir)
+        patch.setattr(query, "_create_spill_dir", lambda _parent: None)
 
         # Locked configuration cannot be unlocked or redirected to a temp dir.
         with query._connect_readonly(database) as db:
